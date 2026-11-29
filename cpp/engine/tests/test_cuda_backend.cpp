@@ -861,6 +861,9 @@ void test_generic_model_e2e_gpu() {
   assert(model.truncate(*s3, 3));
   assert(s3->tokens == 3);
 
+  s3.reset();
+  s2.reset();
+  s1.reset();
   model.close();
   fs::remove_all(dir);
   std::cout << "[PASS] test_generic_model_e2e_gpu (2-layer dense+Q4-MoE, tokens="

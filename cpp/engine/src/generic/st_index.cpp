@@ -139,7 +139,7 @@ void StIndex::read_raw(const std::string& name, void* dst, size_t bytes) const {
     throw std::runtime_error("generic: read_raw buffer too small for " + name);
   }
   pread_full(load_fd(t.shard, t.fd), dst, t.nbytes, t.offset);
-  loaded_bytes_ += t.nbytes;
+  loaded_bytes_.fetch_add(t.nbytes, std::memory_order_relaxed);
 }
 
 #ifndef VEYSTRIX_NO_MLX
@@ -161,7 +161,7 @@ mx::array StIndex::load(const std::string& name) const {
     mx::allocator::free(b);
     throw;
   }
-  loaded_bytes_ += t.nbytes;
+  loaded_bytes_.fetch_add(t.nbytes, std::memory_order_relaxed);
   return mx::array(b, std::move(shape), dt);
 }
 #endif

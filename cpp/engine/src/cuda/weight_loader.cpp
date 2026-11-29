@@ -3,9 +3,12 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <stdexcept>
+#include <thread>
 
 namespace veystrix::engine::cuda {
 
@@ -387,27 +390,6 @@ std::vector<HostExpertWeights> WeightLoader::load_stacked_experts_host(
   const bool is_nvfp4_13 = (q13.mode == "nvfp4");
   const bool is_nvfp4_2 = (q2.mode == "nvfp4");
 
-  auto read_all = [&](const std::string& name, bool convert_bf16) -> std::vector<uint8_t> {
-    if (!idx_.has(name)) return {};
-    const auto& m = idx_.at(name);
-    std::vector<uint8_t> buf(static_cast<size_t>(m.nbytes));
-    idx_.read_raw(name, buf.data(), buf.size());
-    DType dt = map_st_dtype(m.dtype);
-    if (convert_bf16 && dt == DType::BF16 && use_fp16) {
-      uint16_t* p = reinterpret_cast<uint16_t*>(buf.data());
-      size_t n = buf.size() / 2;
-      for (size_t i = 0; i < n; ++i) p[i] = bf16_to_fp16_bits(p[i]);
-    }
-    return buf;
-  };
-
-  auto w13_w = read_all(w13_p + ".weight", !quantized);
-  auto w13_s = read_all(w13_p + ".scales", !is_nvfp4_13);
-  auto w13_b = read_all(w13_p + ".biases", true);
-  auto w2_w = read_all(w2_p + ".weight", !quantized);
-  auto w2_s = read_all(w2_p + ".scales", !is_nvfp4_2);
-  auto w2_b = read_all(w2_p + ".biases", true);
-
   std::vector<float> gs13(static_cast<size_t>(num_experts), 1.0f);
   std::vector<float> gs2(static_cast<size_t>(num_experts), 1.0f);
   if (idx_.has(w13_p + ".global_scale")) {
@@ -431,38 +413,96 @@ std::vector<HostExpertWeights> WeightLoader::load_stacked_experts_host(
     }
   }
 
-  auto slice_e = [&](const std::vector<uint8_t>& src, int e) -> std::vector<uint8_t> {
-    if (src.empty() || num_experts <= 0) return {};
-    size_t per = src.size() / static_cast<size_t>(num_experts);
-    std::vector<uint8_t> dst(per);
-    std::memcpy(dst.data(), src.data() + static_cast<size_t>(e) * per, per);
-    return dst;
+  // Pre-resolve tensor metadata for direct multithreaded pread per expert (zero full-layer copy)
+  struct StackedPart {
+    const generic::TensorInfo* info = nullptr;
+    int fd = -1;
+    size_t per_expert = 0;
+    bool convert_bf16_to_fp16 = false;
+  };
+  auto resolve_part = [&](const std::string& name, bool convert_bf16) -> StackedPart {
+    StackedPart p;
+    p.info = idx_.find(name);
+    if (!p.info || num_experts <= 0 || p.info->nbytes <= 0) {
+      p.info = nullptr;
+      return p;
+    }
+    p.fd = idx_.load_fd(p.info->shard, p.info->fd);
+    p.per_expert = static_cast<size_t>(p.info->nbytes) / static_cast<size_t>(num_experts);
+    p.convert_bf16_to_fp16 = (convert_bf16 && map_st_dtype(p.info->dtype) == DType::BF16 && use_fp16);
+    return p;
   };
 
-  std::vector<HostExpertWeights> out;
-  out.reserve(static_cast<size_t>(num_experts));
-  for (int e = 0; e < num_experts; ++e) {
-    HostExpertWeights hw;
-    hw.key = {layer, e};
-    hw.quantized = quantized;
-    hw.fused_w13 = true;
-    hw.quant_mode = q13.mode;
-    hw.group_size = q13.group_size;
-    hw.bits = q13.bits;
-    hw.hidden_size = hidden_size;
-    hw.intermediate_size = intermediate_size;
-    hw.is_bf16 = !use_fp16;
-    hw.gate_softcap = gate_softcap;
-    hw.up_softcap = up_softcap;
-    hw.w13_global_scale = gs13[static_cast<size_t>(e)];
-    hw.w2_global_scale = gs2[static_cast<size_t>(e)];
-    hw.gate_w = slice_e(w13_w, e);
-    hw.gate_s = slice_e(w13_s, e);
-    hw.gate_b = slice_e(w13_b, e);
-    hw.down_w = slice_e(w2_w, e);
-    hw.down_s = slice_e(w2_s, e);
-    hw.down_b = slice_e(w2_b, e);
-    out.push_back(std::move(hw));
+  const StackedPart p_w13_w = resolve_part(w13_p + ".weight", !quantized);
+  const StackedPart p_w13_s = resolve_part(w13_p + ".scales", !is_nvfp4_13);
+  const StackedPart p_w13_b = resolve_part(w13_p + ".biases", true);
+  const StackedPart p_w2_w = resolve_part(w2_p + ".weight", !quantized);
+  const StackedPart p_w2_s = resolve_part(w2_p + ".scales", !is_nvfp4_2);
+  const StackedPart p_w2_b = resolve_part(w2_p + ".biases", true);
+
+  auto read_expert_part = [&](const StackedPart& p, int e, std::vector<uint8_t>& dst) {
+    if (!p.info || p.per_expert == 0) return;
+    dst.resize(p.per_expert);
+    const int64_t file_off = p.info->offset + static_cast<int64_t>(e) * static_cast<int64_t>(p.per_expert);
+    generic::pread_full(p.fd, dst.data(), static_cast<int64_t>(p.per_expert), file_off);
+    if (p.convert_bf16_to_fp16) {
+      uint16_t* ptr = reinterpret_cast<uint16_t*>(dst.data());
+      const size_t n = dst.size() / 2;
+      for (size_t i = 0; i < n; ++i) ptr[i] = bf16_to_fp16_bits(ptr[i]);
+    }
+  };
+
+  std::vector<HostExpertWeights> out(static_cast<size_t>(std::max(0, num_experts)));
+  auto worker = [&](int e_begin, int e_end) {
+    for (int e = e_begin; e < e_end; ++e) {
+      auto& hw = out[static_cast<size_t>(e)];
+      hw.key = {layer, e};
+      hw.quantized = quantized;
+      hw.fused_w13 = true;
+      hw.quant_mode = q13.mode;
+      hw.group_size = q13.group_size;
+      hw.bits = q13.bits;
+      hw.hidden_size = hidden_size;
+      hw.intermediate_size = intermediate_size;
+      hw.is_bf16 = !use_fp16;
+      hw.gate_softcap = gate_softcap;
+      hw.up_softcap = up_softcap;
+      hw.w13_global_scale = gs13[static_cast<size_t>(e)];
+      hw.w2_global_scale = gs2[static_cast<size_t>(e)];
+      read_expert_part(p_w13_w, e, hw.gate_w);
+      read_expert_part(p_w13_s, e, hw.gate_s);
+      read_expert_part(p_w13_b, e, hw.gate_b);
+      read_expert_part(p_w2_w, e, hw.down_w);
+      read_expert_part(p_w2_s, e, hw.down_s);
+      read_expert_part(p_w2_b, e, hw.down_b);
+    }
+  };
+
+  const int hw_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+  const int n_threads = std::min(num_experts, std::min(hw_threads, 8));
+  if (n_threads <= 1) {
+    worker(0, num_experts);
+  } else {
+    std::vector<std::thread> threads;
+    std::vector<std::exception_ptr> errors(static_cast<size_t>(n_threads), nullptr);
+    threads.reserve(static_cast<size_t>(n_threads));
+    const int chunk = (num_experts + n_threads - 1) / n_threads;
+    for (int t = 0; t < n_threads; ++t) {
+      const int b = t * chunk;
+      const int e = std::min(num_experts, b + chunk);
+      if (b >= e) break;
+      threads.emplace_back([&, t, b, e]() {
+        try {
+          worker(b, e);
+        } catch (...) {
+          errors[static_cast<size_t>(t)] = std::current_exception();
+        }
+      });
+    }
+    for (auto& th : threads) th.join();
+    for (const auto& ep : errors) {
+      if (ep) std::rethrow_exception(ep);
+    }
   }
   return out;
 }

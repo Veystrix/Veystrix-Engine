@@ -7,6 +7,7 @@
 // stacked tensor. Byte-exact: an array built here holds the file's bytes.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -66,14 +67,14 @@ class StIndex {
   void close_load_fds();
 
   // Bytes loaded so far through load() (resident dense accounting).
-  int64_t loaded_bytes() const { return loaded_bytes_; }
+  int64_t loaded_bytes() const { return loaded_bytes_.load(std::memory_order_relaxed); }
 
  private:
   std::map<std::string, TensorInfo> tensors_;
   std::vector<std::string> shard_paths_;
   std::vector<int> fds_;
   std::vector<int> nocache_fds_;
-  mutable int64_t loaded_bytes_ = 0;
+  mutable std::atomic<int64_t> loaded_bytes_{0};
 };
 
 // pread the whole range [off, off+len) into dst (retrying short reads).

@@ -1,10 +1,10 @@
 # Veystrix
 
-**Local LLM inference engine & terminal coding agent for Apple Silicon Macs.**
-**Native 4-bit with zero quality loss · 1M context · `< 35 ms` cached TTFT · Runs on a 16 GB MacBook Air · Zero telemetry.**
+**Local LLM inference engine & terminal coding agent for Apple Silicon Macs and Linux NVIDIA CUDA GPUs.**
+**Native 4-bit with zero quality loss · 1M context · `< 35 ms` cached TTFT · OpenAI & Anthropic local API · Zero telemetry.**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Apple_Silicon_macOS_14+-black.svg)](docs/supported-hardware.md)
+[![Platform](https://img.shields.io/badge/Platform-macOS_arm64_%7C_Linux_CUDA-black.svg)](docs/supported-hardware.md)
 [![Release](https://img.shields.io/github/v/release/Veystrix/veystrix-engine)](https://github.com/Veystrix/veystrix-engine/releases)
 
 <p align="center">
@@ -15,26 +15,31 @@
 
 ## 60-Second Quickstart
 
-### 1. Install via Homebrew (Recommended)
+### 1. Install (macOS Apple Silicon or Linux NVIDIA CUDA)
 
+**macOS (Homebrew, recommended):**
 ```sh
 brew install veystrix/veystrix/veystrix
 ```
 
-*Or via the official direct install script:*
+**Linux NVIDIA GPU (`sm_75`–`sm_120`) or macOS direct installer:**
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Veystrix/Veystrix-Engine/main/install.sh | bash
 ```
+*On Linux with an NVIDIA GPU (CUDA 12+, `cmake`, Python 3.12+), `install.sh` auto-detects your GPU compute capability (`sm_XX`), builds the native CUDA C++ engine, and installs `veystrix` into `~/.local/bin`.*
 
-### 2. Launch the Interactive Coding Agent
+### 2. Start the Local OpenAI / Anthropic Endpoint for Coding Agents
 
-Open any project repository and run:
+```sh
+veystrix models pull inkling2-mini
+veystrix start                    # OpenAI http://127.0.0.1:8080/v1 + Anthropic API
+```
+
+Or launch the built-in interactive terminal coding agent directly inside any repository:
 
 ```sh
 veystrix
 ```
-
-Veystrix starts the local engine in the background, pulls your configured model on demand, and presents a full terminal coding interface with streaming, diff viewing, and syntax highlighting.
 
 ### 3. Drive with Your Preferred Harness
 

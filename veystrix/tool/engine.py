@@ -63,15 +63,29 @@ def source_root() -> Path:
 
 def source_cpp_dylib() -> Path | None:
     """The checkout's own C++ engine build, if one exists."""
+    env_lib = os.environ.get("VEYSTRIX_CPP_LIB", "").strip()
+    if env_lib:
+        p = Path(env_lib).expanduser()
+        if p.is_file():
+            return p
     root = source_root()
-    if not (root / "cpp" / "engine" / "CMakeLists.txt").is_file():
-        return None
-    # The live (MLX-linked) library; build/capi holds the CPU-only stub and is not a serving engine.
-    for directory in ("build", "build-live"):
-        for name in ("libveystrix_c.dylib", "libveystrix_c.so"):
-            candidate = root / "cpp" / "engine" / directory / name
+    if (root / "cpp" / "engine" / "CMakeLists.txt").is_file():
+        # The live (MLX-linked or CUDA-linked) library; build/capi holds the CPU-only stub.
+        candidates = [
+            root / "cpp" / "engine" / "build" / "libveystrix_c.dylib",
+            root / "cpp" / "engine" / "build" / "libveystrix_c.so",
+            root / "cpp" / "engine" / "build-live" / "libveystrix_c.dylib",
+            root / "cpp" / "engine" / "build-live" / "libveystrix_c.so",
+            root / "cpp" / "engine" / "build-cuda" / "libveystrix_c.so",
+            root / "build-cuda" / "libveystrix_c.so",
+            root.parent / "build-cuda" / "libveystrix_c.so",
+        ]
+        for candidate in candidates:
             if candidate.is_file():
                 return candidate
+    home_cuda = Path.home() / ".veystrix" / "build-cuda" / "libveystrix_c.so"
+    if home_cuda.is_file():
+        return home_cuda
     return None
 
 

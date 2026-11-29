@@ -75,6 +75,17 @@ def _split_build(argv: list[str]) -> tuple[str | None, list[str]]:
 
 
 def _runtime_probe(model: str) -> str:
+    if sys.platform == "linux":
+        linux_versions = {k: v for k, v in RUNTIME_VERSIONS.items() if not k.startswith("mlx")}
+        return f"""
+from importlib.metadata import PackageNotFoundError, version
+for package in {list(linux_versions.keys())!r}:
+    try:
+        version(package)
+    except PackageNotFoundError:
+        raise SystemExit(f"missing package {{package}}")
+from transformers import AutoTokenizer
+"""
     versions = repr(RUNTIME_VERSIONS)
     # On the C++ generic runtime, Flash-Next does not import mlx_vlm; avoid the slow/unnecessary probe.
     probe_key = "ornith" if (model == "flashnext" and os.environ.get("VEYSTRIX_ENGINE", "").strip().lower() == "cpp") else model

@@ -14,6 +14,7 @@ from __future__ import annotations
 import ctypes
 import os
 import subprocess
+import sys
 from dataclasses import dataclass
 
 from veystrix.memory_tiers import (
@@ -70,9 +71,46 @@ class _XswUsage(ctypes.Structure):
                 ("encrypted", ctypes.c_uint32)]
 
 
+def _read_linux_meminfo() -> tuple[int, int, int] | None:
+    """Return (total, available, swap_used) in bytes from /proc/meminfo, or None."""
+    try:
+        vals: dict[str, int] = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].endswith(":"):
+                    key = parts[0][:-1]
+                    if key in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+                        vals[key] = int(parts[1]) * 1024
+        if "MemTotal" in vals:
+            total = vals["MemTotal"]
+            avail = vals.get("MemAvailable", total // 2)
+            swap_used = max(0, vals.get("SwapTotal", 0) - vals.get("SwapFree", 0))
+            return total, avail, swap_used
+    except OSError:
+        return None
+    return None
+
+
 def read_machine() -> tuple[int, int, int, int]:
     """(total, available, swap_used, pressure). Falls back to conservative values."""
-    total = int(os.environ.get("VEYSTRIX_PHYSICAL_MEMORY_GIB", "0")) or 0
+    total_override = int(os.environ.get("VEYSTRIX_PHYSICAL_MEMORY_GIB", "0")) or 0
+    if sys.platform == "linux":
+        info = _read_linux_meminfo()
+        if info is not None:
+            total, available, swap_used = info
+            if total_override:
+                total = int(total_override * GIB)
+                available = min(available, total)
+            return total, available, swap_used, 1
+        try:
+            total = int(total_override * GIB) if total_override else (
+                os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
+        except Exception:
+            total = 16 * GIB
+        return total, total // 2, 0, 1
+
+    total = total_override
     if total:
         total = int(total * GIB)
     else:

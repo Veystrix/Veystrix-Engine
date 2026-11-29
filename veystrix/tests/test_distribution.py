@@ -25,8 +25,10 @@ class DistributionTests(unittest.TestCase):
 
     def test_shared_runtime_dependencies_are_pinned_in_project_metadata(self):
         data = tomllib.loads((ROOT / "pyproject.toml").read_text())
+        raw_deps = data["project"]["dependencies"]
+        pinned_specs = {dep.split(";", 1)[0].strip() for dep in raw_deps}
         self.assertEqual(
-            set(data["project"]["dependencies"]),
+            pinned_specs,
             {
                 "mlx==0.32.2",
                 "mlx-lm==0.31.3",
@@ -38,6 +40,11 @@ class DistributionTests(unittest.TestCase):
                 "tomlkit==0.15.2",
             },
         )
+        mlx_deps = [dep for dep in raw_deps if dep.startswith(("mlx==", "mlx-lm==", "mlx-vlm=="))]
+        self.assertEqual(len(mlx_deps), 3)
+        for dep in mlx_deps:
+            self.assertIn("sys_platform == 'darwin'", dep)
+            self.assertIn("platform_machine == 'arm64'", dep)
 
     def test_ci_and_release_automation_are_separate(self):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()

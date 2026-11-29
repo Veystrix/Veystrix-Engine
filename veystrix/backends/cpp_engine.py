@@ -294,6 +294,7 @@ def default_lib_path() -> Path:
         repo / "cpp" / "engine" / "build-live" / name,
         repo / "build-cuda" / name,
         repo.parent / "build-cuda" / name,
+        Path.home() / ".veystrix" / "build-cuda" / name,
         repo / "cpp" / "engine" / "build" / "capi" / name,
     ]
     for candidate in candidates:

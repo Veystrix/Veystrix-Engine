@@ -194,7 +194,7 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
 
   layers_.resize(static_cast<size_t>(num_layers_));
   std::vector<size_t> max_expert_bytes(static_cast<size_t>(ngpu), 0);
-  std::vector<int> expert_counts(static_cast<size_t>(ngpu), 0);
+  std::vector<std::vector<HostExpertWeights>> pending_experts(static_cast<size_t>(ngpu));
 
   for (int l = 0; l < num_layers_; ++l) {
     int dev_idx = 0;
@@ -298,7 +298,7 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
         ld.shared_down = loader.load_linear_vram(ppfx + "shared_expert.down_proj");
       }
 
-      // Load routed experts into Host RAM (ExpertCache)
+      // Stage routed experts for Host RAM registration after ExpertCache::init()
       const std::string exp_pfx = ppfx + "experts";
       for (int e = 0; e < ld.moe_cfg.num_experts; ++e) {
         if (!loader.has(exp_pfx + "." + std::to_string(e) + ".gate_proj.weight")) continue;
@@ -307,8 +307,7 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
         hw.is_bf16 = (ctx_.device(dev_idx).caps.preferred_precision == ComputePrecision::BF16);
         max_expert_bytes[static_cast<size_t>(dev_idx)] =
             std::max(max_expert_bytes[static_cast<size_t>(dev_idx)], hw.total_bytes());
-        expert_caches_[static_cast<size_t>(dev_idx)]->register_host_expert(std::move(hw));
-        ++expert_counts[static_cast<size_t>(dev_idx)];
+        pending_experts[static_cast<size_t>(dev_idx)].push_back(std::move(hw));
       }
     } else {
       if (loader.has(ppfx + "gate_proj.weight")) ld.gate_proj = loader.load_linear_vram(ppfx + "gate_proj");
@@ -317,14 +316,17 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
     }
   }
 
-  // Initialize ExpertCache VRAM slots & CPU worker pools per device that owns MoE layers
+  // Initialize ExpertCache VRAM slots (with 4 KiB alignment padding) BEFORE registering host experts
   for (int i = 0; i < ngpu; ++i) {
-    if (expert_counts[static_cast<size_t>(i)] > 0) {
-      size_t slot_sz = max_expert_bytes[static_cast<size_t>(i)];
-      // Keep half of experts cached in VRAM when small, capped by available slab
-      int max_slots = std::max(1, expert_counts[static_cast<size_t>(i)] / 2);
+    if (!pending_experts[static_cast<size_t>(i)].empty()) {
+      VX_CUDA_CHECK(cudaSetDevice(ctx_.device(i).caps.device_id));
+      size_t slot_sz = max_expert_bytes[static_cast<size_t>(i)] + 4096;
+      int max_slots = std::max(1, static_cast<int>(pending_experts[static_cast<size_t>(i)].size()) / 2);
       expert_caches_[static_cast<size_t>(i)]->init(
           &ctx_, slabs_[static_cast<size_t>(i)].get(), i, slot_sz, max_slots, 2);
+      for (auto& hw : pending_experts[static_cast<size_t>(i)]) {
+        expert_caches_[static_cast<size_t>(i)]->register_host_expert(std::move(hw));
+      }
     }
   }
 
@@ -571,6 +573,7 @@ void GenericModelCuda::moe_hybrid_forward(int layer_idx, const TensorView& x,
   }
   if (!cpu_tasks.empty()) {
     cache->run_cpu_misses(cpu_tasks);
+    VX_CUDA_CHECK(cudaStreamSynchronize(dev.h2d_stream));
     for (size_t i = 0; i < cpu_tasks.size(); ++i) {
       int t = cpu_task_tok[i];
       for (int j = 0; j < H; ++j) {
@@ -639,17 +642,12 @@ void GenericModelCuda::copy_between_devices(int src_dev, const void* src_ptr,
   if (src_dev == dst_dev || bytes == 0) return;
   int src_id = ctx_.device(src_dev).caps.device_id;
   int dst_id = ctx_.device(dst_dev).caps.device_id;
+  std::vector<uint8_t> tmp(bytes);
   VX_CUDA_CHECK(cudaSetDevice(src_id));
   VX_CUDA_CHECK(cudaStreamSynchronize(ctx_.device(src_dev).compute_stream));
-  cudaError_t err = cudaMemcpyPeer(dst_ptr, dst_id, src_ptr, src_id, bytes);
-  if (err != cudaSuccess) {
-    // Fallback via host staging if P2P is unavailable
-    std::vector<uint8_t> tmp(bytes);
-    VX_CUDA_CHECK(cudaSetDevice(src_id));
-    VX_CUDA_CHECK(cudaMemcpy(tmp.data(), src_ptr, bytes, cudaMemcpyDeviceToHost));
-    VX_CUDA_CHECK(cudaSetDevice(dst_id));
-    VX_CUDA_CHECK(cudaMemcpy(dst_ptr, tmp.data(), bytes, cudaMemcpyHostToDevice));
-  }
+  VX_CUDA_CHECK(cudaMemcpy(tmp.data(), src_ptr, bytes, cudaMemcpyDeviceToHost));
+  VX_CUDA_CHECK(cudaSetDevice(dst_id));
+  VX_CUDA_CHECK(cudaMemcpy(dst_ptr, tmp.data(), bytes, cudaMemcpyHostToDevice));
 }
 
 void GenericModelCuda::forward_layer(int layer_idx, CudaSessionState& st, void* d_hidden,

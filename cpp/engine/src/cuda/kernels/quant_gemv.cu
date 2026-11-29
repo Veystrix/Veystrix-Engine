@@ -635,4 +635,348 @@ void launch_dense_gemm(cublasLtHandle_t lt, void* workspace, size_t workspace_by
       &plan->algo, workspace, workspace_bytes, stream));
 }
 
+namespace {
+
+// Fused GPU-side 1-token MoE W13 (interleaved gate+up) + softcap SwiGLU for NVFP4 g=16.
+// 1 warp computes BOTH gate (row 2*i) and up (row 2*i+1), sharing x loads in registers.
+template <typename T>
+__global__ void fused_moe_w13_swiglu_nvfp4_kernel(
+    const ResidentExpertPtrs* __restrict__ experts, int num_experts,
+    const int* __restrict__ topk_ids,
+    const T* __restrict__ x, T* __restrict__ act_out,
+    int hidden_size, int inter_size,
+    float gate_softcap, float up_softcap, float w13_scale,
+    int ep_world, int ep_rank) {
+  const int k = blockIdx.y;
+  const int i = blockIdx.x * blockDim.y + threadIdx.y;
+  if (i >= inter_size) return;
+
+  const int eid = topk_ids[k];
+  if (eid < 0 || eid >= num_experts) return;
+  if (ep_world > 1 && (((eid % ep_world) + ep_world) % ep_world) != ep_rank) return;
+
+  const ResidentExpertPtrs ep = experts[eid];
+  if (!ep.gate_w || !ep.gate_s) return;
+
+  const int lane = threadIdx.x;
+  const int groups_per_row = hidden_size / 16;
+  const size_t row_bytes = static_cast<size_t>(hidden_size / 2);
+  const uint8_t* w_base = static_cast<const uint8_t*>(ep.gate_w);
+  const uint8_t* s_base = static_cast<const uint8_t*>(ep.gate_s);
+
+  const uint2* wg_row = reinterpret_cast<const uint2*>(w_base + static_cast<size_t>(2 * i) * row_bytes);
+  const uint2* wu_row = reinterpret_cast<const uint2*>(w_base + static_cast<size_t>(2 * i + 1) * row_bytes);
+  const uint8_t* sg_row = s_base + static_cast<size_t>(2 * i) * groups_per_row;
+  const uint8_t* su_row = s_base + static_cast<size_t>(2 * i + 1) * groups_per_row;
+  const uint4* x_v = reinterpret_cast<const uint4*>(x);
+
+  float acc_g = 0.0f;
+  float acc_u = 0.0f;
+  for (int g = lane; g < groups_per_row; g += 32) {
+    const uint4 xv0 = x_v[g * 2 + 0];
+    const uint4 xv1 = x_v[g * 2 + 1];
+    const T* xp0 = reinterpret_cast<const T*>(&xv0);
+    const T* xp1 = reinterpret_cast<const T*>(&xv1);
+
+    const uint2 wg8 = wg_row[g];
+    const uint2 wu8 = wu_row[g];
+    const float scg = decode_fp8_e4m3fn(sg_row[g]);
+    const float scu = decode_fp8_e4m3fn(su_row[g]);
+
+    float dg = 0.0f;
+    float du = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float x0 = to_f32(xp0[j]);
+      dg += decode_fp4_e2m1((wg8.x >> (j * 4)) & 0xFu) * x0;
+      du += decode_fp4_e2m1((wu8.x >> (j * 4)) & 0xFu) * x0;
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float x1 = to_f32(xp1[j]);
+      dg += decode_fp4_e2m1((wg8.y >> (j * 4)) & 0xFu) * x1;
+      du += decode_fp4_e2m1((wu8.y >> (j * 4)) & 0xFu) * x1;
+    }
+    acc_g += dg * scg;
+    acc_u += du * scu;
+  }
+
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    acc_g += __shfl_down_sync(0xFFFFFFFFu, acc_g, off);
+    acc_u += __shfl_down_sync(0xFFFFFFFFu, acc_u, off);
+  }
+  if (lane == 0) {
+    const float gv = acc_g * w13_scale;
+    const float uv = acc_u * w13_scale;
+    const float sig = 1.0f / (1.0f + expf(-gv));
+    const float g_cap = (gate_softcap > 0.0f) ? (gate_softcap * tanhf(gv / gate_softcap)) : gv;
+    const float u_cap = (up_softcap > 0.0f) ? (up_softcap * tanhf(uv / up_softcap)) : uv;
+    act_out[static_cast<size_t>(k) * inter_size + i] = from_f32<T>((g_cap * sig) * u_cap);
+  }
+}
+
+// Fused GPU-side 1-token MoE W13 (interleaved gate+up) + softcap SwiGLU for Affine Q4.
+template <typename T>
+__global__ void fused_moe_w13_swiglu_q4_kernel(
+    const ResidentExpertPtrs* __restrict__ experts, int num_experts,
+    const int* __restrict__ topk_ids,
+    const T* __restrict__ x, T* __restrict__ act_out,
+    int hidden_size, int inter_size, int group_size,
+    float gate_softcap, float up_softcap, float w13_scale,
+    int ep_world, int ep_rank) {
+  const int k = blockIdx.y;
+  const int i = blockIdx.x * blockDim.y + threadIdx.y;
+  if (i >= inter_size) return;
+
+  const int eid = topk_ids[k];
+  if (eid < 0 || eid >= num_experts) return;
+  if (ep_world > 1 && (((eid % ep_world) + ep_world) % ep_world) != ep_rank) return;
+
+  const ResidentExpertPtrs ep = experts[eid];
+  if (!ep.gate_w || !ep.gate_s) return;
+
+  const int lane = threadIdx.x;
+  const int words_per_row = hidden_size / 8;
+  const int groups_per_row = hidden_size / group_size;
+  const uint32_t* w_base = static_cast<const uint32_t*>(ep.gate_w);
+  const T* s_base = static_cast<const T*>(ep.gate_s);
+  const T* b_base = static_cast<const T*>(ep.gate_b);
+
+  const uint32_t* wg_row = w_base + static_cast<size_t>(2 * i) * words_per_row;
+  const uint32_t* wu_row = w_base + static_cast<size_t>(2 * i + 1) * words_per_row;
+  const T* sg_row = s_base + static_cast<size_t>(2 * i) * groups_per_row;
+  const T* su_row = s_base + static_cast<size_t>(2 * i + 1) * groups_per_row;
+  const T* bg_row = b_base ? (b_base + static_cast<size_t>(2 * i) * groups_per_row) : nullptr;
+  const T* bu_row = b_base ? (b_base + static_cast<size_t>(2 * i + 1) * groups_per_row) : nullptr;
+  const uint4* x_v = reinterpret_cast<const uint4*>(x);
+
+  float acc_g = 0.0f;
+  float acc_u = 0.0f;
+  for (int wi = lane; wi < words_per_row; wi += 32) {
+    const uint4 xv4 = x_v[wi];
+    const T* xp = reinterpret_cast<const T*>(&xv4);
+    const int g = (wi * 8) / group_size;
+    const uint32_t pg = wg_row[wi];
+    const uint32_t pu = wu_row[wi];
+    const float scg = to_f32(sg_row[g]);
+    const float scu = to_f32(su_row[g]);
+    const float bzg = bg_row ? to_f32(bg_row[g]) : 0.0f;
+    const float bzu = bu_row ? to_f32(bu_row[g]) : 0.0f;
+
+    float dq_g = 0.0f;
+    float dq_u = 0.0f;
+    float sum_x = 0.0f;
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) {
+      const float xv = to_f32(xp[b]);
+      dq_g += static_cast<float>((pg >> (b * 4)) & 0xFu) * xv;
+      dq_u += static_cast<float>((pu >> (b * 4)) & 0xFu) * xv;
+      sum_x += xv;
+    }
+    acc_g += dq_g * scg + sum_x * bzg;
+    acc_u += dq_u * scu + sum_x * bzu;
+  }
+
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    acc_g += __shfl_down_sync(0xFFFFFFFFu, acc_g, off);
+    acc_u += __shfl_down_sync(0xFFFFFFFFu, acc_u, off);
+  }
+  if (lane == 0) {
+    const float gv = acc_g * w13_scale;
+    const float uv = acc_u * w13_scale;
+    const float sig = 1.0f / (1.0f + expf(-gv));
+    const float g_cap = (gate_softcap > 0.0f) ? (gate_softcap * tanhf(gv / gate_softcap)) : gv;
+    const float u_cap = (up_softcap > 0.0f) ? (up_softcap * tanhf(uv / up_softcap)) : uv;
+    act_out[static_cast<size_t>(k) * inter_size + i] = from_f32<T>((g_cap * sig) * u_cap);
+  }
+}
+
+// Fused GPU-side 1-token MoE W2 + router-weighted sum across top_k experts for NVFP4 g=16.
+template <typename T>
+__global__ void fused_moe_w2_accum_nvfp4_kernel(
+    const ResidentExpertPtrs* __restrict__ experts, int num_experts,
+    const int* __restrict__ topk_ids, const float* __restrict__ topk_wts, int top_k,
+    const T* __restrict__ act_in, T* __restrict__ out_16, float* __restrict__ out_f32,
+    int hidden_size, int inter_size, float w2_scale,
+    int ep_world, int ep_rank) {
+  const int row = blockIdx.x * blockDim.y + threadIdx.y;
+  if (row >= hidden_size) return;
+
+  const int lane = threadIdx.x;
+  const int groups_per_row = inter_size / 16;
+  const size_t row_bytes = static_cast<size_t>(inter_size / 2);
+
+  float total_acc = 0.0f;
+  for (int k = 0; k < top_k; ++k) {
+    const int eid = topk_ids[k];
+    if (eid < 0 || eid >= num_experts) continue;
+    if (ep_world > 1 && (((eid % ep_world) + ep_world) % ep_world) != ep_rank) continue;
+    const ResidentExpertPtrs ep = experts[eid];
+    if (!ep.down_w || !ep.down_s) continue;
+
+    const uint2* w_row = reinterpret_cast<const uint2*>(
+        static_cast<const uint8_t*>(ep.down_w) + static_cast<size_t>(row) * row_bytes);
+    const uint8_t* s_row =
+        static_cast<const uint8_t*>(ep.down_s) + static_cast<size_t>(row) * groups_per_row;
+    const uint4* a_v = reinterpret_cast<const uint4*>(act_in + static_cast<size_t>(k) * inter_size);
+
+    float acc = 0.0f;
+    for (int g = lane; g < groups_per_row; g += 32) {
+      const uint2 w8 = w_row[g];
+      const float sc = decode_fp8_e4m3fn(s_row[g]);
+      const uint4 av0 = a_v[g * 2 + 0];
+      const uint4 av1 = a_v[g * 2 + 1];
+      const T* ap0 = reinterpret_cast<const T*>(&av0);
+      const T* ap1 = reinterpret_cast<const T*>(&av1);
+      float gdot = 0.0f;
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        gdot += decode_fp4_e2m1((w8.x >> (j * 4)) & 0xFu) * to_f32(ap0[j]);
+      }
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        gdot += decode_fp4_e2m1((w8.y >> (j * 4)) & 0xFu) * to_f32(ap1[j]);
+      }
+      acc += gdot * sc;
+    }
+    total_acc += acc * (topk_wts[k] * w2_scale);
+  }
+
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    total_acc += __shfl_down_sync(0xFFFFFFFFu, total_acc, off);
+  }
+  if (lane == 0) {
+    if (out_f32) {
+      out_f32[row] = total_acc;
+    } else {
+      out_16[row] = from_f32<T>(total_acc);
+    }
+  }
+}
+
+// Fused GPU-side 1-token MoE W2 + router-weighted sum across top_k experts for Affine Q4.
+template <typename T>
+__global__ void fused_moe_w2_accum_q4_kernel(
+    const ResidentExpertPtrs* __restrict__ experts, int num_experts,
+    const int* __restrict__ topk_ids, const float* __restrict__ topk_wts, int top_k,
+    const T* __restrict__ act_in, T* __restrict__ out_16, float* __restrict__ out_f32,
+    int hidden_size, int inter_size, int group_size, float w2_scale,
+    int ep_world, int ep_rank) {
+  const int row = blockIdx.x * blockDim.y + threadIdx.y;
+  if (row >= hidden_size) return;
+
+  const int lane = threadIdx.x;
+  const int words_per_row = inter_size / 8;
+  const int groups_per_row = inter_size / group_size;
+
+  float total_acc = 0.0f;
+  for (int k = 0; k < top_k; ++k) {
+    const int eid = topk_ids[k];
+    if (eid < 0 || eid >= num_experts) continue;
+    if (ep_world > 1 && (((eid % ep_world) + ep_world) % ep_world) != ep_rank) continue;
+    const ResidentExpertPtrs ep = experts[eid];
+    if (!ep.down_w || !ep.down_s) continue;
+
+    const uint32_t* w_row = static_cast<const uint32_t*>(ep.down_w) + static_cast<size_t>(row) * words_per_row;
+    const T* s_row = static_cast<const T*>(ep.down_s) + static_cast<size_t>(row) * groups_per_row;
+    const T* b_row = ep.down_b ? (static_cast<const T*>(ep.down_b) + static_cast<size_t>(row) * groups_per_row) : nullptr;
+    const uint4* a_v = reinterpret_cast<const uint4*>(act_in + static_cast<size_t>(k) * inter_size);
+
+    float acc = 0.0f;
+    for (int wi = lane; wi < words_per_row; wi += 32) {
+      const uint32_t packed = w_row[wi];
+      const int g = (wi * 8) / group_size;
+      const float sc = to_f32(s_row[g]);
+      const float bz = b_row ? to_f32(b_row[g]) : 0.0f;
+      const uint4 av4 = a_v[wi];
+      const T* ap = reinterpret_cast<const T*>(&av4);
+      float dq = 0.0f;
+      float sum_a = 0.0f;
+      #pragma unroll
+      for (int b = 0; b < 8; ++b) {
+        const float av = to_f32(ap[b]);
+        dq += static_cast<float>((packed >> (b * 4)) & 0xFu) * av;
+        sum_a += av;
+      }
+      acc += dq * sc + sum_a * bz;
+    }
+    total_acc += acc * (topk_wts[k] * w2_scale);
+  }
+
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    total_acc += __shfl_down_sync(0xFFFFFFFFu, total_acc, off);
+  }
+  if (lane == 0) {
+    if (out_f32) {
+      out_f32[row] = total_acc;
+    } else {
+      out_16[row] = from_f32<T>(total_acc);
+    }
+  }
+}
+
+}  // namespace
+
+void launch_fused_moe_1tok(const ResidentExpertPtrs* d_experts, int num_experts,
+                           const int* d_topk_ids, const float* d_topk_wts, int top_k,
+                           const void* d_x, void* d_act_scratch,
+                           void* out_16, float* out_f32,
+                           int hidden_size, int inter_size,
+                           bool is_nvfp4, int group_size,
+                           float gate_softcap, float up_softcap,
+                           float w13_global_scale, float w2_global_scale,
+                           int ep_world, int ep_rank,
+                           bool is_bf16, cudaStream_t stream) {
+  if (top_k <= 0 || hidden_size <= 0 || inter_size <= 0) return;
+  dim3 block(32, 4);
+  dim3 grid_w13((inter_size + 3) / 4, top_k);
+  int grid_w2 = (hidden_size + 3) / 4;
+
+  if (is_nvfp4) {
+    if (is_bf16) {
+      fused_moe_w13_swiglu_nvfp4_kernel<__nv_bfloat16><<<grid_w13, block, 0, stream>>>(
+          d_experts, num_experts, d_topk_ids,
+          static_cast<const __nv_bfloat16*>(d_x), static_cast<__nv_bfloat16*>(d_act_scratch),
+          hidden_size, inter_size, gate_softcap, up_softcap, w13_global_scale, ep_world, ep_rank);
+      fused_moe_w2_accum_nvfp4_kernel<__nv_bfloat16><<<grid_w2, block, 0, stream>>>(
+          d_experts, num_experts, d_topk_ids, d_topk_wts, top_k,
+          static_cast<const __nv_bfloat16*>(d_act_scratch), static_cast<__nv_bfloat16*>(out_16), out_f32,
+          hidden_size, inter_size, w2_global_scale, ep_world, ep_rank);
+    } else {
+      fused_moe_w13_swiglu_nvfp4_kernel<__half><<<grid_w13, block, 0, stream>>>(
+          d_experts, num_experts, d_topk_ids,
+          static_cast<const __half*>(d_x), static_cast<__half*>(d_act_scratch),
+          hidden_size, inter_size, gate_softcap, up_softcap, w13_global_scale, ep_world, ep_rank);
+      fused_moe_w2_accum_nvfp4_kernel<__half><<<grid_w2, block, 0, stream>>>(
+          d_experts, num_experts, d_topk_ids, d_topk_wts, top_k,
+          static_cast<const __half*>(d_act_scratch), static_cast<__half*>(out_16), out_f32,
+          hidden_size, inter_size, w2_global_scale, ep_world, ep_rank);
+    }
+  } else {
+    if (is_bf16) {
+      fused_moe_w13_swiglu_q4_kernel<__nv_bfloat16><<<grid_w13, block, 0, stream>>>(
+          d_experts, num_experts, d_topk_ids,
+          static_cast<const __nv_bfloat16*>(d_x), static_cast<__nv_bfloat16*>(d_act_scratch),
+          hidden_size, inter_size, group_size, gate_softcap, up_softcap, w13_global_scale, ep_world, ep_rank);
+      fused_moe_w2_accum_q4_kernel<__nv_bfloat16><<<grid_w2, block, 0, stream>>>(
+          d_experts, num_experts, d_topk_ids, d_topk_wts, top_k,
+          static_cast<const __nv_bfloat16*>(d_act_scratch), static_cast<__nv_bfloat16*>(out_16), out_f32,
+          hidden_size, inter_size, group_size, w2_global_scale, ep_world, ep_rank);
+    } else {
+      fused_moe_w13_swiglu_q4_kernel<__half><<<grid_w13, block, 0, stream>>>(
+          d_experts, num_experts, d_topk_ids,
+          static_cast<const __half*>(d_x), static_cast<__half*>(d_act_scratch),
+          hidden_size, inter_size, group_size, gate_softcap, up_softcap, w13_global_scale, ep_world, ep_rank);
+      fused_moe_w2_accum_q4_kernel<__half><<<grid_w2, block, 0, stream>>>(
+          d_experts, num_experts, d_topk_ids, d_topk_wts, top_k,
+          static_cast<const __half*>(d_act_scratch), static_cast<__half*>(out_16), out_f32,
+          hidden_size, inter_size, group_size, w2_global_scale, ep_world, ep_rank);
+    }
+  }
+}
+
 }  // namespace veystrix::engine::cuda::kernels

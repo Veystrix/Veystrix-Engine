@@ -461,6 +461,196 @@ __global__ void rel_sink_attn_paged_kernel(const T* __restrict__ q,
   }
 }
 
+// Split-Q shared-memory tiled FlashAttention-2 prefill kernel (paged KV) for head_dim <= 128.
+// 8 warps (256 threads) per block handle Br = 16 queries (2 queries/warp), sharing Bc = 32
+// K/V vectors loaded cooperatively into 16 KB shared memory -> 16x less HBM traffic.
+template <typename T>
+__global__ void rel_sink_attn_paged_prefill_tiled_kernel(
+    const T* __restrict__ q,
+    const T* const* __restrict__ k_pages,
+    const T* const* __restrict__ v_pages,
+    int page_tokens,
+    const float* __restrict__ rel_logits,
+    const float* __restrict__ sink,
+    T* __restrict__ out,
+    int num_q_heads, int num_kv_heads,
+    int head_dim, int q_len, int kv_len,
+    int rel_max, float scale, int sliding_window,
+    bool causal) {
+  constexpr int kNumWarps = 8;
+  constexpr int kQPerWarp = 2;
+  constexpr int kBr = kNumWarps * kQPerWarp;  // 16 queries per block
+  constexpr int kBc = 32;                     // 32 KV tokens per tile
+  constexpr int kMaxRegs = 4;                 // head_dim <= 128 (32 * 4 = 128)
+
+  const int q_block = blockIdx.x * kBr;
+  const int h = blockIdx.y;
+  if (q_block >= q_len || h >= num_q_heads) return;
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  const int gqa = num_q_heads / num_kv_heads;
+  const int kvh = h / gqa;
+  const int n_regs = (head_dim + 31) / 32;
+
+  const int qi[kQPerWarp] = {q_block + wid * 2, q_block + wid * 2 + 1};
+  const bool valid_q[kQPerWarp] = {qi[0] < q_len, qi[1] < q_len};
+  int q_pos[kQPerWarp];
+  int q_j_start[kQPerWarp];
+  int q_j_end[kQPerWarp];
+  const float* rel_row[kQPerWarp];
+
+  float q_reg[kQPerWarp][kMaxRegs];
+  float acc[kQPerWarp][kMaxRegs];
+  float max_score[kQPerWarp];
+  float sum_exp[kQPerWarp];
+
+  #pragma unroll
+  for (int u = 0; u < kQPerWarp; ++u) {
+    if (valid_q[u]) {
+      q_pos[u] = (kv_len - q_len) + qi[u];
+      q_j_end[u] = causal ? q_pos[u] : (kv_len - 1);
+      q_j_start[u] = (sliding_window > 0 && q_j_end[u] - sliding_window + 1 > 0)
+                         ? (q_j_end[u] - sliding_window + 1)
+                         : 0;
+      rel_row[u] = rel_logits ? (rel_logits + (static_cast<size_t>(h) * q_len + qi[u]) * rel_max) : nullptr;
+      const T* q_vec = q + (static_cast<size_t>(qi[u]) * num_q_heads + h) * head_dim;
+      #pragma unroll
+      for (int r = 0; r < kMaxRegs; ++r) {
+        int d = lane + r * 32;
+        q_reg[u][r] = (d < head_dim) ? to_f32(q_vec[d]) : 0.0f;
+        acc[u][r] = 0.0f;
+      }
+      max_score[u] = sink ? sink[static_cast<size_t>(h) * q_len + qi[u]] : -FLT_MAX;
+      sum_exp[u] = sink ? 1.0f : 0.0f;
+    } else {
+      q_pos[u] = 0;
+      q_j_start[u] = 0;
+      q_j_end[u] = -1;
+      rel_row[u] = nullptr;
+      #pragma unroll
+      for (int r = 0; r < kMaxRegs; ++r) {
+        q_reg[u][r] = 0.0f;
+        acc[u][r] = 0.0f;
+      }
+      max_score[u] = -FLT_MAX;
+      sum_exp[u] = 0.0f;
+    }
+  }
+
+  // Block-wide KV range across all 16 queries in this block
+  const int first_q_pos = (kv_len - q_len) + q_block;
+  const int last_qi = (q_block + kBr - 1 < q_len) ? (q_block + kBr - 1) : (q_len - 1);
+  const int last_q_pos = (kv_len - q_len) + last_qi;
+  const int blk_j_end = causal ? last_q_pos : (kv_len - 1);
+  const int blk_j_start = (sliding_window > 0 && first_q_pos - sliding_window + 1 > 0)
+                              ? (first_q_pos - sliding_window + 1)
+                              : 0;
+
+  __shared__ T smem_k[kBc][128];
+  __shared__ T smem_v[kBc][128];
+
+  const int load_c = tid >> 3;     // [0..31] KV slot in tile
+  const int load_seg = tid & 7;    // [0..7] 8 threads per KV vector
+
+  for (int j_base = blk_j_start; j_base <= blk_j_end; j_base += kBc) {
+    const int tile_len = ((blk_j_end - j_base + 1) < kBc) ? (blk_j_end - j_base + 1) : kBc;
+
+    // Cooperative coalesced load of K/V tile into shared memory
+    if (load_c < tile_len) {
+      const int j = j_base + load_c;
+      const int pg = j / page_tokens;
+      const int off_in_pg = j - pg * page_tokens;
+      const size_t kv_off = (static_cast<size_t>(off_in_pg) * num_kv_heads + kvh) * head_dim;
+      const T* k_vec = k_pages[pg] + kv_off;
+      const T* v_vec = v_pages[pg] + kv_off;
+      if (head_dim == 128) {
+        // 8 threads x 2 uint4 (16 elems) = 128 elems/row
+        const uint4* k4 = reinterpret_cast<const uint4*>(k_vec);
+        const uint4* v4 = reinterpret_cast<const uint4*>(v_vec);
+        uint4* sk4 = reinterpret_cast<uint4*>(smem_k[load_c]);
+        uint4* sv4 = reinterpret_cast<uint4*>(smem_v[load_c]);
+        sk4[load_seg] = k4[load_seg];
+        sk4[load_seg + 8] = k4[load_seg + 8];
+        sv4[load_seg] = v4[load_seg];
+        sv4[load_seg + 8] = v4[load_seg + 8];
+      } else {
+        for (int d = load_seg; d < head_dim; d += 8) {
+          smem_k[load_c][d] = k_vec[d];
+          smem_v[load_c][d] = v_vec[d];
+        }
+      }
+    }
+    __syncthreads();
+
+    // Each warp processes all `tile_len` keys for its 2 queries from shared memory
+    for (int c = 0; c < tile_len; ++c) {
+      const int j = j_base + c;
+      float k_reg[kMaxRegs];
+      float v_reg[kMaxRegs];
+      #pragma unroll
+      for (int r = 0; r < kMaxRegs; ++r) {
+        int d = lane + r * 32;
+        k_reg[r] = (d < head_dim) ? to_f32(smem_k[c][d]) : 0.0f;
+        v_reg[r] = (d < head_dim) ? to_f32(smem_v[c][d]) : 0.0f;
+      }
+
+      #pragma unroll
+      for (int u = 0; u < kQPerWarp; ++u) {
+        if (!valid_q[u] || j < q_j_start[u] || j > q_j_end[u]) continue;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < kMaxRegs; ++r) {
+          if (r < n_regs) dot += q_reg[u][r] * k_reg[r];
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+        }
+        float s = dot * scale;
+        int rel_dist = q_pos[u] - j;
+        if (rel_row[u] && rel_dist >= 0 && rel_dist < rel_max) {
+          s += rel_row[u][rel_dist];
+        }
+        if (s > max_score[u]) {
+          float rescale = (sum_exp[u] > 0.0f) ? expf(max_score[u] - s) : 0.0f;
+          #pragma unroll
+          for (int r = 0; r < kMaxRegs; ++r) {
+            if (r < n_regs) acc[u][r] = acc[u][r] * rescale + v_reg[r];
+          }
+          sum_exp[u] = sum_exp[u] * rescale + 1.0f;
+          max_score[u] = s;
+        } else {
+          float p = expf(s - max_score[u]);
+          #pragma unroll
+          for (int r = 0; r < kMaxRegs; ++r) {
+            if (r < n_regs) acc[u][r] += p * v_reg[r];
+          }
+          sum_exp[u] += p;
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  #pragma unroll
+  for (int u = 0; u < kQPerWarp; ++u) {
+    if (!valid_q[u]) continue;
+    T* o_vec = out + (static_cast<size_t>(qi[u]) * num_q_heads + h) * head_dim;
+    const float inv_sum = (sum_exp[u] > 0.0f) ? (1.0f / sum_exp[u]) : 0.0f;
+    #pragma unroll
+    for (int r = 0; r < kMaxRegs; ++r) {
+      if (r < n_regs) {
+        int d = lane + r * 32;
+        if (d < head_dim) {
+          o_vec[d] = from_f32<T>(acc[u][r] * inv_sum);
+        }
+      }
+    }
+  }
+}
+
 __device__ __forceinline__ float unpack_nbits(const uint8_t* packed, int idx, int bits) {
   int bit_pos = idx * bits;
   int byte_idx = bit_pos >> 3;
@@ -607,6 +797,34 @@ void launch_rel_sink_attn_paged(const void* q,
                                 bool is_bf16, cudaStream_t stream, int sliding_window,
                                 bool causal) {
   if (q_len <= 0 || kv_len <= 0 || page_tokens <= 0) return;
+  // Split-Q shared-memory tiled FlashAttention-2 prefill (16 queries/block sharing 32-key tiles)
+  if (q_len >= 16 && head_dim <= 128) {
+    dim3 grid((q_len + 15) / 16, num_q_heads);
+    if (is_bf16) {
+      rel_sink_attn_paged_prefill_tiled_kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(q),
+          reinterpret_cast<const __nv_bfloat16* const*>(k_pages),
+          reinterpret_cast<const __nv_bfloat16* const*>(v_pages),
+          page_tokens,
+          static_cast<const float*>(rel_logits),
+          static_cast<const float*>(sink),
+          static_cast<__nv_bfloat16*>(out),
+          num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale, sliding_window,
+          causal);
+    } else {
+      rel_sink_attn_paged_prefill_tiled_kernel<__half><<<grid, 256, 0, stream>>>(
+          static_cast<const __half*>(q),
+          reinterpret_cast<const __half* const*>(k_pages),
+          reinterpret_cast<const __half* const*>(v_pages),
+          page_tokens,
+          static_cast<const float*>(rel_logits),
+          static_cast<const float*>(sink),
+          static_cast<__half*>(out),
+          num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale, sliding_window,
+          causal);
+    }
+    return;
+  }
   dim3 grid(q_len, num_q_heads);
   const bool use_multiwarp = (head_dim <= 256 && kv_len > 32);
   if (use_multiwarp) {

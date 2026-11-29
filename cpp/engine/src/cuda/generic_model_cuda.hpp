@@ -110,6 +110,14 @@ struct CudaLayerDesc {
   TensorView mlp_sconv;       // baked [H, 4] compute dtype
   TensorView q_in_norm, k_in_norm, v_in_norm;
   LoopGateCuda loop_gate;
+
+  // Device-side resident MoE pointer tables (per GPU) for zero-sync 1-token decode
+  std::vector<void*> d_resident_experts;  // each is kernels::ResidentExpertPtrs[num_experts]
+  bool fused_moe_ready = false;
+  bool fused_moe_nvfp4 = false;
+  int fused_moe_group_size = 64;
+  float fused_moe_w13_scale = 1.0f;
+  float fused_moe_w2_scale = 1.0f;
 };
 
 // Recipe-driven CUDA Generic Model implementing IBackendOps.

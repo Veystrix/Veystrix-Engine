@@ -172,4 +172,26 @@ void launch_argmax_16(const void* logits_16, int n, int* out_idx,
                       bool is_bf16, cudaStream_t stream,
                       float* out_prob = nullptr);
 
+struct ResidentExpertPtrs {
+  const void* gate_w = nullptr;
+  const void* gate_s = nullptr;
+  const void* gate_b = nullptr;
+  const void* down_w = nullptr;
+  const void* down_s = nullptr;
+  const void* down_b = nullptr;
+};
+
+// Zero-sync GPU-side fused MoE 1-token decode for fused_w13 (NVFP4 g=16 or Affine Q4)
+// using a device pointer table `d_experts[num_experts]`.
+void launch_fused_moe_1tok(const ResidentExpertPtrs* d_experts, int num_experts,
+                           const int* d_topk_ids, const float* d_topk_wts, int top_k,
+                           const void* d_x, void* d_act_scratch,
+                           void* out_16, float* out_f32,
+                           int hidden_size, int inter_size,
+                           bool is_nvfp4, int group_size,
+                           float gate_softcap, float up_softcap,
+                           float w13_global_scale, float w2_global_scale,
+                           int ep_world, int ep_rank,
+                           bool is_bf16, cudaStream_t stream);
+
 }  // namespace veystrix::engine::cuda::kernels

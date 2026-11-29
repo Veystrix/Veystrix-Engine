@@ -174,6 +174,7 @@ class ExpertCache {
   void run_cpu_misses(const std::vector<CpuTask>& tasks);
 
   ExpertCacheStats stats() const;
+  bool has_evicted() const { return evictions_ > 0; }
 
  private:
   struct EmaEntry {

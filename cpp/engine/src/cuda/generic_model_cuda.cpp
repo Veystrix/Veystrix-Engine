@@ -974,6 +974,94 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
     }
   }
 
+  // Build device-side resident MoE pointer tables (6 KB/layer) for zero-sync 1-token decode
+  int fused_moe_layers = 0;
+  for (const auto& plan : moe_plans) {
+    auto& ld = layers_[static_cast<size_t>(plan.layer_idx)];
+    const int E = ld.moe_cfg.num_experts;
+    const int H = ld.moe_cfg.hidden_size;
+    const int I = ld.moe_cfg.intermediate_size;
+    if (E <= 0 || H <= 0 || I <= 0) continue;
+
+    std::vector<std::vector<kernels::ResidentExpertPtrs>> h_tbl(
+        static_cast<size_t>(ngpu), std::vector<kernels::ResidentExpertPtrs>(static_cast<size_t>(E)));
+    bool all_ok = true;
+    bool meta_set = false;
+    bool is_nvfp4 = false;
+    int group_size = 64;
+    float w13_sc = 1.0f;
+    float w2_sc = 1.0f;
+
+    for (int e = 0; e < E; ++e) {
+      const int owner = (ep_enabled_ && ngpu >= 2) ? (e % ngpu) : plan.dev_idx;
+      auto* ec = expert_caches_[static_cast<size_t>(owner)].get();
+      ExpertCache::BatchLookupResult r{};
+      if (!ec->lookup_batch(plan.layer_idx, &e, 1, &r) || !r.slot || !r.slot->d_blob || !r.hw) {
+        all_ok = false;
+        break;
+      }
+      const auto* hw = r.hw;
+      const bool e_nvfp4 = (hw->quant_mode == "nvfp4");
+      const bool supported =
+          hw->fused_w13 && hw->quantized &&
+          (e_nvfp4 ? (hw->group_size == 16 && (H & 15) == 0 && (I & 15) == 0)
+                   : (hw->bits == 4 && (H & 7) == 0 && (I & 7) == 0));
+      if (!supported) {
+        all_ok = false;
+        break;
+      }
+      if (!meta_set) {
+        is_nvfp4 = e_nvfp4;
+        group_size = hw->group_size;
+        w13_sc = hw->w13_global_scale;
+        w2_sc = hw->w2_global_scale;
+        meta_set = true;
+      } else if (e_nvfp4 != is_nvfp4 || hw->group_size != group_size) {
+        all_ok = false;
+        break;
+      }
+      const uint8_t* base = static_cast<const uint8_t*>(r.slot->d_blob);
+      auto& dst = h_tbl[static_cast<size_t>(owner)][static_cast<size_t>(e)];
+      dst.gate_w = base + r.slot->gate_w_off;
+      dst.gate_s = base + r.slot->gate_s_off;
+      dst.gate_b = r.slot->has_gate_b ? (base + r.slot->gate_b_off) : nullptr;
+      dst.down_w = base + r.slot->down_w_off;
+      dst.down_s = base + r.slot->down_s_off;
+      dst.down_b = r.slot->has_down_b ? (base + r.slot->down_b_off) : nullptr;
+    }
+
+    if (all_ok && meta_set) {
+      ld.d_resident_experts.assign(static_cast<size_t>(ngpu), nullptr);
+      const size_t tbl_bytes = static_cast<size_t>(E) * sizeof(kernels::ResidentExpertPtrs);
+      bool alloc_ok = true;
+      for (int g = 0; g < ngpu; ++g) {
+        if (!ep_enabled_ && g != plan.dev_idx) continue;
+        VX_CUDA_CHECK(cudaSetDevice(ctx_.device(g).caps.device_id));
+        void* d_tbl = slabs_[static_cast<size_t>(g)]->alloc(SlabRegion::ResidentCore, tbl_bytes);
+        if (!d_tbl) {
+          alloc_ok = false;
+          break;
+        }
+        VX_CUDA_CHECK(cudaMemcpy(d_tbl, h_tbl[static_cast<size_t>(g)].data(),
+                                 tbl_bytes, cudaMemcpyHostToDevice));
+        ld.d_resident_experts[static_cast<size_t>(g)] = d_tbl;
+      }
+      if (alloc_ok) {
+        ld.fused_moe_ready = true;
+        ld.fused_moe_nvfp4 = is_nvfp4;
+        ld.fused_moe_group_size = group_size;
+        ld.fused_moe_w13_scale = w13_sc;
+        ld.fused_moe_w2_scale = w2_sc;
+        ++fused_moe_layers;
+      }
+    }
+  }
+  if (verbose_ && fused_moe_layers > 0) {
+    std::fprintf(stderr, "[veystrix-cuda] open: enabled zero-sync fused MoE decode for %d/%zu layers (%.2fs)\n",
+                 fused_moe_layers, moe_plans.size(), open_sec());
+    std::fflush(stderr);
+  }
+
   if (verbose_) {
     for (int i = 0; i < ngpu; ++i) {
       const auto& caps = ctx_.device(i).caps;
@@ -1542,6 +1630,87 @@ void GenericModelCuda::moe_hybrid_forward(int layer_idx, const TensorView& x,
     kernels::launch_topk_softmax(router_logits.data, d_ids, d_wts,
                                  seq_len, E, K, cfg.norm_topk_prob,
                                  cfg.routed_scaling_factor, is_bf16, dev.compute_stream);
+  }
+
+  // Zero-sync GPU-side fused MoE decode fast path (seq_len == 1, all experts resident, 0 evictions)
+  if (seq_len == 1 && ld.fused_moe_ready) {
+    bool any_evicted = false;
+    for (int g = 0; g < ngpu; ++g) {
+      if (expert_caches_[static_cast<size_t>(g)] &&
+          expert_caches_[static_cast<size_t>(g)]->has_evicted()) {
+        any_evicted = true;
+        break;
+      }
+    }
+    if (!any_evicted) {
+      const int I = cfg.intermediate_size;
+      if (!ep_enabled_ || ngpu < 2) {
+        if (dev_idx < static_cast<int>(ld.d_resident_experts.size()) &&
+            ld.d_resident_experts[static_cast<size_t>(dev_idx)]) {
+          void* d_act = scr0.ensure(scr0.d_moe_act, scr0.moe_act_bytes, static_cast<size_t>(K * I) * 2);
+          kernels::launch_fused_moe_1tok(
+              static_cast<const kernels::ResidentExpertPtrs*>(ld.d_resident_experts[static_cast<size_t>(dev_idx)]),
+              E, d_ids, d_wts, K, x.data, d_act, out.data, nullptr,
+              H, I, ld.fused_moe_nvfp4, ld.fused_moe_group_size,
+              ld.moe_gate_softcap, ld.moe_up_softcap,
+              ld.fused_moe_w13_scale, ld.fused_moe_w2_scale,
+              /*ep_world=*/1, /*ep_rank=*/0, is_bf16, dev.compute_stream);
+          return;
+        }
+      } else {
+        // Zero-sync EP=ngpu fused decode: async P2P broadcast of x/ids/wts -> concurrent fused MoE -> P2P reduce
+        const size_t x_bytes = static_cast<size_t>(H) * 2;
+        const size_t ids_bytes = static_cast<size_t>(K) * sizeof(int);
+        const size_t wts_bytes = static_cast<size_t>(K) * sizeof(float);
+        const size_t out_f32_bytes = static_cast<size_t>(H) * sizeof(float);
+        float* d_out_f32 = static_cast<float*>(scr0.ensure(
+            scr0.d_moe_out_f32, scr0.moe_out_f32_bytes, out_f32_bytes));
+
+        for (int g = 0; g < ngpu; ++g) {
+          if (g == dev_idx) continue;
+          auto& scrg = dev_scratch_[static_cast<size_t>(g)];
+          void* d_xg = scrg.ensure(scrg.d_moe_ep_x, scrg.moe_ep_x_bytes, x_bytes);
+          void* d_ids_g = scrg.ensure(scrg.d_moe_ids, scrg.moe_ids_bytes, ids_bytes);
+          void* d_wts_g = scrg.ensure(scrg.d_moe_wts, scrg.moe_wts_bytes, wts_bytes);
+          copy_between_devices(dev_idx, x.data, g, d_xg, x_bytes);
+          copy_between_devices(dev_idx, d_ids, g, d_ids_g, ids_bytes);
+          copy_between_devices(dev_idx, d_wts, g, d_wts_g, wts_bytes);
+        }
+
+        for (int g = 0; g < ngpu; ++g) {
+          const auto& dev_g = ctx_.device(g);
+          VX_CUDA_CHECK(cudaSetDevice(dev_g.caps.device_id));
+          auto& scrg = dev_scratch_[static_cast<size_t>(g)];
+          const void* d_xg = (g == dev_idx) ? x.data : scrg.d_moe_ep_x;
+          const int* d_ids_g = (g == dev_idx) ? d_ids : static_cast<const int*>(scrg.d_moe_ids);
+          const float* d_wts_g = (g == dev_idx) ? d_wts : static_cast<const float*>(scrg.d_moe_wts);
+          float* d_og = (g == dev_idx) ? d_out_f32
+                                       : static_cast<float*>(scrg.ensure(scrg.d_moe_out_f32, scrg.moe_out_f32_bytes, out_f32_bytes));
+          void* d_act_g = scrg.ensure(scrg.d_moe_act, scrg.moe_act_bytes, static_cast<size_t>(K * I) * 2);
+          const bool g_bf16 = (dev_g.caps.preferred_precision == ComputePrecision::BF16);
+          kernels::launch_fused_moe_1tok(
+              static_cast<const kernels::ResidentExpertPtrs*>(ld.d_resident_experts[static_cast<size_t>(g)]),
+              E, d_ids_g, d_wts_g, K, d_xg, d_act_g, nullptr, d_og,
+              H, I, ld.fused_moe_nvfp4, ld.fused_moe_group_size,
+              ld.moe_gate_softcap, ld.moe_up_softcap,
+              ld.fused_moe_w13_scale, ld.fused_moe_w2_scale,
+              /*ep_world=*/ngpu, /*ep_rank=*/g, g_bf16, dev_g.compute_stream);
+        }
+
+        float* d_ep_tmp = static_cast<float*>(scr0.ensure(
+            scr0.d_moe_ep_f32, scr0.moe_ep_f32_bytes, out_f32_bytes));
+        for (int g = 0; g < ngpu; ++g) {
+          if (g == dev_idx) continue;
+          copy_between_devices(g, dev_scratch_[static_cast<size_t>(g)].d_moe_out_f32,
+                               dev_idx, d_ep_tmp, out_f32_bytes);
+          VX_CUDA_CHECK(cudaSetDevice(dev.caps.device_id));
+          kernels::launch_add_f32_inplace(d_out_f32, d_ep_tmp, H, dev.compute_stream);
+        }
+        VX_CUDA_CHECK(cudaSetDevice(dev.caps.device_id));
+        kernels::launch_f32_to_compute16(d_out_f32, out.data, H, is_bf16, dev.compute_stream);
+        return;
+      }
+    }
   }
 
   // Copy only the tiny top-K ids and weights into reusable pinned host memory

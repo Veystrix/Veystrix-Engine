@@ -9,8 +9,10 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <stdexcept>
+#include <thread>
 
 namespace veystrix::engine::generic {
 
@@ -138,7 +140,34 @@ void StIndex::read_raw(const std::string& name, void* dst, size_t bytes) const {
   if (static_cast<int64_t>(bytes) < t.nbytes) {
     throw std::runtime_error("generic: read_raw buffer too small for " + name);
   }
-  pread_full(load_fd(t.shard, t.fd), dst, t.nbytes, t.offset);
+  const int fd = load_fd(t.shard, t.fd);
+  constexpr int64_t kChunkMin = 16LL << 20;  // 16 MiB per stream
+  if (t.nbytes >= 2 * kChunkMin) {
+    const int n_chunks = static_cast<int>(std::min<int64_t>(8, t.nbytes / kChunkMin));
+    const int64_t chunk_sz = (t.nbytes + n_chunks - 1) / n_chunks;
+    std::vector<std::thread> threads;
+    std::vector<std::exception_ptr> errors(static_cast<size_t>(n_chunks), nullptr);
+    threads.reserve(static_cast<size_t>(n_chunks));
+    auto* base_dst = static_cast<uint8_t*>(dst);
+    for (int i = 0; i < n_chunks; ++i) {
+      const int64_t off_in = static_cast<int64_t>(i) * chunk_sz;
+      const int64_t len = std::min<int64_t>(chunk_sz, t.nbytes - off_in);
+      if (len <= 0) break;
+      threads.emplace_back([&, i, off_in, len]() {
+        try {
+          pread_full(fd, base_dst + off_in, len, t.offset + off_in);
+        } catch (...) {
+          errors[static_cast<size_t>(i)] = std::current_exception();
+        }
+      });
+    }
+    for (auto& th : threads) th.join();
+    for (const auto& ep : errors) {
+      if (ep) std::rethrow_exception(ep);
+    }
+  } else {
+    pread_full(fd, dst, t.nbytes, t.offset);
+  }
   loaded_bytes_.fetch_add(t.nbytes, std::memory_order_relaxed);
 }
 

@@ -783,7 +783,7 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
       if (loader.has(ppfx + "up_proj.weight")) ld.up_proj = loader.load_linear_vram(ppfx + "up_proj");
       if (loader.has(ppfx + "down_proj.weight")) ld.down_proj = loader.load_linear_vram(ppfx + "down_proj");
     }
-    if (verbose_ && (l == 0 || (l + 1) % 4 == 0 || l + 1 == num_layers_)) {
+    if (verbose_) {
       std::fprintf(stderr, "[veystrix-cuda] open: loaded layer %d/%d (%.2fs)\n",
                    l + 1, num_layers_, open_sec());
       std::fflush(stderr);

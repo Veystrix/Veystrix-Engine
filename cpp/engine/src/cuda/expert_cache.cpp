@@ -299,6 +299,25 @@ const HostExpertWeights* ExpertCache::get_host_expert(const ExpertKey& key) cons
   return (it == host_experts_.end()) ? nullptr : &it->second;
 }
 
+void ExpertCache::release_host_weights(const ExpertKey& key) {
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it = host_experts_.find(key);
+  if (it == host_experts_.end()) return;
+  auto clear_vec = [](std::vector<uint8_t>& v) {
+    v.clear();
+    v.shrink_to_fit();
+  };
+  clear_vec(it->second.gate_w);
+  clear_vec(it->second.gate_s);
+  clear_vec(it->second.gate_b);
+  clear_vec(it->second.up_w);
+  clear_vec(it->second.up_s);
+  clear_vec(it->second.up_b);
+  clear_vec(it->second.down_w);
+  clear_vec(it->second.down_s);
+  clear_vec(it->second.down_b);
+}
+
 void ExpertCache::pin_keys(const std::vector<ExpertKey>& keys) {
   std::lock_guard<std::mutex> lock(mu_);
   for (const auto& k : keys) {
@@ -480,6 +499,9 @@ const VramExpertSlot* ExpertCache::promote_async(const ExpertKey& key, cudaStrea
   slot.down_w_off = dw_off;
   slot.down_s_off = ds_off;
   slot.down_b_off = db_off;
+  slot.has_gate_b = !hw.gate_b.empty();
+  slot.has_up_b = !hw.up_b.empty();
+  slot.has_down_b = !hw.down_b.empty();
 
   if (ctx_ && ctx_->is_initialized() && packed_bytes > 0) {
     VX_CUDA_CHECK(cudaSetDevice(ctx_->device(device_idx_).caps.device_id));

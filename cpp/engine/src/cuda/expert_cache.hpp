@@ -67,6 +67,7 @@ struct VramExpertSlot {
   size_t gate_w_off = 0, gate_s_off = 0, gate_b_off = 0;
   size_t up_w_off = 0, up_s_off = 0, up_b_off = 0;
   size_t down_w_off = 0, down_s_off = 0, down_b_off = 0;
+  bool has_gate_b = false, has_up_b = false, has_down_b = false;
 
   bool alive = false;     // false once d_blob has been freed by evict_bytes()
   bool occupied = false;
@@ -101,6 +102,9 @@ class ExpertCache {
   // Register an expert in Host RAM (called once at model load).
   void register_host_expert(HostExpertWeights expert);
   const HostExpertWeights* get_host_expert(const ExpertKey& key) const;
+  // Release host-RAM weight payloads for an expert already resident in VRAM
+  // (preserves metadata so GPU execution works without holding a duplicate 13.8 GB RAM copy).
+  void release_host_weights(const ExpertKey& key);
 
   // Lookup expert in VRAM cache; updates S3-FIFO/EMA state in O(1).
   // Returns nullptr on cache miss.

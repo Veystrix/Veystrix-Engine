@@ -847,16 +847,31 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
       expert_caches_[static_cast<size_t>(i)]->init(
           &ctx_, slabs_[static_cast<size_t>(i)].get(), i, slot_sz, max_slots, /*cpu_threads=*/0);
       int preloaded = 0;
+      std::vector<ExpertKey> preloaded_keys;
+      preloaded_keys.reserve(static_cast<size_t>(max_slots));
       for (auto& hw : pending_experts[static_cast<size_t>(i)]) {
         ExpertKey key = hw.key;
         expert_caches_[static_cast<size_t>(i)]->register_host_expert(std::move(hw));
         if (preloaded < max_slots) {
           if (expert_caches_[static_cast<size_t>(i)]->promote_async(key, ctx_.device(i).h2d_stream)) {
             ++preloaded;
+            preloaded_keys.push_back(key);
           }
         }
       }
+      pending_experts[static_cast<size_t>(i)].clear();
+      pending_experts[static_cast<size_t>(i)].shrink_to_fit();
       VX_CUDA_CHECK(cudaStreamSynchronize(ctx_.device(i).h2d_stream));
+      // When all experts are VRAM-resident with >= 1 GiB free headroom, release duplicate
+      // host weight buffers so Linux page cache keeps the safetensors shards hot in RAM.
+      const SlabStats post_st_chk = slabs_[static_cast<size_t>(i)]->stats();
+      if (preloaded == static_cast<int>(n_exp) &&
+          post_st_chk.free_bytes >= (1024ULL * 1024 * 1024) &&
+          env_flag_set("VEYSTRIX_CUDA_DROP_HOST_EXPERTS", true)) {
+        for (const auto& k : preloaded_keys) {
+          expert_caches_[static_cast<size_t>(i)]->release_host_weights(k);
+        }
+      }
       if (verbose_) {
         const auto& caps = ctx_.device(i).caps;
         const SlabStats post_st = slabs_[static_cast<size_t>(i)]->stats();
@@ -1121,9 +1136,9 @@ void GenericModelCuda::run_moe_device_subset(
 
     if (slot && slot->d_blob) {
       const uint8_t* base = static_cast<const uint8_t*>(slot->d_blob);
-      const void* gb = hw->gate_b.empty() ? nullptr : (base + slot->gate_b_off);
-      const void* ub = hw->up_b.empty() ? nullptr : (base + slot->up_b_off);
-      const void* db = hw->down_b.empty() ? nullptr : (base + slot->down_b_off);
+      const void* gb = slot->has_gate_b ? (base + slot->gate_b_off) : nullptr;
+      const void* ub = slot->has_up_b ? (base + slot->up_b_off) : nullptr;
+      const void* db = slot->has_down_b ? (base + slot->down_b_off) : nullptr;
       const bool is_nvfp4 = (hw->quant_mode == "nvfp4");
       const int cnt = static_cast<int>(tok_list.size());
       const float extra_scale =

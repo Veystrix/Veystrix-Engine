@@ -233,9 +233,10 @@ class GenericModelCuda final : public IBackendOps {
   bool tie_word_embeddings_ = false;
   std::vector<CudaLayerDesc> layers_;
 
-  // Reusable device scratch per device
+  // Reusable device scratch per device (routed through VramSlab::Scratch when available)
   struct DeviceScratch {
     int device_id = 0;
+    VramSlab* slab = nullptr;
     void* d_dequant = nullptr;     size_t dequant_bytes = 0;
     void* d_moe_ids = nullptr;     size_t moe_ids_bytes = 0;
     void* d_moe_wts = nullptr;     size_t moe_wts_bytes = 0;
@@ -251,7 +252,7 @@ class GenericModelCuda final : public IBackendOps {
     void* d_moe_ep_x = nullptr;    size_t moe_ep_x_bytes = 0;
     void* d_moe_ep_f32 = nullptr;  size_t moe_ep_f32_bytes = 0;
 
-    static void* ensure(int dev_id, void*& ptr, size_t& cap, size_t need);
+    void* ensure(void*& ptr, size_t& cap, size_t need);
     void free_all();
   };
 

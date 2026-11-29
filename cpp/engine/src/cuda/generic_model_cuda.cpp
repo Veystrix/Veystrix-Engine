@@ -190,17 +190,29 @@ GenericModelCuda::CapturedTargetFeats::~CapturedTargetFeats() {
   }
 }
 
-void* GenericModelCuda::DeviceScratch::ensure(int dev_id, void*& ptr, size_t& cap, size_t need) {
+void* GenericModelCuda::DeviceScratch::ensure(void*& ptr, size_t& cap, size_t need) {
   if (need == 0) return ptr;
   if (ptr && cap >= need) return ptr;
-  VX_CUDA_CHECK(cudaSetDevice(dev_id));
+  VX_CUDA_CHECK(cudaSetDevice(device_id));
   if (ptr) {
-    cudaFree(ptr);
+    if (slab) {
+      slab->free(SlabRegion::Scratch, ptr, cap);
+    } else {
+      cudaFree(ptr);
+    }
     ptr = nullptr;
     cap = 0;
   }
   size_t alloc_sz = (need + 255ULL) & ~255ULL;
-  VX_CUDA_CHECK(cudaMalloc(&ptr, alloc_sz));
+  if (slab) {
+    ptr = slab->alloc(SlabRegion::Scratch, alloc_sz);
+    if (!ptr) {
+      throw std::runtime_error("DeviceScratch::ensure: VramSlab exhausted requesting " +
+                               std::to_string(alloc_sz) + " bytes");
+    }
+  } else {
+    VX_CUDA_CHECK(cudaMalloc(&ptr, alloc_sz));
+  }
   cap = alloc_sz;
   return ptr;
 }
@@ -208,8 +220,12 @@ void* GenericModelCuda::DeviceScratch::ensure(int dev_id, void*& ptr, size_t& ca
 void GenericModelCuda::DeviceScratch::free_all() {
   auto rel = [&](void*& p, size_t& c) {
     if (p) {
-      cudaSetDevice(device_id);
-      cudaFree(p);
+      if (slab) {
+        slab->free(SlabRegion::Scratch, p, c);
+      } else {
+        cudaSetDevice(device_id);
+        cudaFree(p);
+      }
       p = nullptr;
     }
     c = 0;
@@ -331,6 +347,7 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
     expert_caches_[static_cast<size_t>(i)] = std::make_unique<ExpertCache>();
     graph_runners_[static_cast<size_t>(i)] = std::make_unique<LayerGraphRunner>();
     dev_scratch_[static_cast<size_t>(i)].device_id = ctx_.device(i).caps.device_id;
+    dev_scratch_[static_cast<size_t>(i)].slab = slabs_[static_cast<size_t>(i)].get();
   }
 
   hidden_size_ = static_cast<int>(recipe_.get_i64("hidden_size", hidden_size_));
@@ -717,13 +734,35 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
     }
   }
 
-  // Initialize ExpertCache VRAM slots (with 4 KiB alignment padding) BEFORE registering host experts
+  // Allocate resident hidden/scratch/logits buffers and graph runners BEFORE sizing ExpertCache
+  for (int i = 0; i < ngpu; ++i) {
+    VX_CUDA_CHECK(cudaSetDevice(ctx_.device(i).caps.device_id));
+    size_t h_bytes = static_cast<size_t>(std::max(1, hidden_size_)) * sizeof(uint16_t);
+    size_t l_bytes = static_cast<size_t>(std::max(1, vocab_size_)) * sizeof(uint16_t);
+    d_hidden_bufs_[static_cast<size_t>(i)] =
+        slabs_[static_cast<size_t>(i)]->alloc(SlabRegion::ResidentCore, h_bytes);
+    d_scratch_bufs_[static_cast<size_t>(i)] =
+        slabs_[static_cast<size_t>(i)]->alloc(SlabRegion::ResidentCore, h_bytes * 4);
+    d_logits_bufs_[static_cast<size_t>(i)] =
+        slabs_[static_cast<size_t>(i)]->alloc(SlabRegion::ResidentCore, l_bytes);
+    // Reserve +1 slot for the fixed-address decode tail CUDA Graph (final_norm + lm_head + softcap)
+    graph_runners_[static_cast<size_t>(i)]->init(
+        static_cast<int>(visit_layer_.size()) + 1, h_bytes * 4, ctx_.device(i).caps.device_id);
+  }
+
+  // Initialize ExpertCache VRAM slots (with 4 KiB alignment padding) BEFORE registering host experts.
+  // Reserve explicit KV + prefill scratch headroom (default 1024 MiB, capped at 25% of avail)
+  // instead of a flat 25% cut so all experts stay VRAM-resident on 15 GiB T4s in PP=2 and EP=2.
+  const size_t kv_headroom_mb =
+      static_cast<size_t>(std::max(128, env_int_val("VEYSTRIX_CUDA_KV_HEADROOM_MB", 1024)));
+  const size_t kv_reserve_bytes = kv_headroom_mb * 1024ULL * 1024ULL;
   if (verbose_) {
     std::fprintf(stderr,
-                 "[veystrix-cuda] open: gpus=%d mode=%s layers=%d visits=%zu dspark=%d graphs=%d no_cpu_experts=%d\n",
+                 "[veystrix-cuda] open: gpus=%d mode=%s layers=%d visits=%zu dspark=%d graphs=%d "
+                 "no_cpu_experts=%d kv_headroom=%zuMiB\n",
                  ngpu, ep_enabled_ ? "EP" : "PP", num_layers_, visit_layer_.size(),
                  (dspark_enabled_ && dspark_.weights_loaded()) ? 1 : 0,
-                 use_cuda_graphs_ ? 1 : 0, no_cpu_experts_ ? 1 : 0);
+                 use_cuda_graphs_ ? 1 : 0, no_cpu_experts_ ? 1 : 0, kv_headroom_mb);
   }
   for (int i = 0; i < ngpu; ++i) {
     if (!pending_experts[static_cast<size_t>(i)].empty()) {
@@ -732,7 +771,8 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
       const SlabStats pre_st = slabs_[static_cast<size_t>(i)]->stats();
       size_t slot_sz = max_expert_bytes[static_cast<size_t>(i)] + 4096;
       size_t avail = slabs_[static_cast<size_t>(i)]->available_for_experts();
-      size_t exp_budget = (avail * 3) / 4;
+      size_t reserve = std::min(kv_reserve_bytes, avail / 4);
+      size_t exp_budget = (avail > reserve) ? (avail - reserve) : ((avail * 3) / 4);
       int max_by_vram = static_cast<int>(exp_budget / std::max<size_t>(1, slot_sz));
       int max_slots = std::min(
           static_cast<int>(n_exp),
@@ -777,21 +817,6 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
                    static_cast<double>(st.resident_bytes) / (1024.0 * 1024.0),
                    static_cast<double>(st.free_bytes) / (1024.0 * 1024.0));
     }
-  }
-
-  for (int i = 0; i < ngpu; ++i) {
-    VX_CUDA_CHECK(cudaSetDevice(ctx_.device(i).caps.device_id));
-    size_t h_bytes = static_cast<size_t>(std::max(1, hidden_size_)) * sizeof(uint16_t);
-    size_t l_bytes = static_cast<size_t>(std::max(1, vocab_size_)) * sizeof(uint16_t);
-    d_hidden_bufs_[static_cast<size_t>(i)] =
-        slabs_[static_cast<size_t>(i)]->alloc(SlabRegion::ResidentCore, h_bytes);
-    d_scratch_bufs_[static_cast<size_t>(i)] =
-        slabs_[static_cast<size_t>(i)]->alloc(SlabRegion::ResidentCore, h_bytes * 4);
-    d_logits_bufs_[static_cast<size_t>(i)] =
-        slabs_[static_cast<size_t>(i)]->alloc(SlabRegion::ResidentCore, l_bytes);
-    // Reserve +1 slot for the fixed-address decode tail CUDA Graph (final_norm + lm_head + softcap)
-    graph_runners_[static_cast<size_t>(i)]->init(
-        static_cast<int>(visit_layer_.size()) + 1, h_bytes * 4, ctx_.device(i).caps.device_id);
   }
 }
 
@@ -874,7 +899,7 @@ void GenericModelCuda::qlinear(const TensorView& x, const QLinearView& w, Tensor
     if (rows >= 4 && deq_bytes <= (64ULL << 20) &&
         dev_idx >= 0 && dev_idx < static_cast<int>(dev_scratch_.size())) {
       auto& scr = dev_scratch_[static_cast<size_t>(dev_idx)];
-      void* d_w16 = DeviceScratch::ensure(dev.caps.device_id, scr.d_dequant, scr.dequant_bytes, deq_bytes);
+      void* d_w16 = scr.ensure(scr.d_dequant, scr.dequant_bytes, deq_bytes);
       if (is_nvfp4) {
         kernels::launch_dequant_nvfp4(w.weight.data, w.scales.data, d_w16, M, K,
                                       w.q.group_size, w.global_scale, bf16, dev.compute_stream);
@@ -987,11 +1012,32 @@ void GenericModelCuda::run_moe_device_subset(
     by_expert[eid].emplace_back(tok, wt);
   }
 
+  // Pin all active keys for this layer so on-demand promotion never evicts a live slot
+  std::vector<ExpertKey> layer_keys;
+  layer_keys.reserve(by_expert.size());
+  for (const auto& [eid, _] : by_expert) {
+    layer_keys.push_back(ExpertKey{layer_idx, eid});
+  }
+  ExpertCache::ScopedPin layer_pin(cache, layer_keys);
+  std::vector<ExpertKey> completed_keys;
+  completed_keys.reserve(by_expert.size());
+
   for (const auto& [eid, tok_list] : by_expert) {
     ExpertKey key{layer_idx, eid};
     const VramExpertSlot* slot = cache->lookup(key);
     const HostExpertWeights* hw = cache->get_host_expert(key);
     if (!hw) continue;
+
+    // On a miss, promote to VRAM on h2d_stream (event-ordered with compute_stream) and run on GPU.
+    if (!slot || !slot->d_blob) {
+      slot = cache->promote_async(key, dev.h2d_stream, stream);
+      if ((!slot || !slot->d_blob) && !completed_keys.empty()) {
+        // Tiny-cache fallback: unpin already-scheduled experts (compute_done_event_ protects them)
+        for (const auto& ck : completed_keys) layer_pin.release_key(ck);
+        completed_keys.clear();
+        slot = cache->promote_async(key, dev.h2d_stream, stream);
+      }
+    }
 
     if (slot && slot->d_blob) {
       const uint8_t* base = static_cast<const uint8_t*>(slot->d_blob);
@@ -1011,18 +1057,18 @@ void GenericModelCuda::run_moe_device_subset(
           h_idx[static_cast<size_t>(i)] = tok_list[static_cast<size_t>(i)].first;
           h_wt[static_cast<size_t>(i)] = tok_list[static_cast<size_t>(i)].second;
         }
-        int* d_idx = static_cast<int*>(DeviceScratch::ensure(
-            dev_id, scr.d_moe_idx, scr.moe_idx_bytes, static_cast<size_t>(cnt) * sizeof(int)));
-        float* d_wt = static_cast<float*>(DeviceScratch::ensure(
-            dev_id, scr.d_moe_wt_row, scr.moe_wt_row_bytes, static_cast<size_t>(cnt) * sizeof(float)));
-        void* d_xb = DeviceScratch::ensure(
-            dev_id, scr.d_moe_x_batch, scr.moe_x_batch_bytes, static_cast<size_t>(cnt * H) * 2);
-        void* d_gate = DeviceScratch::ensure(
-            dev_id, scr.d_moe_gate, scr.moe_gate_bytes, static_cast<size_t>(cnt * 2 * I) * 2);
-        void* d_act = DeviceScratch::ensure(
-            dev_id, scr.d_moe_act, scr.moe_act_bytes, static_cast<size_t>(cnt * I) * 2);
-        void* d_eout = DeviceScratch::ensure(
-            dev_id, scr.d_moe_eout, scr.moe_eout_bytes, static_cast<size_t>(cnt * H) * 2);
+        int* d_idx = static_cast<int*>(scr.ensure(
+            scr.d_moe_idx, scr.moe_idx_bytes, static_cast<size_t>(cnt) * sizeof(int)));
+        float* d_wt = static_cast<float*>(scr.ensure(
+            scr.d_moe_wt_row, scr.moe_wt_row_bytes, static_cast<size_t>(cnt) * sizeof(float)));
+        void* d_xb = scr.ensure(
+            scr.d_moe_x_batch, scr.moe_x_batch_bytes, static_cast<size_t>(cnt * H) * 2);
+        void* d_gate = scr.ensure(
+            scr.d_moe_gate, scr.moe_gate_bytes, static_cast<size_t>(cnt * 2 * I) * 2);
+        void* d_act = scr.ensure(
+            scr.d_moe_act, scr.moe_act_bytes, static_cast<size_t>(cnt * I) * 2);
+        void* d_eout = scr.ensure(
+            scr.d_moe_eout, scr.moe_eout_bytes, static_cast<size_t>(cnt * H) * 2);
 
         VX_CUDA_CHECK(cudaMemcpyAsync(d_idx, h_idx.data(), static_cast<size_t>(cnt) * sizeof(int),
                                       cudaMemcpyHostToDevice, stream));
@@ -1034,7 +1080,7 @@ void GenericModelCuda::run_moe_device_subset(
                                   int M, int K, float gscale) -> const void* {
           if (!hw->quantized) return w_ptr;
           size_t db_sz = static_cast<size_t>(M) * static_cast<size_t>(K) * 2;
-          void* d_w16 = DeviceScratch::ensure(dev_id, scr.d_dequant, scr.dequant_bytes, db_sz);
+          void* d_w16 = scr.ensure(scr.d_dequant, scr.dequant_bytes, db_sz);
           if (is_nvfp4) {
             kernels::launch_dequant_nvfp4(w_ptr, s_ptr, d_w16, M, K, hw->group_size, gscale, is_bf16, stream);
           } else {
@@ -1056,8 +1102,8 @@ void GenericModelCuda::run_moe_device_subset(
           kernels::launch_dense_gemm(dev.cublas_lt, dev.cublas_workspace, dev.cublas_workspace_bytes,
                                      w2, d_act, d_eout, H, cnt, I, is_bf16, stream);
         } else {
-          void* d_up = DeviceScratch::ensure(
-              dev_id, scr.d_moe_up, scr.moe_up_bytes, static_cast<size_t>(cnt * I) * 2);
+          void* d_up = scr.ensure(
+              scr.d_moe_up, scr.moe_up_bytes, static_cast<size_t>(cnt * I) * 2);
           const void* wg = dequant_or_ptr(base + slot->gate_w_off, base + slot->gate_s_off, gb,
                                           I, H, 1.0f);
           kernels::launch_dense_gemm(dev.cublas_lt, dev.cublas_workspace, dev.cublas_workspace_bytes,
@@ -1077,14 +1123,14 @@ void GenericModelCuda::run_moe_device_subset(
             d_out_f32, d_eout, d_idx, d_wt, cnt, H, extra_scale, is_bf16, stream);
       } else {
         // Zero-sync decode / small-batch path: fused GEMV + GPU FP32 weighted accumulation
-        void* d_gate = DeviceScratch::ensure(
-            dev_id, scr.d_moe_gate, scr.moe_gate_bytes, static_cast<size_t>(2 * I) * 2);
-        void* d_up = hw->fused_w13 ? nullptr : DeviceScratch::ensure(
-            dev_id, scr.d_moe_up, scr.moe_up_bytes, static_cast<size_t>(I) * 2);
-        void* d_act = DeviceScratch::ensure(
-            dev_id, scr.d_moe_act, scr.moe_act_bytes, static_cast<size_t>(I) * 2);
-        void* d_eout = DeviceScratch::ensure(
-            dev_id, scr.d_moe_eout, scr.moe_eout_bytes, static_cast<size_t>(H) * 2);
+        void* d_gate = scr.ensure(
+            scr.d_moe_gate, scr.moe_gate_bytes, static_cast<size_t>(2 * I) * 2);
+        void* d_up = hw->fused_w13 ? nullptr : scr.ensure(
+            scr.d_moe_up, scr.moe_up_bytes, static_cast<size_t>(I) * 2);
+        void* d_act = scr.ensure(
+            scr.d_moe_act, scr.moe_act_bytes, static_cast<size_t>(I) * 2);
+        void* d_eout = scr.ensure(
+            scr.d_moe_eout, scr.moe_eout_bytes, static_cast<size_t>(H) * 2);
 
         for (const auto& [t, wt] : tok_list) {
           const uint8_t* xt = static_cast<const uint8_t*>(d_x_dev) + static_cast<size_t>(t * H) * 2;
@@ -1143,11 +1189,13 @@ void GenericModelCuda::run_moe_device_subset(
               d_out_f32 + static_cast<size_t>(t * H), d_eout, wt * extra_scale, H, is_bf16, stream);
         }
       }
+      completed_keys.push_back(key);
     } else {
-      if (no_cpu_experts_) {
+      if (no_cpu_experts_ || seq_len > 1) {
         const ExpertCacheStats ecs = cache->stats();
         std::ostringstream oss;
-        oss << "VEYSTRIX_CUDA_NO_CPU_EXPERTS=1: CPU expert fallback triggered at layer="
+        oss << (no_cpu_experts_ ? "VEYSTRIX_CUDA_NO_CPU_EXPERTS=1: " : "MoE prefill (seq_len>1): ")
+            << "unable to promote expert to VRAM at layer="
             << layer_idx << " expert=" << eid << " gpu=" << dev_idx
             << " seq_len=" << seq_len
             << " (occupied=" << ecs.occupied_slots << "/" << ecs.total_slots
@@ -1155,7 +1203,7 @@ void GenericModelCuda::run_moe_device_subset(
             << " promotions=" << ecs.promotions << " evictions=" << ecs.evictions << ")";
         throw std::runtime_error(oss.str());
       }
-      // Lazy D2H of x only when a CPU cache miss actually occurs
+      // Last-resort CPU fallback for seq_len == 1 only when VRAM promotion is impossible
       if (!h_xf32_ready) {
         std::vector<uint16_t> h_x16(static_cast<size_t>(seq_len * H));
         VX_CUDA_CHECK(cudaMemcpyAsync(h_x16.data(), d_x_dev, h_x16.size() * sizeof(uint16_t),
@@ -1172,7 +1220,6 @@ void GenericModelCuda::run_moe_device_subset(
         cpu_task_tok.push_back(t);
         cpu_tasks.push_back({key, h_xf32.data() + static_cast<size_t>(t * H), wt, nullptr});
       }
-      cache->promote_async(key, dev.h2d_stream);
     }
   }
 }
@@ -1193,11 +1240,11 @@ void GenericModelCuda::moe_hybrid_forward(int layer_idx, const TensorView& x,
   const bool is_bf16 = (x.dtype == DType::BF16);
 
   auto& scr0 = dev_scratch_[static_cast<size_t>(dev_idx)];
-  int* d_ids = static_cast<int*>(DeviceScratch::ensure(
-      dev.caps.device_id, scr0.d_moe_ids, scr0.moe_ids_bytes,
+  int* d_ids = static_cast<int*>(scr0.ensure(
+      scr0.d_moe_ids, scr0.moe_ids_bytes,
       static_cast<size_t>(seq_len * K) * sizeof(int)));
-  float* d_wts = static_cast<float*>(DeviceScratch::ensure(
-      dev.caps.device_id, scr0.d_moe_wts, scr0.moe_wts_bytes,
+  float* d_wts = static_cast<float*>(scr0.ensure(
+      scr0.d_moe_wts, scr0.moe_wts_bytes,
       static_cast<size_t>(seq_len * K) * sizeof(float)));
 
   if (ld.moe_use_sigmoid) {
@@ -1221,8 +1268,8 @@ void GenericModelCuda::moe_hybrid_forward(int layer_idx, const TensorView& x,
   VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
 
   const size_t out_f32_bytes = static_cast<size_t>(seq_len * H) * sizeof(float);
-  float* d_out_f32 = static_cast<float*>(DeviceScratch::ensure(
-      dev.caps.device_id, scr0.d_moe_out_f32, scr0.moe_out_f32_bytes, out_f32_bytes));
+  float* d_out_f32 = static_cast<float*>(scr0.ensure(
+      scr0.d_moe_out_f32, scr0.moe_out_f32_bytes, out_f32_bytes));
   VX_CUDA_CHECK(cudaMemsetAsync(d_out_f32, 0, out_f32_bytes, dev.compute_stream));
 
   std::vector<float> h_xf32;
@@ -1250,9 +1297,9 @@ void GenericModelCuda::moe_hybrid_forward(int layer_idx, const TensorView& x,
       if (g == dev_idx || dev_tasks[static_cast<size_t>(g)].empty()) continue;
       auto& scrg = dev_scratch_[static_cast<size_t>(g)];
       const int gid = ctx_.device(g).caps.device_id;
-      void* d_xg = DeviceScratch::ensure(gid, scrg.d_moe_ep_x, scrg.moe_ep_x_bytes, x_bytes);
-      float* d_og = static_cast<float*>(DeviceScratch::ensure(
-          gid, scrg.d_moe_out_f32, scrg.moe_out_f32_bytes, out_f32_bytes));
+      void* d_xg = scrg.ensure(scrg.d_moe_ep_x, scrg.moe_ep_x_bytes, x_bytes);
+      float* d_og = static_cast<float*>(scrg.ensure(
+          scrg.d_moe_out_f32, scrg.moe_out_f32_bytes, out_f32_bytes));
       copy_between_devices(dev_idx, x.data, g, d_xg, x_bytes);
       VX_CUDA_CHECK(cudaSetDevice(gid));
       VX_CUDA_CHECK(cudaMemsetAsync(d_og, 0, out_f32_bytes, ctx_.device(g).compute_stream));
@@ -1274,8 +1321,8 @@ void GenericModelCuda::moe_hybrid_forward(int layer_idx, const TensorView& x,
     }
 
     // Peer-reduce remote FP32 partial sums into GPU 0's d_out_f32
-    float* d_ep_tmp = static_cast<float*>(DeviceScratch::ensure(
-        dev.caps.device_id, scr0.d_moe_ep_f32, scr0.moe_ep_f32_bytes, out_f32_bytes));
+    float* d_ep_tmp = static_cast<float*>(scr0.ensure(
+        scr0.d_moe_ep_f32, scr0.moe_ep_f32_bytes, out_f32_bytes));
     for (int g = 0; g < ngpu; ++g) {
       if (g == dev_idx || dev_tasks[static_cast<size_t>(g)].empty()) continue;
       copy_between_devices(g, dev_scratch_[static_cast<size_t>(g)].d_moe_out_f32,
@@ -1309,8 +1356,8 @@ void GenericModelCuda::moe_hybrid_forward(int layer_idx, const TensorView& x,
     }
     VX_CUDA_CHECK(cudaSetDevice(dev.caps.device_id));
     if (has_cpu) {
-      float* d_cpu = static_cast<float*>(DeviceScratch::ensure(
-          dev.caps.device_id, scr0.d_moe_cpu_f32, scr0.moe_cpu_f32_bytes, out_f32_bytes));
+      float* d_cpu = static_cast<float*>(scr0.ensure(
+          scr0.d_moe_cpu_f32, scr0.moe_cpu_f32_bytes, out_f32_bytes));
       VX_CUDA_CHECK(cudaMemcpyAsync(d_cpu, h_cpu_accum.data(), out_f32_bytes,
                                     cudaMemcpyHostToDevice, dev.compute_stream));
       kernels::launch_add_f32_inplace(d_out_f32, d_cpu, seq_len * H, dev.compute_stream);
@@ -1344,8 +1391,8 @@ void GenericModelCuda::moe_hybrid_forward(int layer_idx, const TensorView& x,
           h_cpu_accum[static_cast<size_t>(t * H + j)] += cpu_task_outs[i][static_cast<size_t>(j)];
         }
       }
-      float* d_cpu = static_cast<float*>(DeviceScratch::ensure(
-          dev.caps.device_id, scr0.d_moe_cpu_f32, scr0.moe_cpu_f32_bytes, out_f32_bytes));
+      float* d_cpu = static_cast<float*>(scr0.ensure(
+          scr0.d_moe_cpu_f32, scr0.moe_cpu_f32_bytes, out_f32_bytes));
       VX_CUDA_CHECK(cudaMemcpyAsync(d_cpu, h_cpu_accum.data(), out_f32_bytes,
                                     cudaMemcpyHostToDevice, dev.compute_stream));
       kernels::launch_add_f32_inplace(d_out_f32, d_cpu, seq_len * H, dev.compute_stream);
@@ -2753,6 +2800,7 @@ std::string GenericModelCuda::stats_json() const {
         << ",\"budget_bytes\":" << s.total_budget_bytes
         << ",\"resident_bytes\":" << s.resident_bytes
         << ",\"prefill_scratch_bytes\":" << s.prefill_scratch_bytes
+        << ",\"reusable_scratch_bytes\":" << s.reusable_scratch_bytes
         << ",\"kv_pool_bytes\":" << s.kv_pool_bytes
         << ",\"expert_cache_bytes\":" << s.expert_cache_bytes
         << ",\"free_bytes\":" << s.free_bytes

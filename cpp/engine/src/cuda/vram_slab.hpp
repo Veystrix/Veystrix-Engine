@@ -14,6 +14,7 @@ enum class SlabRegion : uint8_t {
   PrefillScratch = 1,
   KvPool = 2,
   ExpertCache = 3,
+  Scratch = 4,  // Persistent reusable DeviceScratch (not wiped by reclaim_prefill_scratch)
 };
 
 struct SlabStats {
@@ -24,6 +25,7 @@ struct SlabStats {
   size_t expert_cache_bytes = 0;
   size_t free_bytes = 0;
   int expert_slots_yielded_to_kv = 0;
+  size_t reusable_scratch_bytes = 0;
 };
 
 // Unified Dynamic VRAM Slab per GPU.
@@ -78,6 +80,7 @@ class VramSlab {
   size_t budget_bytes_ = 0;
   size_t resident_bytes_ = 0;
   size_t scratch_bytes_ = 0;
+  size_t reusable_scratch_bytes_ = 0;
   size_t kv_bytes_ = 0;
   size_t expert_bytes_ = 0;
   int expert_slots_yielded_ = 0;

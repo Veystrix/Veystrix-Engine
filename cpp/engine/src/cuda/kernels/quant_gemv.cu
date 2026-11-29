@@ -3,7 +3,10 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace veystrix::engine::cuda::kernels {
 
@@ -37,6 +40,7 @@ __global__ void q4_gemv_kernel(const uint32_t* __restrict__ w_packed,
   const uint32_t* w_row = w_packed + static_cast<size_t>(row) * words_per_row;
   const T* s_row = scales + static_cast<size_t>(row) * groups_per_row;
   const T* b_row = biases ? (biases + static_cast<size_t>(row) * groups_per_row) : nullptr;
+  const uint4* x_vec4 = reinterpret_cast<const uint4*>(x);
 
   float acc = 0.0f;
   for (int wi = lane; wi < words_per_row; wi += 32) {
@@ -46,14 +50,19 @@ __global__ void q4_gemv_kernel(const uint32_t* __restrict__ w_packed,
     float sc = to_f32(s_row[g]);
     float bz = b_row ? to_f32(b_row[g]) : 0.0f;
 
-    float local = 0.0f;
+    // Vectorized 128-bit load of 8 FP16/BF16 input elements
+    uint4 xv4 = x_vec4[wi];
+    const T* xp = reinterpret_cast<const T*>(&xv4);
+    float dot_q = 0.0f;
+    float sum_x = 0.0f;
     #pragma unroll
     for (int b = 0; b < 8; ++b) {
       float q = static_cast<float>((packed >> (b * 4)) & 0xFu);
-      float xv = to_f32(x[k_base + b]);
-      local += (q * sc + bz) * xv;
+      float xv = to_f32(xp[b]);
+      dot_q += q * xv;
+      sum_x += xv;
     }
-    acc += local;
+    acc += dot_q * sc + sum_x * bz;
   }
 
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -72,21 +81,24 @@ __device__ __forceinline__ float decode_fp4_e2m1(uint8_t code) {
   return kLut[code & 0xFu];
 }
 
+// Fast bit-exact FP8 E4M3FN -> FP32 (no ldexpf software call).
 __device__ __forceinline__ float decode_fp8_e4m3fn(uint8_t bits) {
-  const float sign = (bits & 0x80u) ? -1.0f : 1.0f;
-  const int exp = (bits >> 3) & 0xFu;
-  const int mant = bits & 0x7u;
-  if (exp == 0) {
-    return sign * ldexpf(static_cast<float>(mant), -9);
+  const uint32_t e = (bits >> 3) & 0xFu;
+  const uint32_t m = bits & 0x7u;
+  if (e == 0) {
+    float v = static_cast<float>(m) * (1.0f / 512.0f);
+    return (bits & 0x80u) ? -v : v;
   }
-  if (exp == 15 && mant == 7) {
+  if (e == 15 && m == 7) {
     return 0.0f;  // NaN guard
   }
-  return sign * ldexpf(1.0f + static_cast<float>(mant) * 0.125f, exp - 7);
+  const uint32_t fbits = ((static_cast<uint32_t>(bits) & 0x80u) << 24) |
+                         ((e + 120u) << 23) | (m << 20);
+  return __uint_as_float(fbits);
 }
 
 // Warp-per-row NVFP4 (FP4 E2M1 + FP8 E4M3FN block scales, group_size=16) GEMV.
-// w_packed_u8 is [out_features, in_features / 2] (2 nibbles/byte, LSB-first).
+// Vectorized fast path for group_size == 16: 1 uint2 (8B = 16 nibbles) + 2 uint4 x-loads + 1 FP8 scale per group.
 template <typename T>
 __global__ void nvfp4_gemv_kernel(const uint8_t* __restrict__ w_packed,
                                   const uint8_t* __restrict__ scales_e4m3,
@@ -105,14 +117,39 @@ __global__ void nvfp4_gemv_kernel(const uint8_t* __restrict__ w_packed,
   const uint8_t* s_row = scales_e4m3 + static_cast<size_t>(row) * groups_per_row;
 
   float acc = 0.0f;
-  for (int bi = lane; bi < bytes_per_row; bi += 32) {
-    uint8_t packed = w_row[bi];
-    int k0 = bi * 2;
-    int g = k0 / group_size;
-    float sc = decode_fp8_e4m3fn(s_row[g]);
-    float w0 = decode_fp4_e2m1(packed & 0xFu) * sc;
-    float w1 = decode_fp4_e2m1(packed >> 4) * sc;
-    acc += w0 * to_f32(x[k0]) + w1 * to_f32(x[k0 + 1]);
+  if (group_size == 16 && (in_features & 15) == 0 &&
+      (reinterpret_cast<uintptr_t>(w_row) & 7u) == 0 &&
+      (reinterpret_cast<uintptr_t>(x) & 15u) == 0) {
+    const uint2* w_g = reinterpret_cast<const uint2*>(w_row);
+    const uint4* x_v = reinterpret_cast<const uint4*>(x);
+    for (int g = lane; g < groups_per_row; g += 32) {
+      const uint2 w8 = w_g[g];
+      const float sc = decode_fp8_e4m3fn(s_row[g]);
+      const uint4 xv0 = x_v[g * 2 + 0];
+      const uint4 xv1 = x_v[g * 2 + 1];
+      const T* xp0 = reinterpret_cast<const T*>(&xv0);
+      const T* xp1 = reinterpret_cast<const T*>(&xv1);
+      float gdot = 0.0f;
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        gdot += decode_fp4_e2m1((w8.x >> (i * 4)) & 0xFu) * to_f32(xp0[i]);
+      }
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        gdot += decode_fp4_e2m1((w8.y >> (i * 4)) & 0xFu) * to_f32(xp1[i]);
+      }
+      acc += gdot * sc;
+    }
+  } else {
+    for (int bi = lane; bi < bytes_per_row; bi += 32) {
+      uint8_t packed = w_row[bi];
+      int k0 = bi * 2;
+      int g = k0 / group_size;
+      float sc = decode_fp8_e4m3fn(s_row[g]);
+      float w0 = decode_fp4_e2m1(packed & 0xFu) * sc;
+      float w1 = decode_fp4_e2m1(packed >> 4) * sc;
+      acc += w0 * to_f32(x[k0]) + w1 * to_f32(x[k0 + 1]);
+    }
   }
 
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -141,6 +178,7 @@ __global__ void q8_gemv_kernel(const uint32_t* __restrict__ w_packed,
   const uint32_t* w_row = w_packed + static_cast<size_t>(row) * words_per_row;
   const T* s_row = scales + static_cast<size_t>(row) * groups_per_row;
   const T* b_row = biases ? (biases + static_cast<size_t>(row) * groups_per_row) : nullptr;
+  const uint2* x_vec2 = reinterpret_cast<const uint2*>(x);
 
   float acc = 0.0f;
   for (int wi = lane; wi < words_per_row; wi += 32) {
@@ -150,13 +188,18 @@ __global__ void q8_gemv_kernel(const uint32_t* __restrict__ w_packed,
     float sc = to_f32(s_row[g]);
     float bz = b_row ? to_f32(b_row[g]) : 0.0f;
 
-    float local = 0.0f;
+    uint2 xv2 = x_vec2[wi];
+    const T* xp = reinterpret_cast<const T*>(&xv2);
+    float dot_q = 0.0f;
+    float sum_x = 0.0f;
     #pragma unroll
     for (int b = 0; b < 4; ++b) {
       float q = static_cast<float>((packed >> (b * 8)) & 0xFFu);
-      local += (q * sc + bz) * to_f32(x[k_base + b]);
+      float xv = to_f32(xp[b]);
+      dot_q += q * xv;
+      sum_x += xv;
     }
-    acc += local;
+    acc += dot_q * sc + sum_x * bz;
   }
 
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -215,12 +258,14 @@ __global__ void dequant_q4_kernel(const uint32_t* __restrict__ w_packed,
   const float sc = to_f32(scales[s_idx]);
   const float bz = biases ? to_f32(biases[s_idx]) : 0.0f;
   const uint32_t packed = w_packed[idx];
-  T* dst = out + static_cast<size_t>(row) * in_features + k_base;
+  uint4 o;
+  T* dst = reinterpret_cast<T*>(&o);
   #pragma unroll
   for (int b = 0; b < 8; ++b) {
     float q = static_cast<float>((packed >> (b * 4)) & 0xFu);
     dst[b] = from_f32<T>(q * sc + bz);
   }
+  reinterpret_cast<uint4*>(out)[idx] = o;
 }
 
 // Dequantize affine 8-bit [out_features, in_features/4] -> row-major [out_features, in_features] FP16/BF16.
@@ -243,15 +288,41 @@ __global__ void dequant_q8_kernel(const uint32_t* __restrict__ w_packed,
   const float sc = to_f32(scales[s_idx]);
   const float bz = biases ? to_f32(biases[s_idx]) : 0.0f;
   const uint32_t packed = w_packed[idx];
-  T* dst = out + static_cast<size_t>(row) * in_features + k_base;
+  uint2 o;
+  T* dst = reinterpret_cast<T*>(&o);
   #pragma unroll
   for (int b = 0; b < 4; ++b) {
     float q = static_cast<float>((packed >> (b * 8)) & 0xFFu);
     dst[b] = from_f32<T>(q * sc + bz);
   }
+  reinterpret_cast<uint2*>(out)[idx] = o;
 }
 
-// Dequantize NVFP4 [out_features, in_features/2] -> row-major [out_features, in_features] FP16/BF16.
+// Vectorized NVFP4 dequant for group_size == 16: 1 thread = 1 full group of 16 weights
+// (1 uint2 read + 1 FP8 scale decode + 2 uint4 coalesced 128-bit stores).
+template <typename T>
+__global__ void dequant_nvfp4_g16_kernel(const uint2* __restrict__ w_packed_u2,
+                                         const uint8_t* __restrict__ scales_e4m3,
+                                         uint4* __restrict__ out_u4,
+                                         size_t total_groups,
+                                         float global_scale) {
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_groups) return;
+  const uint2 w8 = w_packed_u2[idx];
+  const float sc = decode_fp8_e4m3fn(scales_e4m3[idx]) * global_scale;
+  uint4 o0, o1;
+  T* p0 = reinterpret_cast<T*>(&o0);
+  T* p1 = reinterpret_cast<T*>(&o1);
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    p0[i] = from_f32<T>(decode_fp4_e2m1((w8.x >> (i * 4)) & 0xFu) * sc);
+    p1[i] = from_f32<T>(decode_fp4_e2m1((w8.y >> (i * 4)) & 0xFu) * sc);
+  }
+  out_u4[idx * 2 + 0] = o0;
+  out_u4[idx * 2 + 1] = o1;
+}
+
+// Generic NVFP4 dequant fallback for group_size != 16.
 template <typename T>
 __global__ void dequant_nvfp4_kernel(const uint8_t* __restrict__ w_packed,
                                      const uint8_t* __restrict__ scales_e4m3,
@@ -429,8 +500,26 @@ void launch_dequant_nvfp4(const void* w_packed_u8, const void* scales_e4m3,
                           int group_size, float global_scale,
                           bool is_bf16, cudaStream_t stream) {
   if (out_features <= 0 || in_features <= 0) return;
-  const size_t total_bytes = static_cast<size_t>(out_features) * (in_features / 2);
   const int threads = 256;
+  if (group_size == 16 && (in_features & 15) == 0 &&
+      (reinterpret_cast<uintptr_t>(w_packed_u8) & 7u) == 0 &&
+      (reinterpret_cast<uintptr_t>(out_16) & 15u) == 0) {
+    const size_t total_groups = static_cast<size_t>(out_features) * (in_features / 16);
+    const int grid = static_cast<int>((total_groups + threads - 1) / threads);
+    if (is_bf16) {
+      dequant_nvfp4_g16_kernel<__nv_bfloat16><<<grid, threads, 0, stream>>>(
+          static_cast<const uint2*>(w_packed_u8),
+          static_cast<const uint8_t*>(scales_e4m3),
+          static_cast<uint4*>(out_16), total_groups, global_scale);
+    } else {
+      dequant_nvfp4_g16_kernel<__half><<<grid, threads, 0, stream>>>(
+          static_cast<const uint2*>(w_packed_u8),
+          static_cast<const uint8_t*>(scales_e4m3),
+          static_cast<uint4*>(out_16), total_groups, global_scale);
+    }
+    return;
+  }
+  const size_t total_bytes = static_cast<size_t>(out_features) * (in_features / 2);
   const int grid = static_cast<int>((total_bytes + threads - 1) / threads);
   if (is_bf16) {
     dequant_nvfp4_kernel<<<grid, threads, 0, stream>>>(
@@ -447,53 +536,103 @@ void launch_dequant_nvfp4(const void* w_packed_u8, const void* scales_e4m3,
   }
 }
 
+namespace {
+
+struct LtPlanKey {
+  uintptr_t lt_handle;
+  int m, n, k;
+  uint8_t is_bf16;
+  bool operator==(const LtPlanKey& o) const {
+    return lt_handle == o.lt_handle && m == o.m && n == o.n && k == o.k && is_bf16 == o.is_bf16;
+  }
+};
+
+struct LtPlanKeyHash {
+  size_t operator()(const LtPlanKey& x) const noexcept {
+    size_t h = std::hash<uintptr_t>{}(x.lt_handle);
+    h ^= static_cast<size_t>(x.m) * 2654435761u + 0x9e3779b9u + (h << 6) + (h >> 2);
+    h ^= static_cast<size_t>(x.n) * 2246822519u + 0x9e3779b9u + (h << 6) + (h >> 2);
+    h ^= static_cast<size_t>(x.k) * 3266489917u + 0x9e3779b9u + (h << 6) + (h >> 2);
+    h ^= static_cast<size_t>(x.is_bf16);
+    return h;
+  }
+};
+
+struct CachedLtPlan {
+  cublasLtMatmulDesc_t op_desc = nullptr;
+  cublasLtMatrixLayout_t a_desc = nullptr;
+  cublasLtMatrixLayout_t b_desc = nullptr;
+  cublasLtMatrixLayout_t c_desc = nullptr;
+  cublasLtMatmulAlgo_t algo{};
+  ~CachedLtPlan() {
+    if (c_desc) cublasLtMatrixLayoutDestroy(c_desc);
+    if (b_desc) cublasLtMatrixLayoutDestroy(b_desc);
+    if (a_desc) cublasLtMatrixLayoutDestroy(a_desc);
+    if (op_desc) cublasLtMatmulDescDestroy(op_desc);
+  }
+};
+
+std::mutex g_lt_cache_mu;
+std::unordered_map<LtPlanKey, std::shared_ptr<CachedLtPlan>, LtPlanKeyHash> g_lt_cache;
+
+}  // namespace
+
 void launch_dense_gemm(cublasLtHandle_t lt, void* workspace, size_t workspace_bytes,
                        const void* a, const void* b, void* c,
                        int m, int n, int k, bool is_bf16, cudaStream_t stream) {
   if (m <= 0 || n <= 0 || k <= 0) return;
-  cudaDataType_t dtype = is_bf16 ? CUDA_R_16BF : CUDA_R_16F;
 
-  cublasLtMatmulDesc_t op_desc = nullptr;
-  cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, c_desc = nullptr;
-  cublasLtMatmulPreference_t pref = nullptr;
+  LtPlanKey key{reinterpret_cast<uintptr_t>(lt), m, n, k, static_cast<uint8_t>(is_bf16 ? 1 : 0)};
+  std::shared_ptr<CachedLtPlan> plan;
+  {
+    std::lock_guard<std::mutex> lk(g_lt_cache_mu);
+    if (auto it = g_lt_cache.find(key); it != g_lt_cache.end()) {
+      plan = it->second;
+    }
+  }
 
-  VX_CUBLAS_CHECK(cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
-  cublasOperation_t transa = CUBLAS_OP_T;
-  cublasOperation_t transb = CUBLAS_OP_N;
-  VX_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa)));
-  VX_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb)));
+  if (!plan) {
+    plan = std::make_shared<CachedLtPlan>();
+    cudaDataType_t dtype = is_bf16 ? CUDA_R_16BF : CUDA_R_16F;
+    cublasLtMatmulPreference_t pref = nullptr;
 
-  VX_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&a_desc, dtype, k, m, k));
-  VX_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&b_desc, dtype, k, n, k));
-  VX_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&c_desc, dtype, m, n, m));
+    VX_CUBLAS_CHECK(cublasLtMatmulDescCreate(&plan->op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    cublasOperation_t transa = CUBLAS_OP_T;
+    cublasOperation_t transb = CUBLAS_OP_N;
+    VX_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan->op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa)));
+    VX_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan->op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb)));
 
-  VX_CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
-  VX_CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
-      pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_bytes, sizeof(workspace_bytes)));
+    VX_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan->a_desc, dtype, k, m, k));
+    VX_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan->b_desc, dtype, k, n, k));
+    VX_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan->c_desc, dtype, m, n, m));
 
-  cublasLtMatmulHeuristicResult_t heuristic{};
-  int returned = 0;
-  VX_CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
-      lt, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 1, &heuristic, &returned));
+    VX_CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+    VX_CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace_bytes, sizeof(workspace_bytes)));
+
+    cublasLtMatmulHeuristicResult_t heuristic{};
+    int returned = 0;
+    VX_CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+        lt, plan->op_desc, plan->a_desc, plan->b_desc, plan->c_desc, plan->c_desc,
+        pref, 1, &heuristic, &returned));
+    cublasLtMatmulPreferenceDestroy(pref);
+
+    if (returned == 0) {
+      throw std::runtime_error("cublasLtMatmulAlgoGetHeuristic returned 0 algorithms");
+    }
+    plan->algo = heuristic.algo;
+
+    std::lock_guard<std::mutex> lk(g_lt_cache_mu);
+    if (g_lt_cache.size() > 4096) {
+      g_lt_cache.clear();
+    }
+    g_lt_cache[key] = plan;
+  }
 
   float alpha = 1.0f, beta = 0.0f;
-  if (returned == 0) {
-    cublasLtMatmulPreferenceDestroy(pref);
-    cublasLtMatrixLayoutDestroy(c_desc);
-    cublasLtMatrixLayoutDestroy(b_desc);
-    cublasLtMatrixLayoutDestroy(a_desc);
-    cublasLtMatmulDescDestroy(op_desc);
-    throw std::runtime_error("cublasLtMatmulAlgoGetHeuristic returned 0 algorithms");
-  }
   VX_CUBLAS_CHECK(cublasLtMatmul(
-      lt, op_desc, &alpha, a, a_desc, b, b_desc, &beta, c, c_desc, c, c_desc,
-      &heuristic.algo, workspace, workspace_bytes, stream));
-
-  cublasLtMatmulPreferenceDestroy(pref);
-  cublasLtMatrixLayoutDestroy(c_desc);
-  cublasLtMatrixLayoutDestroy(b_desc);
-  cublasLtMatrixLayoutDestroy(a_desc);
-  cublasLtMatmulDescDestroy(op_desc);
+      lt, plan->op_desc, &alpha, a, plan->a_desc, b, plan->b_desc, &beta, c, plan->c_desc, c, plan->c_desc,
+      &plan->algo, workspace, workspace_bytes, stream));
 }
 
 }  // namespace veystrix::engine::cuda::kernels

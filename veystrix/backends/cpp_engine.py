@@ -274,8 +274,8 @@ def default_lib_path() -> Path:
             if candidate.is_file():
                 return candidate
     repo = Path(__file__).resolve().parents[2]
-    # Live (MLX-linked) builds first; build/capi is the CPU-only stub and stays last.
-    for directory in ("build", "build-live", "build/capi"):
+    # Live (MLX-linked or CUDA-linked) builds first; build/capi is the CPU-only stub and stays last.
+    for directory in ("build", "build-cuda", "build-live", "build/capi"):
         candidate = repo / "cpp" / "engine" / directory / name
         if candidate.is_file():
             return candidate

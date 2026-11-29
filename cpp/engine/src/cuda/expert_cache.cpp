@@ -124,6 +124,49 @@ void q4_matvec_cpu(const uint8_t* w_bytes, const uint8_t* s_bytes, const uint8_t
   }
 }
 
+inline float decode_fp4_e2m1_cpu(uint8_t code) {
+  static constexpr float kLut[16] = {
+      0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+  };
+  return kLut[code & 0xFu];
+}
+
+inline float decode_fp8_e4m3fn_cpu(uint8_t bits) {
+  const float sign = (bits & 0x80u) ? -1.0f : 1.0f;
+  const int exp = (bits >> 3) & 0xFu;
+  const int mant = bits & 0x7u;
+  if (exp == 0) return sign * std::ldexp(static_cast<float>(mant), -9);
+  if (exp == 15 && mant == 7) return 0.0f;
+  return sign * std::ldexp(1.0f + static_cast<float>(mant) * 0.125f, exp - 7);
+}
+
+void nvfp4_matvec_cpu(const uint8_t* w_u8, const uint8_t* s_e4m3,
+                      const float* x, float* y, int out_dim, int in_dim,
+                      int group_size) {
+  const int bytes_per_row = in_dim / 2;
+  const int groups_per_row = in_dim / group_size;
+  for (int r = 0; r < out_dim; ++r) {
+    const uint8_t* w_row = w_u8 + static_cast<size_t>(r) * bytes_per_row;
+    const uint8_t* s_row = s_e4m3 + static_cast<size_t>(r) * groups_per_row;
+    float acc = 0.0f;
+    for (int g = 0; g < groups_per_row; ++g) {
+      const float sc = decode_fp8_e4m3fn_cpu(s_row[g]);
+      const int k_start = g * group_size;
+      const int b_start = k_start / 2;
+      const int b_count = group_size / 2;
+      float gdot = 0.0f;
+      for (int bi = 0; bi < b_count; ++bi) {
+        uint8_t packed = w_row[b_start + bi];
+        gdot += decode_fp4_e2m1_cpu(packed & 0xFu) * x[k_start + bi * 2];
+        gdot += decode_fp4_e2m1_cpu(packed >> 4) * x[k_start + bi * 2 + 1];
+      }
+      acc += sc * gdot;
+    }
+    y[r] = acc;
+  }
+}
+
 void dense_matvec_cpu(const uint8_t* w_bytes, const float* x, float* y,
                       int out_dim, int in_dim, bool is_bf16) {
   const uint16_t* w16 = reinterpret_cast<const uint16_t*>(w_bytes);
@@ -370,9 +413,13 @@ void ExpertCache::compute_expert_cpu(const ExpertKey& key, const float* x_f32, f
   const uint8_t* ub = hw->up_b.empty() ? nullptr : hw->up_b.data();
   const uint8_t* db = hw->down_b.empty() ? nullptr : hw->down_b.data();
 
+  const bool is_nvfp4 = (hw->quant_mode == "nvfp4");
   if (hw->fused_w13) {
     std::vector<float> w13_out(static_cast<size_t>(2 * M), 0.0f);
-    if (hw->quantized) {
+    if (hw->quantized && is_nvfp4) {
+      nvfp4_matvec_cpu(hw->gate_w.data(), hw->gate_s.data(),
+                       x_f32, w13_out.data(), 2 * M, H, hw->group_size);
+    } else if (hw->quantized) {
       q4_matvec_cpu(hw->gate_w.data(), hw->gate_s.data(), gb,
                     x_f32, w13_out.data(), 2 * M, H, hw->group_size, hw->is_bf16);
     } else {
@@ -392,7 +439,12 @@ void ExpertCache::compute_expert_cpu(const ExpertKey& key, const float* x_f32, f
     }
   } else {
     std::vector<float> up(static_cast<size_t>(M), 0.0f);
-    if (hw->quantized) {
+    if (hw->quantized && is_nvfp4) {
+      nvfp4_matvec_cpu(hw->gate_w.data(), hw->gate_s.data(),
+                       x_f32, act.data(), M, H, hw->group_size);
+      nvfp4_matvec_cpu(hw->up_w.data(), hw->up_s.data(),
+                       x_f32, up.data(), M, H, hw->group_size);
+    } else if (hw->quantized) {
       q4_matvec_cpu(hw->gate_w.data(), hw->gate_s.data(), gb,
                     x_f32, act.data(), M, H, hw->group_size, hw->is_bf16);
       q4_matvec_cpu(hw->up_w.data(), hw->up_s.data(), ub,
@@ -408,7 +460,10 @@ void ExpertCache::compute_expert_cpu(const ExpertKey& key, const float* x_f32, f
     }
   }
 
-  if (hw->quantized) {
+  if (hw->quantized && is_nvfp4) {
+    nvfp4_matvec_cpu(hw->down_w.data(), hw->down_s.data(),
+                     act.data(), out_tmp.data(), H, M, hw->group_size);
+  } else if (hw->quantized) {
     q4_matvec_cpu(hw->down_w.data(), hw->down_s.data(), db,
                   act.data(), out_tmp.data(), H, M, hw->group_size, hw->is_bf16);
   } else {

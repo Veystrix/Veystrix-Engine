@@ -1092,6 +1092,68 @@ void test_inkling2_loop_e2e_gpu() {
             << t0 << "," << t1 << "," << t2 << ", digest=" << digest0.substr(0, 12) << "...)\n";
 }
 
+void test_nvfp4_gemv_and_cpu_parity_gpu(CudaContext& ctx) {
+  auto& dev = ctx.device(0);
+  VX_CUDA_CHECK(cudaSetDevice(0));
+
+  static constexpr float kE2M1[16] = {
+      0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+  };
+  auto decode_e4m3 = [](uint8_t bits) -> float {
+    float sign = (bits & 0x80u) ? -1.0f : 1.0f;
+    int exp = (bits >> 3) & 0xFu;
+    int mant = bits & 0x7u;
+    if (exp == 0) return sign * std::ldexp(static_cast<float>(mant), -9);
+    if (exp == 15 && mant == 7) return 0.0f;
+    return sign * std::ldexp(1.0f + static_cast<float>(mant) * 0.125f, exp - 7);
+  };
+
+  const int out_f = 16, in_f = 64, gs = 16;
+  const int bytes_per_row = in_f / 2;
+  const int groups_per_row = in_f / gs;
+  const float gscale = 0.25f;
+
+  std::vector<uint8_t> hw(static_cast<size_t>(out_f * bytes_per_row));
+  std::vector<uint8_t> hs(static_cast<size_t>(out_f * groups_per_row));
+  std::vector<float> hx(static_cast<size_t>(in_f));
+  std::vector<float> ref(static_cast<size_t>(out_f), 0.0f);
+
+  for (int i = 0; i < in_f; ++i) hx[static_cast<size_t>(i)] = 0.2f * std::sin(0.17f * i + 0.3f);
+  for (int r = 0; r < out_f; ++r) {
+    for (int g = 0; g < groups_per_row; ++g) {
+      hs[static_cast<size_t>(r * groups_per_row + g)] = static_cast<uint8_t>(0x28u + ((r * 3 + g * 5) & 0x17u));
+    }
+    float acc = 0.0f;
+    for (int bi = 0; bi < bytes_per_row; ++bi) {
+      uint8_t c0 = static_cast<uint8_t>((r * 5 + bi * 3 + 1) & 0xFu);
+      uint8_t c1 = static_cast<uint8_t>((r * 7 + bi * 5 + 2) & 0xFu);
+      hw[static_cast<size_t>(r * bytes_per_row + bi)] = static_cast<uint8_t>(c0 | (c1 << 4));
+      float sc = decode_e4m3(hs[static_cast<size_t>(r * groups_per_row + (bi * 2) / gs)]);
+      acc += (kE2M1[c0] * sc) * hx[static_cast<size_t>(bi * 2)];
+      acc += (kE2M1[c1] * sc) * hx[static_cast<size_t>(bi * 2 + 1)];
+    }
+    ref[static_cast<size_t>(r)] = acc * gscale;
+  }
+
+  auto fx = f32_to_f16(hx);
+  auto* dw = dev_alloc_copy(hw);
+  auto* ds = dev_alloc_copy(hs);
+  auto* dx = dev_alloc_copy(fx);
+  __half* dy = nullptr;
+  VX_CUDA_CHECK(cudaMalloc(&dy, static_cast<size_t>(out_f) * sizeof(__half)));
+
+  K::launch_nvfp4_gemv(dw, ds, dx, dy, out_f, in_f, gs, gscale, false, dev.compute_stream);
+  VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+  assert(max_abs_diff(f16_to_f32(dev_copy_back(dy, out_f)), ref) < 2e-2f);
+
+  VX_CUDA_CHECK(cudaFree(dw));
+  VX_CUDA_CHECK(cudaFree(ds));
+  VX_CUDA_CHECK(cudaFree(dx));
+  VX_CUDA_CHECK(cudaFree(dy));
+  std::cout << "[PASS] test_nvfp4_gemv_and_cpu_parity_gpu (E2M1 + FP8 E4M3FN, g=16)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1104,6 +1166,7 @@ int main() {
   test_kv_policy_and_cuda_device(ctx);
   test_rms_norm_and_rope_gpu(ctx);
   test_q4_gemv_and_dense_gemm_gpu(ctx);
+  test_nvfp4_gemv_and_cpu_parity_gpu(ctx);
   test_rel_sink_and_quant_kv_attn_gpu(ctx);
   test_inkling_ops_gpu(ctx);
   test_moe_dispatch_gpu(ctx);

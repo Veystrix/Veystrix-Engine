@@ -114,7 +114,7 @@ DType WeightLoader::map_st_dtype(const std::string& st_dtype) {
   if (st_dtype == "F16") return DType::F16;
   if (st_dtype == "BF16") return DType::BF16;
   if (st_dtype == "U32") return DType::U32;
-  if (st_dtype == "U8") return DType::U8;
+  if (st_dtype == "U8" || st_dtype == "I8" || st_dtype == "F8_E4M3") return DType::U8;
   if (st_dtype == "I32") return DType::I32;
   throw std::runtime_error("WeightLoader: unsupported safetensors dtype " + st_dtype);
 }
@@ -282,11 +282,21 @@ TensorView WeightLoader::load_baked_sconv_vram(const std::string& name) {
 QLinearView WeightLoader::load_linear_vram(const std::string& module_path) {
   QLinearView ql;
   ql.q = quant_for(module_path);
+  const bool is_nvfp4 = (ql.q.mode == "nvfp4");
   ql.weight = load_tensor_vram(module_path + ".weight", !ql.q.quantized);
   if (ql.q.quantized) {
-    ql.scales = load_tensor_vram(module_path + ".scales", true);
+    ql.scales = load_tensor_vram(module_path + ".scales", !is_nvfp4);
     if (idx_.has(module_path + ".biases")) {
       ql.biases = load_tensor_vram(module_path + ".biases", true);
+    }
+    if (idx_.has(module_path + ".global_scale")) {
+      const auto& m = idx_.at(module_path + ".global_scale");
+      std::vector<uint8_t> raw(static_cast<size_t>(m.nbytes));
+      idx_.read_raw(module_path + ".global_scale", raw.data(), raw.size());
+      auto vals = decode_to_f32(raw, map_st_dtype(m.dtype));
+      if (!vals.empty()) {
+        ql.global_scale = is_nvfp4 ? (vals[0] / 2688.0f) : vals[0];
+      }
     }
   }
   if (idx_.has(module_path + ".bias")) {
@@ -294,7 +304,8 @@ QLinearView WeightLoader::load_linear_vram(const std::string& module_path) {
   }
   if (ql.weight.shape.size() >= 2) {
     ql.out_features = ql.weight.shape[0];
-    ql.in_features = ql.q.quantized ? (ql.weight.shape[1] * (32 / ql.q.bits)) : ql.weight.shape[1];
+    const int elem_bits = static_cast<int>(dtype_bytes(ql.weight.dtype) * 8);
+    ql.in_features = ql.q.quantized ? (ql.weight.shape[1] * (elem_bits / ql.q.bits)) : ql.weight.shape[1];
   }
   return ql;
 }
@@ -378,7 +389,10 @@ std::vector<HostExpertWeights> WeightLoader::load_stacked_experts_host(
   const bool use_fp16 = ctx_ && ctx_->is_initialized() &&
                         ctx_->device(device_idx_).caps.preferred_precision == ComputePrecision::FP16;
   const QuantSpec q13 = quant_for(w13_p);
+  const QuantSpec q2 = quant_for(w2_p);
   const bool quantized = idx_.has(w13_p + ".scales");
+  const bool is_nvfp4_13 = (q13.mode == "nvfp4");
+  const bool is_nvfp4_2 = (q2.mode == "nvfp4");
 
   auto read_all = [&](const std::string& name, bool convert_bf16) -> std::vector<uint8_t> {
     if (!idx_.has(name)) return {};
@@ -395,10 +409,10 @@ std::vector<HostExpertWeights> WeightLoader::load_stacked_experts_host(
   };
 
   auto w13_w = read_all(w13_p + ".weight", !quantized);
-  auto w13_s = read_all(w13_p + ".scales", true);
+  auto w13_s = read_all(w13_p + ".scales", !is_nvfp4_13);
   auto w13_b = read_all(w13_p + ".biases", true);
   auto w2_w = read_all(w2_p + ".weight", !quantized);
-  auto w2_s = read_all(w2_p + ".scales", true);
+  auto w2_s = read_all(w2_p + ".scales", !is_nvfp4_2);
   auto w2_b = read_all(w2_p + ".biases", true);
 
   std::vector<float> gs13(static_cast<size_t>(num_experts), 1.0f);
@@ -408,8 +422,9 @@ std::vector<HostExpertWeights> WeightLoader::load_stacked_experts_host(
     std::vector<uint8_t> raw(static_cast<size_t>(m.nbytes));
     idx_.read_raw(w13_p + ".global_scale", raw.data(), raw.size());
     auto vals = decode_to_f32(raw, map_st_dtype(m.dtype));
+    const float div = is_nvfp4_13 ? 2688.0f : 1.0f;
     for (int e = 0; e < num_experts && static_cast<size_t>(e) < vals.size(); ++e) {
-      gs13[static_cast<size_t>(e)] = vals[static_cast<size_t>(e)];
+      gs13[static_cast<size_t>(e)] = vals[static_cast<size_t>(e)] / div;
     }
   }
   if (idx_.has(w2_p + ".global_scale")) {
@@ -417,8 +432,9 @@ std::vector<HostExpertWeights> WeightLoader::load_stacked_experts_host(
     std::vector<uint8_t> raw(static_cast<size_t>(m.nbytes));
     idx_.read_raw(w2_p + ".global_scale", raw.data(), raw.size());
     auto vals = decode_to_f32(raw, map_st_dtype(m.dtype));
+    const float div = is_nvfp4_2 ? 2688.0f : 1.0f;
     for (int e = 0; e < num_experts && static_cast<size_t>(e) < vals.size(); ++e) {
-      gs2[static_cast<size_t>(e)] = vals[static_cast<size_t>(e)];
+      gs2[static_cast<size_t>(e)] = vals[static_cast<size_t>(e)] / div;
     }
   }
 
@@ -437,6 +453,7 @@ std::vector<HostExpertWeights> WeightLoader::load_stacked_experts_host(
     hw.key = {layer, e};
     hw.quantized = quantized;
     hw.fused_w13 = true;
+    hw.quant_mode = q13.mode;
     hw.group_size = q13.group_size;
     hw.bits = q13.bits;
     hw.hidden_size = hidden_size;

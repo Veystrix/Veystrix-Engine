@@ -53,11 +53,12 @@ struct QuantSpec {
 };
 
 struct QLinearView {
-  TensorView weight;   // packed uint32 for affine quant, or BF16/FP16 dense
-  TensorView scales;   // optional
+  TensorView weight;   // packed uint32 (affine) or uint8 (nvfp4), or BF16/FP16 dense
+  TensorView scales;   // optional (BF16/FP16 for affine, F8_E4M3/U8 for nvfp4)
   TensorView biases;   // optional (affine zero-point)
   TensorView bias;     // optional linear bias
   QuantSpec q;
+  float global_scale = 1.0f;  // NVFP4 tensor global_scale / 2688.0f
   int64_t in_features = 0;
   int64_t out_features = 0;
 };

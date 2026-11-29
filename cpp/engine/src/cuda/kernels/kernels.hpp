@@ -24,6 +24,11 @@ void launch_q4_gemv(const void* w_packed, const void* scales, const void* biases
                     int out_features, int in_features, int group_size,
                     bool is_bf16, cudaStream_t stream);
 
+void launch_nvfp4_gemv(const void* w_packed_u8, const void* scales_e4m3,
+                       const void* x, void* y,
+                       int out_features, int in_features, int group_size,
+                       float global_scale, bool is_bf16, cudaStream_t stream);
+
 void launch_dense_gemm(cublasLtHandle_t lt, void* workspace, size_t workspace_bytes,
                        const void* a, const void* b, void* c,
                        int m, int n, int k, bool is_bf16, cudaStream_t stream);

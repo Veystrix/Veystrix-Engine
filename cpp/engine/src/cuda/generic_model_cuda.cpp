@@ -194,16 +194,21 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
   close();
   model_dir_ = model_dir;
 
+  std::string recipe_override;
   if (!profile_json.empty()) {
     auto pj = generic::Json::parse(profile_json);
     if (pj.is_object()) {
       kv_mode_ = pj.get_str("kv", kv_mode_);
       collect_digests_ = pj.get_bool("digests", collect_digests_);
       context_window_ = static_cast<int>(pj.get_i64("context_window", context_window_));
+      recipe_override = pj.get_str("recipe", "");
     }
   }
 
-  std::string recipe_path = (fs::path(model_dir) / "veystrix_recipe.json").string();
+  std::string recipe_path = recipe_override;
+  if (recipe_path.empty() || !fs::exists(recipe_path)) {
+    recipe_path = (fs::path(model_dir) / "veystrix_recipe.json").string();
+  }
   if (!fs::exists(recipe_path)) {
     recipe_path = (fs::path(model_dir) / "recipe.json").string();
   }
@@ -683,16 +688,24 @@ void GenericModelCuda::qlinear(const TensorView& x, const QLinearView& w, Tensor
   int rows = x.shape.size() >= 2 ? static_cast<int>(x.numel() / x.shape.back()) : 1;
   bool bf16 = (x.dtype == DType::BF16);
   if (w.q.quantized) {
+    const bool is_nvfp4 = (w.q.mode == "nvfp4");
     for (int r = 0; r < rows; ++r) {
       const uint8_t* xr = static_cast<const uint8_t*>(x.data) +
                           static_cast<size_t>(r) * static_cast<size_t>(w.in_features) * 2;
       uint8_t* yr = static_cast<uint8_t*>(out.data) +
                     static_cast<size_t>(r) * static_cast<size_t>(w.out_features) * 2;
-      kernels::launch_q4_gemv(w.weight.data, w.scales.data, w.biases.data,
-                              xr, yr,
-                              static_cast<int>(w.out_features),
-                              static_cast<int>(w.in_features),
-                              w.q.group_size, bf16, dev.compute_stream);
+      if (is_nvfp4) {
+        kernels::launch_nvfp4_gemv(w.weight.data, w.scales.data, xr, yr,
+                                   static_cast<int>(w.out_features),
+                                   static_cast<int>(w.in_features),
+                                   w.q.group_size, w.global_scale, bf16, dev.compute_stream);
+      } else {
+        kernels::launch_q4_gemv(w.weight.data, w.scales.data, w.biases.data,
+                                xr, yr,
+                                static_cast<int>(w.out_features),
+                                static_cast<int>(w.in_features),
+                                w.q.group_size, bf16, dev.compute_stream);
+      }
     }
   } else {
     kernels::launch_dense_gemm(dev.cublas_lt, dev.cublas_workspace, dev.cublas_workspace_bytes,
@@ -828,8 +841,12 @@ void GenericModelCuda::moe_hybrid_forward(int layer_idx, const TensorView& x,
         const void* ub = hw->up_b.empty() ? nullptr : (base + slot->up_b_off);
         const void* db = hw->down_b.empty() ? nullptr : (base + slot->down_b_off);
 
+        const bool is_nvfp4 = (hw->quant_mode == "nvfp4");
         if (hw->fused_w13) {
-          if (hw->quantized) {
+          if (hw->quantized && is_nvfp4) {
+            kernels::launch_nvfp4_gemv(base + slot->gate_w_off, base + slot->gate_s_off,
+                                       xt, d_gate.ptr, 2 * I, H, hw->group_size, 1.0f, is_bf16, dev.compute_stream);
+          } else if (hw->quantized) {
             kernels::launch_q4_gemv(base + slot->gate_w_off, base + slot->gate_s_off, gb,
                                     xt, d_gate.ptr, 2 * I, H, hw->group_size, is_bf16, dev.compute_stream);
           } else {
@@ -839,13 +856,24 @@ void GenericModelCuda::moe_hybrid_forward(int layer_idx, const TensorView& x,
           kernels::launch_softcap_swiglu_interleaved(
               d_gate.ptr, d_act.ptr, 1, I, hw->gate_softcap, hw->up_softcap,
               hw->w13_global_scale, is_bf16, dev.compute_stream);
-          if (hw->quantized) {
+          if (hw->quantized && is_nvfp4) {
+            kernels::launch_nvfp4_gemv(base + slot->down_w_off, base + slot->down_s_off,
+                                       d_act.ptr, d_eout.ptr, H, I, hw->group_size, 1.0f, is_bf16, dev.compute_stream);
+          } else if (hw->quantized) {
             kernels::launch_q4_gemv(base + slot->down_w_off, base + slot->down_s_off, db,
                                     d_act.ptr, d_eout.ptr, H, I, hw->group_size, is_bf16, dev.compute_stream);
           } else {
             kernels::launch_dense_gemm(dev.cublas_lt, dev.cublas_workspace, dev.cublas_workspace_bytes,
                                        base + slot->down_w_off, d_act.ptr, d_eout.ptr, H, 1, I, is_bf16, dev.compute_stream);
           }
+        } else if (hw->quantized && is_nvfp4) {
+          kernels::launch_nvfp4_gemv(base + slot->gate_w_off, base + slot->gate_s_off,
+                                     xt, d_gate.ptr, I, H, hw->group_size, 1.0f, is_bf16, dev.compute_stream);
+          kernels::launch_nvfp4_gemv(base + slot->up_w_off, base + slot->up_s_off,
+                                     xt, d_up.ptr, I, H, hw->group_size, 1.0f, is_bf16, dev.compute_stream);
+          kernels::launch_swiglu(d_gate.ptr, d_up.ptr, d_act.ptr, I, is_bf16, dev.compute_stream);
+          kernels::launch_nvfp4_gemv(base + slot->down_w_off, base + slot->down_s_off,
+                                     d_act.ptr, d_eout.ptr, H, I, hw->group_size, 1.0f, is_bf16, dev.compute_stream);
         } else if (hw->quantized) {
           kernels::launch_q4_gemv(base + slot->gate_w_off, base + slot->gate_s_off, gb,
                                   xt, d_gate.ptr, I, H, hw->group_size, is_bf16, dev.compute_stream);

@@ -64,6 +64,65 @@ __global__ void q4_gemv_kernel(const uint32_t* __restrict__ w_packed,
   }
 }
 
+__device__ __forceinline__ float decode_fp4_e2m1(uint8_t code) {
+  static constexpr float kLut[16] = {
+      0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+  };
+  return kLut[code & 0xFu];
+}
+
+__device__ __forceinline__ float decode_fp8_e4m3fn(uint8_t bits) {
+  const float sign = (bits & 0x80u) ? -1.0f : 1.0f;
+  const int exp = (bits >> 3) & 0xFu;
+  const int mant = bits & 0x7u;
+  if (exp == 0) {
+    return sign * ldexpf(static_cast<float>(mant), -9);
+  }
+  if (exp == 15 && mant == 7) {
+    return 0.0f;  // NaN guard
+  }
+  return sign * ldexpf(1.0f + static_cast<float>(mant) * 0.125f, exp - 7);
+}
+
+// Warp-per-row NVFP4 (FP4 E2M1 + FP8 E4M3FN block scales, group_size=16) GEMV.
+// w_packed_u8 is [out_features, in_features / 2] (2 nibbles/byte, LSB-first).
+template <typename T>
+__global__ void nvfp4_gemv_kernel(const uint8_t* __restrict__ w_packed,
+                                  const uint8_t* __restrict__ scales_e4m3,
+                                  const T* __restrict__ x,
+                                  T* __restrict__ y,
+                                  int out_features, int in_features,
+                                  int group_size, float global_scale) {
+  const int row = blockIdx.x * blockDim.y + threadIdx.y;
+  if (row >= out_features) return;
+
+  const int lane = threadIdx.x;
+  const int bytes_per_row = in_features / 2;
+  const int groups_per_row = in_features / group_size;
+
+  const uint8_t* w_row = w_packed + static_cast<size_t>(row) * bytes_per_row;
+  const uint8_t* s_row = scales_e4m3 + static_cast<size_t>(row) * groups_per_row;
+
+  float acc = 0.0f;
+  for (int bi = lane; bi < bytes_per_row; bi += 32) {
+    uint8_t packed = w_row[bi];
+    int k0 = bi * 2;
+    int g = k0 / group_size;
+    float sc = decode_fp8_e4m3fn(s_row[g]);
+    float w0 = decode_fp4_e2m1(packed & 0xFu) * sc;
+    float w1 = decode_fp4_e2m1(packed >> 4) * sc;
+    acc += w0 * to_f32(x[k0]) + w1 * to_f32(x[k0 + 1]);
+  }
+
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+  }
+  if (lane == 0) {
+    y[row] = from_f32<T>(acc * global_scale);
+  }
+}
+
 }  // namespace
 
 void launch_q4_gemv(const void* w_packed, const void* scales, const void* biases,
@@ -89,6 +148,30 @@ void launch_q4_gemv(const void* w_packed, const void* scales, const void* biases
         static_cast<const __half*>(x),
         static_cast<__half*>(y),
         out_features, in_features, group_size);
+  }
+}
+
+void launch_nvfp4_gemv(const void* w_packed_u8, const void* scales_e4m3,
+                       const void* x, void* y,
+                       int out_features, int in_features, int group_size,
+                       float global_scale, bool is_bf16, cudaStream_t stream) {
+  if (out_features <= 0 || in_features <= 0) return;
+  dim3 block(32, 4);
+  int grid = (out_features + 3) / 4;
+  if (is_bf16) {
+    nvfp4_gemv_kernel<<<grid, block, 0, stream>>>(
+        static_cast<const uint8_t*>(w_packed_u8),
+        static_cast<const uint8_t*>(scales_e4m3),
+        static_cast<const __nv_bfloat16*>(x),
+        static_cast<__nv_bfloat16*>(y),
+        out_features, in_features, group_size, global_scale);
+  } else {
+    nvfp4_gemv_kernel<<<grid, block, 0, stream>>>(
+        static_cast<const uint8_t*>(w_packed_u8),
+        static_cast<const uint8_t*>(scales_e4m3),
+        static_cast<const __half*>(x),
+        static_cast<__half*>(y),
+        out_features, in_features, group_size, global_scale);
   }
 }
 

@@ -41,6 +41,7 @@ struct HostExpertWeights {
   std::vector<uint8_t> down_w, down_s, down_b;
   bool quantized = true;
   bool fused_w13 = false;
+  std::string quant_mode = "affine";  // "affine" or "nvfp4"
   int group_size = 64;
   int bits = 4;
   int hidden_size = 0;

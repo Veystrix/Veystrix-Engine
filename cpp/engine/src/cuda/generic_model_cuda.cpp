@@ -726,10 +726,17 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
           static_cast<int>(pending_experts[static_cast<size_t>(i)].size()),
           std::max(1, max_by_vram));
       expert_caches_[static_cast<size_t>(i)]->init(
-          &ctx_, slabs_[static_cast<size_t>(i)].get(), i, slot_sz, max_slots, 2);
+          &ctx_, slabs_[static_cast<size_t>(i)].get(), i, slot_sz, max_slots, /*cpu_threads=*/0);
+      int preloaded = 0;
       for (auto& hw : pending_experts[static_cast<size_t>(i)]) {
+        ExpertKey key = hw.key;
         expert_caches_[static_cast<size_t>(i)]->register_host_expert(std::move(hw));
+        if (preloaded < max_slots) {
+          expert_caches_[static_cast<size_t>(i)]->promote_async(key, ctx_.device(i).h2d_stream);
+          ++preloaded;
+        }
       }
+      VX_CUDA_CHECK(cudaStreamSynchronize(ctx_.device(i).h2d_stream));
     }
   }
 

@@ -556,7 +556,14 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
 
   layers_.resize(static_cast<size_t>(num_layers_));
   std::vector<size_t> max_expert_bytes(static_cast<size_t>(ngpu), 0);
-  std::vector<std::vector<HostExpertWeights>> pending_experts(static_cast<size_t>(ngpu));
+  std::vector<size_t> total_experts(static_cast<size_t>(ngpu), 0);
+  struct MoeLayerPlan {
+    int layer_idx = 0;
+    int dev_idx = 0;
+    bool stacked = false;
+    std::string prefix;
+  };
+  std::vector<MoeLayerPlan> moe_plans;
 
   for (int l = 0; l < num_layers_; ++l) {
     const int dev_idx = layer_dev_idx(l);
@@ -731,15 +738,25 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
         ld.router_bias_f32 = loader.load_tensor_vram_f32(ppfx + "router_bias");
       }
 
-      auto stacked = loader.load_stacked_experts_host(
-          l, ppfx_nodot, ld.moe_cfg.num_experts, ld.moe_cfg.hidden_size,
-          ld.moe_cfg.intermediate_size, ld.moe_gate_softcap, ld.moe_up_softcap);
-      for (auto& hw : stacked) {
-        const int owner_dev = (ep_enabled_ && ngpu >= 2) ? (hw.key.expert_id % ngpu) : dev_idx;
-        hw.is_bf16 = (ctx_.device(owner_dev).caps.preferred_precision == ComputePrecision::BF16);
-        max_expert_bytes[static_cast<size_t>(owner_dev)] =
-            std::max(max_expert_bytes[static_cast<size_t>(owner_dev)], hw.total_bytes());
-        pending_experts[static_cast<size_t>(owner_dev)].push_back(std::move(hw));
+      // Compute per-expert byte size from safetensors headers (0 disk I/O, 0 host RAM)
+      const std::string w13_p = ppfx_nodot + ".experts.w13";
+      const std::string w2_p = ppfx_nodot + ".experts.w2";
+      if (st_index_->has(w13_p + ".weight") && st_index_->has(w2_p + ".weight") &&
+          ld.moe_cfg.num_experts > 0) {
+        size_t per_exp_bytes = 0;
+        for (const std::string& tn : {w13_p + ".weight", w13_p + ".scales", w13_p + ".biases",
+                                      w2_p + ".weight", w2_p + ".scales", w2_p + ".biases"}) {
+          if (const auto* ti = st_index_->find(tn)) {
+            per_exp_bytes += static_cast<size_t>(ti->nbytes) / static_cast<size_t>(ld.moe_cfg.num_experts);
+          }
+        }
+        for (int e = 0; e < ld.moe_cfg.num_experts; ++e) {
+          const int owner_dev = (ep_enabled_ && ngpu >= 2) ? (e % ngpu) : dev_idx;
+          max_expert_bytes[static_cast<size_t>(owner_dev)] =
+              std::max(max_expert_bytes[static_cast<size_t>(owner_dev)], per_exp_bytes);
+          ++total_experts[static_cast<size_t>(owner_dev)];
+        }
+        moe_plans.push_back({l, dev_idx, /*stacked=*/true, ppfx_nodot});
       }
     } else if (ld.mlp_type == "moe.softmax_topk") {
       ld.moe_cfg.num_experts =
@@ -768,26 +785,37 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
       }
 
       const std::string exp_pfx = ppfx + "experts";
+      bool any_exp = false;
       for (int e = 0; e < ld.moe_cfg.num_experts; ++e) {
-        if (!loader.has(exp_pfx + "." + std::to_string(e) + ".gate_proj.weight")) continue;
-        HostExpertWeights hw = loader.load_expert_host(
-            l, e, exp_pfx, ld.moe_cfg.hidden_size, ld.moe_cfg.intermediate_size);
+        const std::string ep = exp_pfx + "." + std::to_string(e);
+        if (!st_index_->has(ep + ".gate_proj.weight")) continue;
+        any_exp = true;
+        size_t exp_bytes = 0;
+        for (const char* suf : {".gate_proj.weight", ".gate_proj.scales", ".gate_proj.biases",
+                                ".up_proj.weight", ".up_proj.scales", ".up_proj.biases",
+                                ".down_proj.weight", ".down_proj.scales", ".down_proj.biases"}) {
+          if (const auto* ti = st_index_->find(ep + suf)) {
+            exp_bytes += static_cast<size_t>(ti->nbytes);
+          }
+        }
         const int owner_dev = (ep_enabled_ && ngpu >= 2) ? (e % ngpu) : dev_idx;
-        hw.is_bf16 = (ctx_.device(owner_dev).caps.preferred_precision == ComputePrecision::BF16);
         max_expert_bytes[static_cast<size_t>(owner_dev)] =
-            std::max(max_expert_bytes[static_cast<size_t>(owner_dev)], hw.total_bytes());
-        pending_experts[static_cast<size_t>(owner_dev)].push_back(std::move(hw));
+            std::max(max_expert_bytes[static_cast<size_t>(owner_dev)], exp_bytes);
+        ++total_experts[static_cast<size_t>(owner_dev)];
+      }
+      if (any_exp) {
+        moe_plans.push_back({l, dev_idx, /*stacked=*/false, exp_pfx});
       }
     } else {
       if (loader.has(ppfx + "gate_proj.weight")) ld.gate_proj = loader.load_linear_vram(ppfx + "gate_proj");
       if (loader.has(ppfx + "up_proj.weight")) ld.up_proj = loader.load_linear_vram(ppfx + "up_proj");
       if (loader.has(ppfx + "down_proj.weight")) ld.down_proj = loader.load_linear_vram(ppfx + "down_proj");
     }
-    if (verbose_) {
-      std::fprintf(stderr, "[veystrix-cuda] open: loaded layer %d/%d (%.2fs)\n",
-                   l + 1, num_layers_, open_sec());
-      std::fflush(stderr);
-    }
+  }
+  if (verbose_) {
+    std::fprintf(stderr, "[veystrix-cuda] open: loaded dense weights for %d layers (%.2fs)\n",
+                 num_layers_, open_sec());
+    std::fflush(stderr);
   }
 
   // Load DSpark drafter weights into GPU 0 slab BEFORE reserving remaining VRAM for ExpertCache
@@ -816,12 +844,18 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
         static_cast<int>(visit_layer_.size()) + 1, h_bytes * 4, ctx_.device(i).caps.device_id);
   }
 
-  // Initialize ExpertCache VRAM slots (with 4 KiB alignment padding) BEFORE registering host experts.
-  // Reserve explicit KV + prefill scratch headroom (default 1024 MiB, capped at 25% of avail)
-  // instead of a flat 25% cut so all experts stay VRAM-resident on 15 GiB T4s in PP=2 and EP=2.
+  // Initialize ExpertCache VRAM slots BEFORE streaming MoE layers so each layer uploads
+  // directly to VRAM and immediately releases its host RAM (peak Host RAM < 1.2 GiB vs 14.4 GiB).
   const size_t kv_headroom_mb =
       static_cast<size_t>(std::max(128, env_int_val("VEYSTRIX_CUDA_KV_HEADROOM_MB", 1024)));
   const size_t kv_reserve_bytes = kv_headroom_mb * 1024ULL * 1024ULL;
+  const bool drop_host_req = env_flag_set("VEYSTRIX_CUDA_DROP_HOST_EXPERTS", true);
+  std::vector<int> gpu_max_slots(static_cast<size_t>(ngpu), 0);
+  std::vector<int> gpu_preloaded(static_cast<size_t>(ngpu), 0);
+  std::vector<bool> gpu_drop_host(static_cast<size_t>(ngpu), false);
+  std::vector<size_t> gpu_slot_sz(static_cast<size_t>(ngpu), 0);
+  std::vector<SlabStats> gpu_pre_stats(static_cast<size_t>(ngpu));
+
   if (verbose_) {
     std::fprintf(stderr,
                  "[veystrix-cuda] open: gpus=%d mode=%s layers=%d visits=%zu dspark=%d graphs=%d "
@@ -831,74 +865,99 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
                  use_cuda_graphs_ ? 1 : 0, no_cpu_experts_ ? 1 : 0, kv_headroom_mb, open_sec());
     std::fflush(stderr);
   }
+
   for (int i = 0; i < ngpu; ++i) {
-    if (!pending_experts[static_cast<size_t>(i)].empty()) {
-      VX_CUDA_CHECK(cudaSetDevice(ctx_.device(i).caps.device_id));
-      const size_t n_exp = pending_experts[static_cast<size_t>(i)].size();
-      const SlabStats pre_st = slabs_[static_cast<size_t>(i)]->stats();
-      size_t slot_sz = max_expert_bytes[static_cast<size_t>(i)] + 4096;
-      size_t avail = slabs_[static_cast<size_t>(i)]->available_for_experts();
-      size_t reserve = std::min(kv_reserve_bytes, avail / 4);
-      size_t exp_budget = (avail > reserve) ? (avail - reserve) : ((avail * 3) / 4);
-      int max_by_vram = static_cast<int>(exp_budget / std::max<size_t>(1, slot_sz));
-      int max_slots = std::min(
-          static_cast<int>(n_exp),
-          std::max(1, max_by_vram));
-      expert_caches_[static_cast<size_t>(i)]->init(
-          &ctx_, slabs_[static_cast<size_t>(i)].get(), i, slot_sz, max_slots, /*cpu_threads=*/0);
-      int preloaded = 0;
-      std::vector<ExpertKey> preloaded_keys;
-      preloaded_keys.reserve(static_cast<size_t>(max_slots));
-      for (auto& hw : pending_experts[static_cast<size_t>(i)]) {
-        ExpertKey key = hw.key;
-        expert_caches_[static_cast<size_t>(i)]->register_host_expert(std::move(hw));
-        if (preloaded < max_slots) {
-          if (expert_caches_[static_cast<size_t>(i)]->promote_async(key, ctx_.device(i).h2d_stream)) {
-            ++preloaded;
-            preloaded_keys.push_back(key);
+    gpu_pre_stats[static_cast<size_t>(i)] = slabs_[static_cast<size_t>(i)]->stats();
+    const size_t n_exp = total_experts[static_cast<size_t>(i)];
+    if (n_exp == 0) continue;
+    VX_CUDA_CHECK(cudaSetDevice(ctx_.device(i).caps.device_id));
+    size_t slot_sz = max_expert_bytes[static_cast<size_t>(i)] + 4096;
+    size_t avail = slabs_[static_cast<size_t>(i)]->available_for_experts();
+    size_t reserve = std::min(kv_reserve_bytes, avail / 4);
+    size_t exp_budget = (avail > reserve) ? (avail - reserve) : ((avail * 3) / 4);
+    int max_by_vram = static_cast<int>(exp_budget / std::max<size_t>(1, slot_sz));
+    int max_slots = std::min(static_cast<int>(n_exp), std::max(1, max_by_vram));
+    expert_caches_[static_cast<size_t>(i)]->init(
+        &ctx_, slabs_[static_cast<size_t>(i)].get(), i, slot_sz, max_slots, /*cpu_threads=*/0);
+    const SlabStats post_alloc = slabs_[static_cast<size_t>(i)]->stats();
+    gpu_slot_sz[static_cast<size_t>(i)] = slot_sz;
+    gpu_max_slots[static_cast<size_t>(i)] = max_slots;
+    gpu_drop_host[static_cast<size_t>(i)] =
+        drop_host_req && (max_slots == static_cast<int>(n_exp)) &&
+        (post_alloc.free_bytes >= (1024ULL * 1024 * 1024));
+  }
+
+  // Pass 2: stream MoE experts layer-by-layer directly into VRAM and free host RAM per layer
+  for (size_t pi = 0; pi < moe_plans.size(); ++pi) {
+    const auto& plan = moe_plans[pi];
+    const auto& ld = layers_[static_cast<size_t>(plan.layer_idx)];
+    WeightLoader loader(*st_index_, recipe_, &ctx_, slabs_[static_cast<size_t>(plan.dev_idx)].get(),
+                        plan.dev_idx);
+    std::vector<HostExpertWeights> layer_exps;
+    if (plan.stacked) {
+      layer_exps = loader.load_stacked_experts_host(
+          plan.layer_idx, plan.prefix, ld.moe_cfg.num_experts, ld.moe_cfg.hidden_size,
+          ld.moe_cfg.intermediate_size, ld.moe_gate_softcap, ld.moe_up_softcap);
+    } else {
+      layer_exps.reserve(static_cast<size_t>(ld.moe_cfg.num_experts));
+      for (int e = 0; e < ld.moe_cfg.num_experts; ++e) {
+        if (!loader.has(plan.prefix + "." + std::to_string(e) + ".gate_proj.weight")) continue;
+        layer_exps.push_back(loader.load_expert_host(
+            plan.layer_idx, e, plan.prefix, ld.moe_cfg.hidden_size, ld.moe_cfg.intermediate_size));
+      }
+    }
+
+    std::vector<bool> touched_gpu(static_cast<size_t>(ngpu), false);
+    std::vector<std::vector<ExpertKey>> drop_keys(static_cast<size_t>(ngpu));
+    for (auto& hw : layer_exps) {
+      const int owner = (ep_enabled_ && ngpu >= 2) ? (hw.key.expert_id % ngpu) : plan.dev_idx;
+      hw.is_bf16 = (ctx_.device(owner).caps.preferred_precision == ComputePrecision::BF16);
+      const ExpertKey key = hw.key;
+      auto* ec = expert_caches_[static_cast<size_t>(owner)].get();
+      ec->register_host_expert(std::move(hw));
+      if (gpu_preloaded[static_cast<size_t>(owner)] < gpu_max_slots[static_cast<size_t>(owner)]) {
+        if (ec->promote_async(key, ctx_.device(owner).h2d_stream)) {
+          ++gpu_preloaded[static_cast<size_t>(owner)];
+          touched_gpu[static_cast<size_t>(owner)] = true;
+          if (gpu_drop_host[static_cast<size_t>(owner)]) {
+            drop_keys[static_cast<size_t>(owner)].push_back(key);
           }
         }
       }
-      pending_experts[static_cast<size_t>(i)].clear();
-      pending_experts[static_cast<size_t>(i)].shrink_to_fit();
-      VX_CUDA_CHECK(cudaStreamSynchronize(ctx_.device(i).h2d_stream));
-      // When all experts are VRAM-resident with >= 1 GiB free headroom, release duplicate
-      // host weight buffers so Linux page cache keeps the safetensors shards hot in RAM.
-      const SlabStats post_st_chk = slabs_[static_cast<size_t>(i)]->stats();
-      if (preloaded == static_cast<int>(n_exp) &&
-          post_st_chk.free_bytes >= (1024ULL * 1024 * 1024) &&
-          env_flag_set("VEYSTRIX_CUDA_DROP_HOST_EXPERTS", true)) {
-        for (const auto& k : preloaded_keys) {
-          expert_caches_[static_cast<size_t>(i)]->release_host_weights(k);
-        }
+    }
+    for (int g = 0; g < ngpu; ++g) {
+      if (!touched_gpu[static_cast<size_t>(g)]) continue;
+      VX_CUDA_CHECK(cudaSetDevice(ctx_.device(g).caps.device_id));
+      VX_CUDA_CHECK(cudaStreamSynchronize(ctx_.device(g).h2d_stream));
+      for (const auto& k : drop_keys[static_cast<size_t>(g)]) {
+        expert_caches_[static_cast<size_t>(g)]->release_host_weights(k);
       }
-      if (verbose_) {
-        const auto& caps = ctx_.device(i).caps;
-        const SlabStats post_st = slabs_[static_cast<size_t>(i)]->stats();
-        const ExpertCacheStats ecs = expert_caches_[static_cast<size_t>(i)]->stats();
-        std::fprintf(stderr,
-                     "[veystrix-cuda] gpu%d (%s sm_%d %s): slab_budget=%.1fMiB resident=%.1fMiB "
-                     "exp_used=%.1fMiB slab_free=%.1fMiB slot_sz=%zuB max_slots=%d/%zu preloaded=%d occ=%d/%d (%.2fs)\n",
-                     i, caps.name.c_str(), caps.sm_arch,
-                     caps.preferred_precision == ComputePrecision::BF16 ? "BF16" : "FP16",
-                     static_cast<double>(pre_st.total_budget_bytes) / (1024.0 * 1024.0),
-                     static_cast<double>(post_st.resident_bytes) / (1024.0 * 1024.0),
-                     static_cast<double>(post_st.expert_cache_bytes) / (1024.0 * 1024.0),
-                     static_cast<double>(post_st.free_bytes) / (1024.0 * 1024.0),
-                     slot_sz, max_slots, n_exp, preloaded, ecs.occupied_slots, ecs.total_slots, open_sec());
-        std::fflush(stderr);
-      }
-    } else if (verbose_) {
+    }
+    if (verbose_) {
+      std::fprintf(stderr, "[veystrix-cuda] open: streamed MoE layer %d/%zu to VRAM (%.2fs)\n",
+                   plan.layer_idx + 1, moe_plans.size(), open_sec());
+      std::fflush(stderr);
+    }
+  }
+
+  if (verbose_) {
+    for (int i = 0; i < ngpu; ++i) {
       const auto& caps = ctx_.device(i).caps;
-      const SlabStats st = slabs_[static_cast<size_t>(i)]->stats();
+      const SlabStats post_st = slabs_[static_cast<size_t>(i)]->stats();
+      const ExpertCacheStats ecs = expert_caches_[static_cast<size_t>(i)]->stats();
+      const size_t n_exp = total_experts[static_cast<size_t>(i)];
       std::fprintf(stderr,
                    "[veystrix-cuda] gpu%d (%s sm_%d %s): slab_budget=%.1fMiB resident=%.1fMiB "
-                   "slab_free=%.1fMiB experts=0 (%.2fs)\n",
+                   "exp_used=%.1fMiB slab_free=%.1fMiB slot_sz=%zuB max_slots=%d/%zu preloaded=%d occ=%d/%d drop_host=%d (%.2fs)\n",
                    i, caps.name.c_str(), caps.sm_arch,
                    caps.preferred_precision == ComputePrecision::BF16 ? "BF16" : "FP16",
-                   static_cast<double>(st.total_budget_bytes) / (1024.0 * 1024.0),
-                   static_cast<double>(st.resident_bytes) / (1024.0 * 1024.0),
-                   static_cast<double>(st.free_bytes) / (1024.0 * 1024.0), open_sec());
+                   static_cast<double>(gpu_pre_stats[static_cast<size_t>(i)].total_budget_bytes) / (1024.0 * 1024.0),
+                   static_cast<double>(post_st.resident_bytes) / (1024.0 * 1024.0),
+                   static_cast<double>(post_st.expert_cache_bytes) / (1024.0 * 1024.0),
+                   static_cast<double>(post_st.free_bytes) / (1024.0 * 1024.0),
+                   gpu_slot_sz[static_cast<size_t>(i)], gpu_max_slots[static_cast<size_t>(i)],
+                   n_exp, gpu_preloaded[static_cast<size_t>(i)], ecs.occupied_slots, ecs.total_slots,
+                   gpu_drop_host[static_cast<size_t>(i)] ? 1 : 0, open_sec());
       std::fflush(stderr);
     }
   }

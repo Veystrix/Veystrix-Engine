@@ -7,6 +7,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -369,12 +370,26 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
   if (!fs::exists(recipe_path)) {
     throw std::runtime_error("GenericModelCuda::open: missing veystrix_recipe.json in " + model_dir);
   }
+  const auto t_open_start = std::chrono::steady_clock::now();
+  auto open_sec = [&]() -> double {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_open_start).count();
+  };
+
+  if (verbose_) {
+    std::fprintf(stderr, "[veystrix-cuda] open: reading recipe & StIndex from %s...\n", model_dir.c_str());
+    std::fflush(stderr);
+  }
   recipe_ = generic::Json::parse(read_file_text(recipe_path));
   st_index_ = std::make_unique<generic::StIndex>(model_dir);
 
   ctx_.init();
   const int ngpu = ctx_.num_devices();
   ep_enabled_ = ep_req && (ngpu >= 2);
+  if (verbose_) {
+    std::fprintf(stderr, "[veystrix-cuda] open: StIndex (%zu shards) & %d GPU(s) ready in %.2fs\n",
+                 st_index_->shards().size(), ngpu, open_sec());
+    std::fflush(stderr);
+  }
 
   slabs_.resize(static_cast<size_t>(ngpu));
   expert_caches_.resize(static_cast<size_t>(ngpu));
@@ -768,6 +783,11 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
       if (loader.has(ppfx + "up_proj.weight")) ld.up_proj = loader.load_linear_vram(ppfx + "up_proj");
       if (loader.has(ppfx + "down_proj.weight")) ld.down_proj = loader.load_linear_vram(ppfx + "down_proj");
     }
+    if (verbose_ && (l == 0 || (l + 1) % 4 == 0 || l + 1 == num_layers_)) {
+      std::fprintf(stderr, "[veystrix-cuda] open: loaded layer %d/%d (%.2fs)\n",
+                   l + 1, num_layers_, open_sec());
+      std::fflush(stderr);
+    }
   }
 
   // Load DSpark drafter weights into GPU 0 slab BEFORE reserving remaining VRAM for ExpertCache
@@ -805,10 +825,11 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
   if (verbose_) {
     std::fprintf(stderr,
                  "[veystrix-cuda] open: gpus=%d mode=%s layers=%d visits=%zu dspark=%d graphs=%d "
-                 "no_cpu_experts=%d kv_headroom=%zuMiB\n",
+                 "no_cpu_experts=%d kv_headroom=%zuMiB (%.2fs)\n",
                  ngpu, ep_enabled_ ? "EP" : "PP", num_layers_, visit_layer_.size(),
                  (dspark_enabled_ && dspark_.weights_loaded()) ? 1 : 0,
-                 use_cuda_graphs_ ? 1 : 0, no_cpu_experts_ ? 1 : 0, kv_headroom_mb);
+                 use_cuda_graphs_ ? 1 : 0, no_cpu_experts_ ? 1 : 0, kv_headroom_mb, open_sec());
+    std::fflush(stderr);
   }
   for (int i = 0; i < ngpu; ++i) {
     if (!pending_experts[static_cast<size_t>(i)].empty()) {
@@ -842,26 +863,28 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
         const ExpertCacheStats ecs = expert_caches_[static_cast<size_t>(i)]->stats();
         std::fprintf(stderr,
                      "[veystrix-cuda] gpu%d (%s sm_%d %s): slab_budget=%.1fMiB resident=%.1fMiB "
-                     "exp_used=%.1fMiB slab_free=%.1fMiB slot_sz=%zuB max_slots=%d/%zu preloaded=%d occ=%d/%d\n",
+                     "exp_used=%.1fMiB slab_free=%.1fMiB slot_sz=%zuB max_slots=%d/%zu preloaded=%d occ=%d/%d (%.2fs)\n",
                      i, caps.name.c_str(), caps.sm_arch,
                      caps.preferred_precision == ComputePrecision::BF16 ? "BF16" : "FP16",
                      static_cast<double>(pre_st.total_budget_bytes) / (1024.0 * 1024.0),
                      static_cast<double>(post_st.resident_bytes) / (1024.0 * 1024.0),
                      static_cast<double>(post_st.expert_cache_bytes) / (1024.0 * 1024.0),
                      static_cast<double>(post_st.free_bytes) / (1024.0 * 1024.0),
-                     slot_sz, max_slots, n_exp, preloaded, ecs.occupied_slots, ecs.total_slots);
+                     slot_sz, max_slots, n_exp, preloaded, ecs.occupied_slots, ecs.total_slots, open_sec());
+        std::fflush(stderr);
       }
     } else if (verbose_) {
       const auto& caps = ctx_.device(i).caps;
       const SlabStats st = slabs_[static_cast<size_t>(i)]->stats();
       std::fprintf(stderr,
                    "[veystrix-cuda] gpu%d (%s sm_%d %s): slab_budget=%.1fMiB resident=%.1fMiB "
-                   "slab_free=%.1fMiB experts=0\n",
+                   "slab_free=%.1fMiB experts=0 (%.2fs)\n",
                    i, caps.name.c_str(), caps.sm_arch,
                    caps.preferred_precision == ComputePrecision::BF16 ? "BF16" : "FP16",
                    static_cast<double>(st.total_budget_bytes) / (1024.0 * 1024.0),
                    static_cast<double>(st.resident_bytes) / (1024.0 * 1024.0),
-                   static_cast<double>(st.free_bytes) / (1024.0 * 1024.0));
+                   static_cast<double>(st.free_bytes) / (1024.0 * 1024.0), open_sec());
+      std::fflush(stderr);
     }
   }
 }

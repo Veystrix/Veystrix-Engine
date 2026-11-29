@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 
 namespace veystrix::engine::cuda::kernels {
@@ -108,6 +109,17 @@ __device__ __forceinline__ float decode_fp4_e2m1(uint8_t code) {
   return kLut[code & 0xFu];
 }
 
+// Decode two 4-bit FP4 E2M1 nibbles (packed in low 8 bits) directly into a __half2 for __hfma2.
+__device__ __forceinline__ __half2 decode_fp4_pair_h2(uint32_t byte_val) {
+  static constexpr uint16_t kHalfBits[16] = {
+      0x0000u, 0x3800u, 0x3C00u, 0x3E00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u,
+      0x8000u, 0xB800u, 0xBC00u, 0xBE00u, 0xC000u, 0xC200u, 0xC400u, 0xC600u,
+  };
+  const uint32_t packed = static_cast<uint32_t>(kHalfBits[byte_val & 0xFu]) |
+                          (static_cast<uint32_t>(kHalfBits[(byte_val >> 4) & 0xFu]) << 16);
+  return *reinterpret_cast<const __half2*>(&packed);
+}
+
 // Fast bit-exact FP8 E4M3FN -> FP32 (no ldexpf software call).
 __device__ __forceinline__ float decode_fp8_e4m3fn(uint8_t bits) {
   const uint32_t e = (bits >> 3) & 0xFu;
@@ -157,13 +169,28 @@ __global__ void nvfp4_gemv_kernel(const uint8_t* __restrict__ w_packed,
       const T* xp0 = reinterpret_cast<const T*>(&xv0);
       const T* xp1 = reinterpret_cast<const T*>(&xv1);
       float gdot = 0.0f;
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        gdot += decode_fp4_e2m1((w8.x >> (i * 4)) & 0xFu) * to_f32(xp0[i]);
-      }
-      #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        gdot += decode_fp4_e2m1((w8.y >> (i * 4)) & 0xFu) * to_f32(xp1[i]);
+      if constexpr (std::is_same_v<T, __half>) {
+        const __half2* xh0 = reinterpret_cast<const __half2*>(&xv0);
+        const __half2* xh1 = reinterpret_cast<const __half2*>(&xv1);
+        __half2 a2 = __float2half2_rn(0.0f);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          a2 = __hfma2(decode_fp4_pair_h2(w8.x >> (i * 8)), xh0[i], a2);
+        }
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          a2 = __hfma2(decode_fp4_pair_h2(w8.y >> (i * 8)), xh1[i], a2);
+        }
+        gdot = __half2float(a2.x) + __half2float(a2.y);
+      } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          gdot += decode_fp4_e2m1((w8.x >> (i * 4)) & 0xFu) * to_f32(xp0[i]);
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          gdot += decode_fp4_e2m1((w8.y >> (i * 4)) & 0xFu) * to_f32(xp1[i]);
+        }
       }
       acc += gdot * sc;
     }
@@ -759,17 +786,38 @@ __global__ void fused_moe_w13_swiglu_nvfp4_kernel(
 
     float dg = 0.0f;
     float du = 0.0f;
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const float x0 = to_f32(xp0[j]);
-      dg += decode_fp4_e2m1((wg8.x >> (j * 4)) & 0xFu) * x0;
-      du += decode_fp4_e2m1((wu8.x >> (j * 4)) & 0xFu) * x0;
-    }
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const float x1 = to_f32(xp1[j]);
-      dg += decode_fp4_e2m1((wg8.y >> (j * 4)) & 0xFu) * x1;
-      du += decode_fp4_e2m1((wu8.y >> (j * 4)) & 0xFu) * x1;
+    if constexpr (std::is_same_v<T, __half>) {
+      const __half2* xh0 = reinterpret_cast<const __half2*>(&xv0);
+      const __half2* xh1 = reinterpret_cast<const __half2*>(&xv1);
+      __half2 ag2 = __float2half2_rn(0.0f);
+      __half2 au2 = __float2half2_rn(0.0f);
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const __half2 x0 = xh0[j];
+        ag2 = __hfma2(decode_fp4_pair_h2(wg8.x >> (j * 8)), x0, ag2);
+        au2 = __hfma2(decode_fp4_pair_h2(wu8.x >> (j * 8)), x0, au2);
+      }
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const __half2 x1 = xh1[j];
+        ag2 = __hfma2(decode_fp4_pair_h2(wg8.y >> (j * 8)), x1, ag2);
+        au2 = __hfma2(decode_fp4_pair_h2(wu8.y >> (j * 8)), x1, au2);
+      }
+      dg = __half2float(ag2.x) + __half2float(ag2.y);
+      du = __half2float(au2.x) + __half2float(au2.y);
+    } else {
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float x0 = to_f32(xp0[j]);
+        dg += decode_fp4_e2m1((wg8.x >> (j * 4)) & 0xFu) * x0;
+        du += decode_fp4_e2m1((wu8.x >> (j * 4)) & 0xFu) * x0;
+      }
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float x1 = to_f32(xp1[j]);
+        dg += decode_fp4_e2m1((wg8.y >> (j * 4)) & 0xFu) * x1;
+        du += decode_fp4_e2m1((wu8.y >> (j * 4)) & 0xFu) * x1;
+      }
     }
     acc_g += dg * scg;
     acc_u += du * scu;
@@ -906,13 +954,28 @@ __global__ void fused_moe_w2_accum_nvfp4_kernel(
       const T* ap0 = reinterpret_cast<const T*>(&av0);
       const T* ap1 = reinterpret_cast<const T*>(&av1);
       float gdot = 0.0f;
-      #pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        gdot += decode_fp4_e2m1((w8.x >> (j * 4)) & 0xFu) * to_f32(ap0[j]);
-      }
-      #pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        gdot += decode_fp4_e2m1((w8.y >> (j * 4)) & 0xFu) * to_f32(ap1[j]);
+      if constexpr (std::is_same_v<T, __half>) {
+        const __half2* ah0 = reinterpret_cast<const __half2*>(&av0);
+        const __half2* ah1 = reinterpret_cast<const __half2*>(&av1);
+        __half2 a2 = __float2half2_rn(0.0f);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          a2 = __hfma2(decode_fp4_pair_h2(w8.x >> (j * 8)), ah0[j], a2);
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          a2 = __hfma2(decode_fp4_pair_h2(w8.y >> (j * 8)), ah1[j], a2);
+        }
+        gdot = __half2float(a2.x) + __half2float(a2.y);
+      } else {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          gdot += decode_fp4_e2m1((w8.x >> (j * 4)) & 0xFu) * to_f32(ap0[j]);
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          gdot += decode_fp4_e2m1((w8.y >> (j * 4)) & 0xFu) * to_f32(ap1[j]);
+        }
       }
       acc += gdot * sc;
     }

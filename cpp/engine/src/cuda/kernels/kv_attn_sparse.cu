@@ -614,7 +614,7 @@ __global__ void rel_sink_attn_paged_prefill_tiled_kernel(
           s += rel_row[u][rel_dist];
         }
         if (s > max_score[u]) {
-          float rescale = (sum_exp[u] > 0.0f) ? expf(max_score[u] - s) : 0.0f;
+          float rescale = (sum_exp[u] > 0.0f) ? __expf(max_score[u] - s) : 0.0f;
           #pragma unroll
           for (int r = 0; r < kMaxRegs; ++r) {
             if (r < n_regs) acc[u][r] = acc[u][r] * rescale + v_reg[r];
@@ -622,7 +622,7 @@ __global__ void rel_sink_attn_paged_prefill_tiled_kernel(
           sum_exp[u] = sum_exp[u] * rescale + 1.0f;
           max_score[u] = s;
         } else {
-          float p = expf(s - max_score[u]);
+          float p = __expf(s - max_score[u]);
           #pragma unroll
           for (int r = 0; r < kMaxRegs; ++r) {
             if (r < n_regs) acc[u][r] += p * v_reg[r];

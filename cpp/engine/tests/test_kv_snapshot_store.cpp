@@ -387,20 +387,24 @@ void run_benchmark() {
   auto tr0 = std::chrono::steady_clock::now();
   {
     std::ifstream rf(leg_path, std::ios::binary | std::ios::ate);
-    auto fsz = rf.tellg();
-    rf.seekg(0);
-    std::vector<uint8_t> src(static_cast<size_t>(fsz));
-    rf.read(reinterpret_cast<char*>(src.data()), fsz);
-    if (leg_disk_sz < leg_raw_sz) {
-      std::vector<uint8_t> dst(leg_raw_sz);
+    if (rf.is_open()) {
+      auto fsz = rf.tellg();
+      if (fsz > 0) {
+        rf.seekg(0);
+        std::vector<uint8_t> src(static_cast<size_t>(fsz));
+        rf.read(reinterpret_cast<char*>(src.data()), fsz);
+        if (leg_disk_sz < leg_raw_sz) {
+          std::vector<uint8_t> dst(leg_raw_sz);
 #ifdef __APPLE__
-      compression_decode_buffer(dst.data(), dst.size(), src.data() + 16, src.size() - 16, nullptr, COMPRESSION_LZ4);
+          compression_decode_buffer(dst.data(), dst.size(), src.data() + 16, src.size() - 16, nullptr, COMPRESSION_LZ4);
 #endif
-      std::string tmp_st = (leg_dir / ".restore.safetensors.tmp").string();
-      std::ofstream tf(tmp_st, std::ios::binary);
-      tf.write(reinterpret_cast<const char*>(dst.data()), static_cast<std::streamsize>(dst.size()));
-      tf.close();
-      fs::remove(tmp_st, ec);
+          std::string tmp_st = (leg_dir / ".restore.safetensors.tmp").string();
+          std::ofstream tf(tmp_st, std::ios::binary);
+          tf.write(reinterpret_cast<const char*>(dst.data()), static_cast<std::streamsize>(dst.size()));
+          tf.close();
+          fs::remove(tmp_st, ec);
+        }
+      }
     }
   }
   double leg_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
@@ -446,9 +450,14 @@ void run_benchmark() {
   };
 
   bench_vxkv2("VXKV2 CAS+BytePlane LZ4   (INT4)", arrays_int4, SnapshotCodec::LZ4);
+#ifdef __APPLE__
   bench_vxkv2("VXKV2 CAS+BytePlane LZFSE (INT4)", arrays_int4, SnapshotCodec::LZFSE);
   bench_vxkv2("VXKV2 CAS+BytePlane LZFSE (K4V2)", arrays_k4v2, SnapshotCodec::LZFSE);
   bench_vxkv2("VXKV2 CAS+BytePlane LZFSE (K2V2)", arrays_k2v2, SnapshotCodec::LZFSE);
+#else
+  bench_vxkv2("VXKV2 CAS+BytePlane LZ4   (K4V2)", arrays_k4v2, SnapshotCodec::LZ4);
+  bench_vxkv2("VXKV2 CAS+BytePlane LZ4   (K2V2)", arrays_k2v2, SnapshotCodec::LZ4);
+#endif
 
   fs::remove_all(tmp, ec);
 }

@@ -298,9 +298,13 @@ class GenericModelCuda final : public IBackendOps {
     void* d_tok_rlog = nullptr;          size_t tok_rlog_bytes = 0;
     void* d_tok_final_all = nullptr;     size_t tok_final_all_bytes = 0;
     void* d_tok_last_banks = nullptr;    size_t tok_last_banks_bytes = 0;
+    // Pinned host staging for batched MoE prefill gather indices/weights
+    void* h_moe_gather_idx = nullptr;    size_t h_moe_gather_idx_bytes = 0; bool h_moe_gather_idx_pinned = false;
+    void* h_moe_gather_wt = nullptr;     size_t h_moe_gather_wt_bytes = 0;  bool h_moe_gather_wt_pinned = false;
 
     void* ensure(void*& ptr, size_t& cap, size_t need);
-    void free_all();
+    void* ensure_host_pinned(CudaContext& ctx, void*& ptr, size_t& cap, bool& is_pinned, size_t need);
+    void free_all(CudaContext* ctx = nullptr);
   };
 
   void run_moe_device_subset(int dev_idx, int layer_idx, const void* d_x_dev,
@@ -321,6 +325,9 @@ class GenericModelCuda final : public IBackendOps {
   std::vector<void*> d_hidden_bufs_;
   std::vector<void*> d_scratch_bufs_;
   std::vector<void*> d_logits_bufs_;
+  // Reusable pinned host buffers for MoE top-K D2H (avoids pageable sync stalls)
+  void* h_moe_ids_ = nullptr;   size_t h_moe_ids_bytes_ = 0;   bool h_moe_ids_pinned_ = false;
+  void* h_moe_wts_ = nullptr;   size_t h_moe_wts_bytes_ = 0;   bool h_moe_wts_pinned_ = false;
 };
 
 }  // namespace veystrix::engine::cuda

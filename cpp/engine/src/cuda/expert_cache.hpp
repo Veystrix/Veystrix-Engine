@@ -110,6 +110,15 @@ class ExpertCache {
   // Returns nullptr on cache miss.
   const VramExpertSlot* lookup(const ExpertKey& key);
 
+  struct BatchLookupResult {
+    const VramExpertSlot* slot = nullptr;
+    const HostExpertWeights* hw = nullptr;
+  };
+  // Single-lock batch lookup of `count` experts in `layer`.
+  // Populates `out[i]` with (slot, hw) and returns true iff every expert with
+  // valid host metadata hit in VRAM (allowing caller to skip pin/promote).
+  bool lookup_batch(int layer, const int* eids, int count, BatchLookupResult* out);
+
   // Promote a host expert into VRAM (async H2D on h2d_stream).
   // When `compute_stream` is non-null, orders any evicted-slot reuse after
   // `compute_stream` via CUDA events and orders `compute_stream` after the H2D copy.

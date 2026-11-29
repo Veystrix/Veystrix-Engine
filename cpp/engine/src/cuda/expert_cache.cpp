@@ -381,6 +381,48 @@ const VramExpertSlot* ExpertCache::lookup(const ExpertKey& key) {
   return &slot;
 }
 
+bool ExpertCache::lookup_batch(int layer, const int* eids, int count, BatchLookupResult* out) {
+  std::lock_guard<std::mutex> lock(mu_);
+  const bool fully_resident =
+      (!host_experts_.empty() && vram_map_.size() >= host_experts_.size());
+  bool all_hit = true;
+  for (int i = 0; i < count; ++i) {
+    ExpertKey key{layer, eids[i]};
+    auto hit_hw = host_experts_.find(key);
+    const HostExpertWeights* hw = (hit_hw == host_experts_.end()) ? nullptr : &hit_hw->second;
+    out[i].hw = hw;
+    if (!hw) {
+      out[i].slot = nullptr;
+      continue;
+    }
+
+    auto it = vram_map_.find(key);
+    if (it == vram_map_.end()) {
+      if (!fully_resident) update_ema_locked(key, /*bump=*/true);
+      ++cpu_misses_;
+      out[i].slot = nullptr;
+      all_hit = false;
+      continue;
+    }
+    auto& slot = slots_[static_cast<size_t>(it->second)];
+    if (!slot.alive || !slot.occupied || !slot.d_blob) {
+      vram_map_.erase(it);
+      if (!fully_resident) update_ema_locked(key, /*bump=*/true);
+      ++cpu_misses_;
+      out[i].slot = nullptr;
+      all_hit = false;
+      continue;
+    }
+    ++gpu_hits_;
+    if (!fully_resident) {
+      if (slot.freq < 3) ++slot.freq;
+      slot.ema_score = update_ema_locked(key, /*bump=*/true);
+    }
+    out[i].slot = &slot;
+  }
+  return all_hit;
+}
+
 int ExpertCache::evict_one_s3fifo_locked() {
   // S3-FIFO eviction: drain small_q_ first (promote if freq > 0, else evict to ghost_q_).
   // Bound iterations so pinned slots are rotated without infinite-looping.

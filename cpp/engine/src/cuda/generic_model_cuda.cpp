@@ -218,7 +218,23 @@ void* GenericModelCuda::DeviceScratch::ensure(void*& ptr, size_t& cap, size_t ne
   return ptr;
 }
 
-void GenericModelCuda::DeviceScratch::free_all() {
+void* GenericModelCuda::DeviceScratch::ensure_host_pinned(
+    CudaContext& ctx, void*& ptr, size_t& cap, bool& is_pinned, size_t need) {
+  if (need == 0) return ptr;
+  if (ptr && cap >= need) return ptr;
+  if (ptr) {
+    ctx.free_host_pinned(ptr, cap, is_pinned);
+    ptr = nullptr;
+    cap = 0;
+    is_pinned = false;
+  }
+  size_t alloc_bytes = std::max(need, static_cast<size_t>(4096));
+  ptr = ctx.alloc_host_pinned(alloc_bytes, &is_pinned);
+  cap = alloc_bytes;
+  return ptr;
+}
+
+void GenericModelCuda::DeviceScratch::free_all(CudaContext* ctx) {
   auto rel = [&](void*& p, size_t& c) {
     if (p) {
       if (slab) {
@@ -230,6 +246,20 @@ void GenericModelCuda::DeviceScratch::free_all() {
       p = nullptr;
     }
     c = 0;
+  };
+  auto rel_host = [&](void*& p, size_t& c, bool& pinned) {
+    if (p) {
+      if (ctx) {
+        ctx->free_host_pinned(p, c, pinned);
+      } else if (pinned) {
+        cudaFreeHost(p);
+      } else {
+        std::free(p);
+      }
+      p = nullptr;
+    }
+    c = 0;
+    pinned = false;
   };
   rel(d_dequant, dequant_bytes);
   rel(d_moe_ids, moe_ids_bytes);
@@ -288,6 +318,8 @@ void GenericModelCuda::DeviceScratch::free_all() {
   rel(d_tok_rlog, tok_rlog_bytes);
   rel(d_tok_final_all, tok_final_all_bytes);
   rel(d_tok_last_banks, tok_last_banks_bytes);
+  rel_host(h_moe_gather_idx, h_moe_gather_idx_bytes, h_moe_gather_idx_pinned);
+  rel_host(h_moe_gather_wt, h_moe_gather_wt_bytes, h_moe_gather_wt_pinned);
 }
 
 VisitConvStateCuda::~VisitConvStateCuda() {
@@ -975,9 +1007,21 @@ void GenericModelCuda::close() {
   }
   p2p_events_.clear();
   for (auto& ds : dev_scratch_) {
-    ds.free_all();
+    ds.free_all(&ctx_);
   }
   dev_scratch_.clear();
+  if (h_moe_ids_) {
+    ctx_.free_host_pinned(h_moe_ids_, h_moe_ids_bytes_, h_moe_ids_pinned_);
+    h_moe_ids_ = nullptr;
+    h_moe_ids_bytes_ = 0;
+    h_moe_ids_pinned_ = false;
+  }
+  if (h_moe_wts_) {
+    ctx_.free_host_pinned(h_moe_wts_, h_moe_wts_bytes_, h_moe_wts_pinned_);
+    h_moe_wts_ = nullptr;
+    h_moe_wts_bytes_ = 0;
+    h_moe_wts_pinned_ = false;
+  }
   dspark_.shutdown();
   for (auto& gr : graph_runners_) {
     if (gr) gr->shutdown();
@@ -1159,35 +1203,185 @@ void GenericModelCuda::run_moe_device_subset(
   const int H = cfg.hidden_size;
   const int I = cfg.intermediate_size;
 
-  // Group (tok, wt) by expert_id so prefill runs one grouped cublasLt GEMM per active expert
-  std::unordered_map<int, std::vector<std::pair<int, float>>> by_expert;
-  by_expert.reserve(tasks.size());
+  // Helper to run one expert GEMV + SwiGLU + FP32 weighted accum for a single token `t`.
+  auto run_expert_gemv_1tok = [&](const VramExpertSlot* slot, const HostExpertWeights* hw,
+                                  int t, float wt,
+                                  void* d_gate, void* d_up, void* d_act, void* d_eout) {
+    const uint8_t* base = static_cast<const uint8_t*>(slot->d_blob);
+    const void* gb = slot->has_gate_b ? (base + slot->gate_b_off) : nullptr;
+    const void* ub = slot->has_up_b ? (base + slot->up_b_off) : nullptr;
+    const void* db = slot->has_down_b ? (base + slot->down_b_off) : nullptr;
+    const bool is_nvfp4 = (hw->quant_mode == "nvfp4");
+    const float extra_scale =
+        (hw->fused_w13 && !(hw->quantized && is_nvfp4)) ? hw->w2_global_scale : 1.0f;
+    const uint8_t* xt = static_cast<const uint8_t*>(d_x_dev) + static_cast<size_t>(t * H) * 2;
+    if (hw->fused_w13) {
+      if (hw->quantized && is_nvfp4) {
+        kernels::launch_nvfp4_gemv(base + slot->gate_w_off, base + slot->gate_s_off,
+                                   xt, d_gate, 2 * I, H, hw->group_size,
+                                   hw->w13_global_scale, is_bf16, stream);
+      } else if (hw->quantized) {
+        kernels::launch_q4_gemv(base + slot->gate_w_off, base + slot->gate_s_off, gb,
+                                xt, d_gate, 2 * I, H, hw->group_size, is_bf16, stream);
+      } else {
+        kernels::launch_dense_gemm(dev.cublas_lt, dev.cublas_workspace, dev.cublas_workspace_bytes,
+                                   base + slot->gate_w_off, xt, d_gate, 2 * I, 1, H, is_bf16, stream);
+      }
+      kernels::launch_softcap_swiglu_interleaved(
+          d_gate, d_act, 1, I, hw->gate_softcap, hw->up_softcap,
+          (hw->quantized && is_nvfp4) ? 1.0f : hw->w13_global_scale, is_bf16, stream);
+      if (hw->quantized && is_nvfp4) {
+        kernels::launch_nvfp4_gemv(base + slot->down_w_off, base + slot->down_s_off,
+                                   d_act, d_eout, H, I, hw->group_size,
+                                   hw->w2_global_scale, is_bf16, stream);
+      } else if (hw->quantized) {
+        kernels::launch_q4_gemv(base + slot->down_w_off, base + slot->down_s_off, db,
+                                d_act, d_eout, H, I, hw->group_size, is_bf16, stream);
+      } else {
+        kernels::launch_dense_gemm(dev.cublas_lt, dev.cublas_workspace, dev.cublas_workspace_bytes,
+                                   base + slot->down_w_off, d_act, d_eout, H, 1, I, is_bf16, stream);
+      }
+    } else if (hw->quantized && is_nvfp4) {
+      kernels::launch_nvfp4_gemv(base + slot->gate_w_off, base + slot->gate_s_off,
+                                 xt, d_gate, I, H, hw->group_size, 1.0f, is_bf16, stream);
+      kernels::launch_nvfp4_gemv(base + slot->up_w_off, base + slot->up_s_off,
+                                 xt, d_up, I, H, hw->group_size, 1.0f, is_bf16, stream);
+      kernels::launch_swiglu(d_gate, d_up, d_act, I, is_bf16, stream);
+      kernels::launch_nvfp4_gemv(base + slot->down_w_off, base + slot->down_s_off,
+                                 d_act, d_eout, H, I, hw->group_size, 1.0f, is_bf16, stream);
+    } else if (hw->quantized) {
+      kernels::launch_q4_gemv(base + slot->gate_w_off, base + slot->gate_s_off, gb,
+                              xt, d_gate, I, H, hw->group_size, is_bf16, stream);
+      kernels::launch_q4_gemv(base + slot->up_w_off, base + slot->up_s_off, ub,
+                              xt, d_up, I, H, hw->group_size, is_bf16, stream);
+      kernels::launch_swiglu(d_gate, d_up, d_act, I, is_bf16, stream);
+      kernels::launch_q4_gemv(base + slot->down_w_off, base + slot->down_s_off, db,
+                              d_act, d_eout, H, I, hw->group_size, is_bf16, stream);
+    } else {
+      kernels::launch_dense_gemm(dev.cublas_lt, dev.cublas_workspace, dev.cublas_workspace_bytes,
+                                 base + slot->gate_w_off, xt, d_gate, I, 1, H, is_bf16, stream);
+      kernels::launch_dense_gemm(dev.cublas_lt, dev.cublas_workspace, dev.cublas_workspace_bytes,
+                                 base + slot->up_w_off, xt, d_up, I, 1, H, is_bf16, stream);
+      kernels::launch_swiglu(d_gate, d_up, d_act, I, is_bf16, stream);
+      kernels::launch_dense_gemm(dev.cublas_lt, dev.cublas_workspace, dev.cublas_workspace_bytes,
+                                 base + slot->down_w_off, d_act, d_eout, H, 1, I, is_bf16, stream);
+    }
+    kernels::launch_weighted_accum_f32(
+        d_out_f32 + static_cast<size_t>(t * H), d_eout, wt * extra_scale, H, is_bf16, stream);
+  };
+
+  // Zero-alloc fast path for single-token decode when all top-K experts hit in VRAM.
+  if (seq_len == 1 && tasks.size() <= 32) {
+    const int n_tasks = static_cast<int>(tasks.size());
+    int eids[32];
+    float wts[32];
+    for (int i = 0; i < n_tasks; ++i) {
+      eids[i] = std::get<0>(tasks[static_cast<size_t>(i)]);
+      wts[i] = std::get<2>(tasks[static_cast<size_t>(i)]);
+    }
+    ExpertCache::BatchLookupResult res[32];
+    if (cache->lookup_batch(layer_idx, eids, n_tasks, res)) {
+      void* d_gate = scr.ensure(scr.d_moe_gate, scr.moe_gate_bytes, static_cast<size_t>(2 * I) * 2);
+      void* d_up = nullptr;
+      void* d_act = scr.ensure(scr.d_moe_act, scr.moe_act_bytes, static_cast<size_t>(I) * 2);
+      void* d_eout = scr.ensure(scr.d_moe_eout, scr.moe_eout_bytes, static_cast<size_t>(H) * 2);
+      for (int i = 0; i < n_tasks; ++i) {
+        if (!res[i].hw || !res[i].slot || !res[i].slot->d_blob) continue;
+        if (!res[i].hw->fused_w13 && !d_up) {
+          d_up = scr.ensure(scr.d_moe_up, scr.moe_up_bytes, static_cast<size_t>(I) * 2);
+        }
+        run_expert_gemv_1tok(res[i].slot, res[i].hw, 0, wts[i], d_gate, d_up, d_act, d_eout);
+      }
+      return;
+    }
+  }
+
+  // Group (tok, wt) by expert_id using a flat vector (avoids unordered_map hashing overhead).
+  int max_eid = std::max(0, cfg.num_experts - 1);
   for (const auto& [eid, tok, wt] : tasks) {
-    by_expert[eid].emplace_back(tok, wt);
+    if (eid > max_eid) max_eid = eid;
+  }
+  std::vector<std::vector<std::pair<int, float>>> by_expert(static_cast<size_t>(max_eid + 1));
+  std::vector<int> active_eids;
+  active_eids.reserve(std::min<size_t>(tasks.size(), static_cast<size_t>(max_eid + 1)));
+  for (const auto& [eid, tok, wt] : tasks) {
+    if (eid < 0) continue;
+    auto& vec = by_expert[static_cast<size_t>(eid)];
+    if (vec.empty()) active_eids.push_back(eid);
+    vec.emplace_back(tok, wt);
   }
 
-  // Pin all active keys for this layer so on-demand promotion never evicts a live slot
-  std::vector<ExpertKey> layer_keys;
-  layer_keys.reserve(by_expert.size());
-  for (const auto& [eid, _] : by_expert) {
-    layer_keys.push_back(ExpertKey{layer_idx, eid});
-  }
-  ExpertCache::ScopedPin layer_pin(cache, layer_keys);
+  // Single-lock batch lookup for all active experts in this layer.
+  const int n_active = static_cast<int>(active_eids.size());
+  std::vector<ExpertCache::BatchLookupResult> batch_res(static_cast<size_t>(n_active));
+  const bool all_hit = cache->lookup_batch(layer_idx, active_eids.data(), n_active, batch_res.data());
+
+  // Only pin keys if at least one expert missed and may trigger promotion/eviction.
+  std::unique_ptr<ExpertCache::ScopedPin> layer_pin;
   std::vector<ExpertKey> completed_keys;
-  completed_keys.reserve(by_expert.size());
+  if (!all_hit) {
+    std::vector<ExpertKey> layer_keys;
+    layer_keys.reserve(active_eids.size());
+    for (int eid : active_eids) {
+      layer_keys.push_back(ExpertKey{layer_idx, eid});
+    }
+    layer_pin = std::make_unique<ExpertCache::ScopedPin>(cache, std::move(layer_keys));
+    completed_keys.reserve(active_eids.size());
+  }
 
-  for (const auto& [eid, tok_list] : by_expert) {
+  // Pre-pack all batched (cnt >= 4) gather indices & weights into ONE pinned H2D transfer
+  // instead of issuing up to 128 pageable synchronous H2D copies per visit.
+  size_t total_gather = 0;
+  std::vector<size_t> gather_off(static_cast<size_t>(n_active), 0);
+  for (int i = 0; i < n_active; ++i) {
+    const size_t cnt = by_expert[static_cast<size_t>(active_eids[static_cast<size_t>(i)])].size();
+    if (cnt >= 4) {
+      gather_off[static_cast<size_t>(i)] = total_gather;
+      total_gather += cnt;
+    }
+  }
+  int* d_idx_all = nullptr;
+  float* d_wt_all = nullptr;
+  if (total_gather > 0) {
+    int* h_idx_all = static_cast<int*>(scr.ensure_host_pinned(
+        ctx_, scr.h_moe_gather_idx, scr.h_moe_gather_idx_bytes, scr.h_moe_gather_idx_pinned,
+        total_gather * sizeof(int)));
+    float* h_wt_all = static_cast<float*>(scr.ensure_host_pinned(
+        ctx_, scr.h_moe_gather_wt, scr.h_moe_gather_wt_bytes, scr.h_moe_gather_wt_pinned,
+        total_gather * sizeof(float)));
+    for (int i = 0; i < n_active; ++i) {
+      const auto& tl = by_expert[static_cast<size_t>(active_eids[static_cast<size_t>(i)])];
+      if (tl.size() < 4) continue;
+      size_t off = gather_off[static_cast<size_t>(i)];
+      for (size_t j = 0; j < tl.size(); ++j) {
+        h_idx_all[off + j] = tl[j].first;
+        h_wt_all[off + j] = tl[j].second;
+      }
+    }
+    d_idx_all = static_cast<int*>(scr.ensure(
+        scr.d_moe_idx, scr.moe_idx_bytes, total_gather * sizeof(int)));
+    d_wt_all = static_cast<float*>(scr.ensure(
+        scr.d_moe_wt_row, scr.moe_wt_row_bytes, total_gather * sizeof(float)));
+    VX_CUDA_CHECK(cudaMemcpyAsync(d_idx_all, h_idx_all, total_gather * sizeof(int),
+                                  cudaMemcpyHostToDevice, stream));
+    VX_CUDA_CHECK(cudaMemcpyAsync(d_wt_all, h_wt_all, total_gather * sizeof(float),
+                                  cudaMemcpyHostToDevice, stream));
+  }
+
+  for (int ai = 0; ai < n_active; ++ai) {
+    const int eid = active_eids[static_cast<size_t>(ai)];
+    const auto& tok_list = by_expert[static_cast<size_t>(eid)];
     ExpertKey key{layer_idx, eid};
-    const VramExpertSlot* slot = cache->lookup(key);
-    const HostExpertWeights* hw = cache->get_host_expert(key);
+    const VramExpertSlot* slot = batch_res[static_cast<size_t>(ai)].slot;
+    const HostExpertWeights* hw = batch_res[static_cast<size_t>(ai)].hw;
     if (!hw) continue;
 
     // On a miss, promote to VRAM on h2d_stream (event-ordered with compute_stream) and run on GPU.
     if (!slot || !slot->d_blob) {
       slot = cache->promote_async(key, dev.h2d_stream, stream);
-      if ((!slot || !slot->d_blob) && !completed_keys.empty()) {
+      if ((!slot || !slot->d_blob) && !completed_keys.empty() && layer_pin) {
         // Tiny-cache fallback: unpin already-scheduled experts (compute_done_event_ protects them)
-        for (const auto& ck : completed_keys) layer_pin.release_key(ck);
+        for (const auto& ck : completed_keys) layer_pin->release_key(ck);
         completed_keys.clear();
         slot = cache->promote_async(key, dev.h2d_stream, stream);
       }
@@ -1205,16 +1399,9 @@ void GenericModelCuda::run_moe_device_subset(
 
       if (cnt >= 4) {
         // Grouped-expert batched Tensor Core GEMM path (prefill / verify)
-        std::vector<int> h_idx(static_cast<size_t>(cnt));
-        std::vector<float> h_wt(static_cast<size_t>(cnt));
-        for (int i = 0; i < cnt; ++i) {
-          h_idx[static_cast<size_t>(i)] = tok_list[static_cast<size_t>(i)].first;
-          h_wt[static_cast<size_t>(i)] = tok_list[static_cast<size_t>(i)].second;
-        }
-        int* d_idx = static_cast<int*>(scr.ensure(
-            scr.d_moe_idx, scr.moe_idx_bytes, static_cast<size_t>(cnt) * sizeof(int)));
-        float* d_wt = static_cast<float*>(scr.ensure(
-            scr.d_moe_wt_row, scr.moe_wt_row_bytes, static_cast<size_t>(cnt) * sizeof(float)));
+        const size_t off = gather_off[static_cast<size_t>(ai)];
+        const int* d_idx = d_idx_all + off;
+        const float* d_wt = d_wt_all + off;
         void* d_xb = scr.ensure(
             scr.d_moe_x_batch, scr.moe_x_batch_bytes, static_cast<size_t>(cnt * H) * 2);
         void* d_gate = scr.ensure(
@@ -1224,10 +1411,6 @@ void GenericModelCuda::run_moe_device_subset(
         void* d_eout = scr.ensure(
             scr.d_moe_eout, scr.moe_eout_bytes, static_cast<size_t>(cnt * H) * 2);
 
-        VX_CUDA_CHECK(cudaMemcpyAsync(d_idx, h_idx.data(), static_cast<size_t>(cnt) * sizeof(int),
-                                      cudaMemcpyHostToDevice, stream));
-        VX_CUDA_CHECK(cudaMemcpyAsync(d_wt, h_wt.data(), static_cast<size_t>(cnt) * sizeof(float),
-                                      cudaMemcpyHostToDevice, stream));
         kernels::launch_gather_rows_16(d_x_dev, d_idx, d_xb, cnt, H, is_bf16, stream);
 
         auto dequant_or_ptr = [&](const void* w_ptr, const void* s_ptr, const void* b_ptr,
@@ -1287,63 +1470,10 @@ void GenericModelCuda::run_moe_device_subset(
             scr.d_moe_eout, scr.moe_eout_bytes, static_cast<size_t>(H) * 2);
 
         for (const auto& [t, wt] : tok_list) {
-          const uint8_t* xt = static_cast<const uint8_t*>(d_x_dev) + static_cast<size_t>(t * H) * 2;
-          if (hw->fused_w13) {
-            if (hw->quantized && is_nvfp4) {
-              kernels::launch_nvfp4_gemv(base + slot->gate_w_off, base + slot->gate_s_off,
-                                         xt, d_gate, 2 * I, H, hw->group_size,
-                                         hw->w13_global_scale, is_bf16, stream);
-            } else if (hw->quantized) {
-              kernels::launch_q4_gemv(base + slot->gate_w_off, base + slot->gate_s_off, gb,
-                                      xt, d_gate, 2 * I, H, hw->group_size, is_bf16, stream);
-            } else {
-              kernels::launch_dense_gemm(dev.cublas_lt, dev.cublas_workspace, dev.cublas_workspace_bytes,
-                                         base + slot->gate_w_off, xt, d_gate, 2 * I, 1, H, is_bf16, stream);
-            }
-            kernels::launch_softcap_swiglu_interleaved(
-                d_gate, d_act, 1, I, hw->gate_softcap, hw->up_softcap,
-                (hw->quantized && is_nvfp4) ? 1.0f : hw->w13_global_scale, is_bf16, stream);
-            if (hw->quantized && is_nvfp4) {
-              kernels::launch_nvfp4_gemv(base + slot->down_w_off, base + slot->down_s_off,
-                                         d_act, d_eout, H, I, hw->group_size,
-                                         hw->w2_global_scale, is_bf16, stream);
-            } else if (hw->quantized) {
-              kernels::launch_q4_gemv(base + slot->down_w_off, base + slot->down_s_off, db,
-                                      d_act, d_eout, H, I, hw->group_size, is_bf16, stream);
-            } else {
-              kernels::launch_dense_gemm(dev.cublas_lt, dev.cublas_workspace, dev.cublas_workspace_bytes,
-                                         base + slot->down_w_off, d_act, d_eout, H, 1, I, is_bf16, stream);
-            }
-          } else if (hw->quantized && is_nvfp4) {
-            kernels::launch_nvfp4_gemv(base + slot->gate_w_off, base + slot->gate_s_off,
-                                       xt, d_gate, I, H, hw->group_size, 1.0f, is_bf16, stream);
-            kernels::launch_nvfp4_gemv(base + slot->up_w_off, base + slot->up_s_off,
-                                       xt, d_up, I, H, hw->group_size, 1.0f, is_bf16, stream);
-            kernels::launch_swiglu(d_gate, d_up, d_act, I, is_bf16, stream);
-            kernels::launch_nvfp4_gemv(base + slot->down_w_off, base + slot->down_s_off,
-                                       d_act, d_eout, H, I, hw->group_size, 1.0f, is_bf16, stream);
-          } else if (hw->quantized) {
-            kernels::launch_q4_gemv(base + slot->gate_w_off, base + slot->gate_s_off, gb,
-                                    xt, d_gate, I, H, hw->group_size, is_bf16, stream);
-            kernels::launch_q4_gemv(base + slot->up_w_off, base + slot->up_s_off, ub,
-                                    xt, d_up, I, H, hw->group_size, is_bf16, stream);
-            kernels::launch_swiglu(d_gate, d_up, d_act, I, is_bf16, stream);
-            kernels::launch_q4_gemv(base + slot->down_w_off, base + slot->down_s_off, db,
-                                    d_act, d_eout, H, I, hw->group_size, is_bf16, stream);
-          } else {
-            kernels::launch_dense_gemm(dev.cublas_lt, dev.cublas_workspace, dev.cublas_workspace_bytes,
-                                       base + slot->gate_w_off, xt, d_gate, I, 1, H, is_bf16, stream);
-            kernels::launch_dense_gemm(dev.cublas_lt, dev.cublas_workspace, dev.cublas_workspace_bytes,
-                                       base + slot->up_w_off, xt, d_up, I, 1, H, is_bf16, stream);
-            kernels::launch_swiglu(d_gate, d_up, d_act, I, is_bf16, stream);
-            kernels::launch_dense_gemm(dev.cublas_lt, dev.cublas_workspace, dev.cublas_workspace_bytes,
-                                       base + slot->down_w_off, d_act, d_eout, H, 1, I, is_bf16, stream);
-          }
-          kernels::launch_weighted_accum_f32(
-              d_out_f32 + static_cast<size_t>(t * H), d_eout, wt * extra_scale, H, is_bf16, stream);
+          run_expert_gemv_1tok(slot, hw, t, wt, d_gate, d_up, d_act, d_eout);
         }
       }
-      completed_keys.push_back(key);
+      if (layer_pin) completed_keys.push_back(key);
     } else {
       if (no_cpu_experts_ || seq_len > 1) {
         const ExpertCacheStats ecs = cache->stats();
@@ -1412,12 +1542,25 @@ void GenericModelCuda::moe_hybrid_forward(int layer_idx, const TensorView& x,
                                  cfg.routed_scaling_factor, is_bf16, dev.compute_stream);
   }
 
-  // Copy only the tiny top-K ids and weights (e.g. 64 bytes for 1-token decode) to host
-  std::vector<int> h_ids(static_cast<size_t>(seq_len * K));
-  std::vector<float> h_wts(static_cast<size_t>(seq_len * K));
-  VX_CUDA_CHECK(cudaMemcpyAsync(h_ids.data(), d_ids, h_ids.size() * sizeof(int),
+  // Copy only the tiny top-K ids and weights into reusable pinned host memory
+  const size_t n_topk = static_cast<size_t>(seq_len * K);
+  const size_t ids_need = n_topk * sizeof(int);
+  const size_t wts_need = n_topk * sizeof(float);
+  if (!h_moe_ids_ || h_moe_ids_bytes_ < ids_need) {
+    if (h_moe_ids_) ctx_.free_host_pinned(h_moe_ids_, h_moe_ids_bytes_, h_moe_ids_pinned_);
+    h_moe_ids_bytes_ = std::max(ids_need, static_cast<size_t>(4096));
+    h_moe_ids_ = ctx_.alloc_host_pinned(h_moe_ids_bytes_, &h_moe_ids_pinned_);
+  }
+  if (!h_moe_wts_ || h_moe_wts_bytes_ < wts_need) {
+    if (h_moe_wts_) ctx_.free_host_pinned(h_moe_wts_, h_moe_wts_bytes_, h_moe_wts_pinned_);
+    h_moe_wts_bytes_ = std::max(wts_need, static_cast<size_t>(4096));
+    h_moe_wts_ = ctx_.alloc_host_pinned(h_moe_wts_bytes_, &h_moe_wts_pinned_);
+  }
+  int* h_ids = static_cast<int*>(h_moe_ids_);
+  float* h_wts = static_cast<float*>(h_moe_wts_);
+  VX_CUDA_CHECK(cudaMemcpyAsync(h_ids, d_ids, ids_need,
                                 cudaMemcpyDeviceToHost, dev.compute_stream));
-  VX_CUDA_CHECK(cudaMemcpyAsync(h_wts.data(), d_wts, h_wts.size() * sizeof(float),
+  VX_CUDA_CHECK(cudaMemcpyAsync(h_wts, d_wts, wts_need,
                                 cudaMemcpyDeviceToHost, dev.compute_stream));
   VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
 

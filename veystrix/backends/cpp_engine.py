@@ -241,9 +241,22 @@ def _reset_shared_engines() -> None:
             pass
 
 
+_WARNED_LINUX_PYTHON_ENGINE = False
+
+
 def engine_name() -> str:
     """Selected engine. Default stays python until the drop gate passes."""
-    return os.environ.get(ENGINE_ENV, "python").strip().lower()
+    global _WARNED_LINUX_PYTHON_ENGINE
+    name = os.environ.get(ENGINE_ENV, "python").strip().lower()
+    if name == "python" and sys.platform.startswith("linux") and not _WARNED_LINUX_PYTHON_ENGINE:
+        _WARNED_LINUX_PYTHON_ENGINE = True
+        print(
+            "[veystrix] WARNING: VEYSTRIX_ENGINE='python' on Linux (MLX is macOS-only). "
+            "Set VEYSTRIX_ENGINE=cpp (and VEYSTRIX_CPP_LIB=/path/to/libveystrix_c.so if needed) "
+            "to run on the CUDA C++ engine.",
+            file=sys.stderr,
+        )
+    return name
 
 
 def default_lib_path() -> Path:
@@ -251,9 +264,9 @@ def default_lib_path() -> Path:
 
     A binary-only bundle ships the library under the tool home
     (``~/.veystrix/engine`` or ``VEYSTRIX_HOME/.veystrix/engine``); a source
-    checkout builds it under ``cpp/engine/build/capi``. The bundle candidates
-    win only when the file actually exists, so the source path stays the
-    documented default until a C++ bundle is installed.
+    checkout builds it under ``cpp/engine/build/capi`` or ``build-cuda``. The
+    bundle candidates win only when the file actually exists, so the source
+    path stays the documented default until a C++ bundle is installed.
     """
     suffix = ".dylib" if os.name == "posix" and os.uname().sysname == "Darwin" else ".so"
     name = f"libveystrix_c{suffix}"
@@ -275,8 +288,15 @@ def default_lib_path() -> Path:
                 return candidate
     repo = Path(__file__).resolve().parents[2]
     # Live (MLX-linked or CUDA-linked) builds first; build/capi is the CPU-only stub and stays last.
-    for directory in ("build", "build-cuda", "build-live", "build/capi"):
-        candidate = repo / "cpp" / "engine" / directory / name
+    candidates = [
+        repo / "cpp" / "engine" / "build" / name,
+        repo / "cpp" / "engine" / "build-cuda" / name,
+        repo / "cpp" / "engine" / "build-live" / name,
+        repo / "build-cuda" / name,
+        repo.parent / "build-cuda" / name,
+        repo / "cpp" / "engine" / "build" / "capi" / name,
+    ]
+    for candidate in candidates:
         if candidate.is_file():
             return candidate
     return repo / "cpp" / "engine" / "build" / "capi" / name
@@ -287,10 +307,16 @@ def resolve_lib_path(path: str | os.PathLike[str] | None = None) -> Path:
         path = os.environ.get(LIB_ENV) or str(default_lib_path())
     result = Path(path).expanduser()
     if not result.is_file():
+        hint = (
+            f" On Linux/CUDA, build into <repo>/../build-cuda or set {LIB_ENV}="
+            f"/path/to/build-cuda/libveystrix_c.so."
+            if sys.platform.startswith("linux")
+            else ""
+        )
         raise CppEngineError(
             f"C++ engine dylib not found at {result}. Reinstall the engine "
             f"bundle (veystrix install --apply) or set {LIB_ENV} to a live "
-            f"libveystrix_c dylib."
+            f"libveystrix_c dylib.{hint}"
         )
     return result
 

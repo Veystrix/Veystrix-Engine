@@ -158,10 +158,10 @@ VX_API int vx_session_step(vx_session* session, const char* sampler_json, uint32
       uint32_t tok = static_cast<uint32_t>(100 + session->fake_step_idx++);
       if (sampler_json && sampler_json[0] != '\0') {
         auto j = veystrix::engine::generic::Json::parse(sampler_json);
-        if (j.is_object() && j.has("fake_tokens") && j["fake_tokens"].is_array()) {
-          const auto& arr = j["fake_tokens"].as_array();
+        if (j.is_object() && j.has("fake_tokens") && j.at("fake_tokens").is_array()) {
+          const auto& arr = j.at("fake_tokens").arr();
           if (!arr.empty()) {
-            tok = static_cast<uint32_t>(arr[(session->fake_step_idx - 1) % arr.size()].as_int());
+            tok = static_cast<uint32_t>(arr[(session->fake_step_idx - 1) % arr.size()].i64());
           }
         }
       }

@@ -11,29 +11,29 @@ bool DSparkCuda::init_from_recipe(const generic::Json& recipe, CudaContext* ctx,
   enabled_ = false;
 
   if (!recipe.is_object() || !recipe.has("dspark")) return false;
-  const auto& ds = recipe["dspark"];
+  const auto& ds = recipe.at("dspark");
   if (!ds.is_object()) return false;
 
-  if (ds.has("hidden_size")) cfg_.hidden_size = static_cast<int>(ds["hidden_size"].as_int());
-  if (ds.has("num_hidden_layers")) cfg_.num_hidden_layers = static_cast<int>(ds["num_hidden_layers"].as_int());
-  if (ds.has("num_attention_heads")) cfg_.num_attention_heads = static_cast<int>(ds["num_attention_heads"].as_int());
-  if (ds.has("num_key_value_heads")) cfg_.num_key_value_heads = static_cast<int>(ds["num_key_value_heads"].as_int());
-  if (ds.has("head_dim")) cfg_.head_dim = static_cast<int>(ds["head_dim"].as_int());
-  if (ds.has("intermediate_size")) cfg_.intermediate_size = static_cast<int>(ds["intermediate_size"].as_int());
-  if (ds.has("block_size")) cfg_.block_size = static_cast<int>(ds["block_size"].as_int());
-  if (ds.has("markov_rank")) cfg_.markov_rank = static_cast<int>(ds["markov_rank"].as_int());
-  if (ds.has("sliding_window_size")) cfg_.sliding_window_size = static_cast<int>(ds["sliding_window_size"].as_int());
+  cfg_.hidden_size = static_cast<int>(ds.get_i64("hidden_size", cfg_.hidden_size));
+  cfg_.num_hidden_layers = static_cast<int>(ds.get_i64("num_hidden_layers", cfg_.num_hidden_layers));
+  cfg_.num_attention_heads = static_cast<int>(ds.get_i64("num_attention_heads", cfg_.num_attention_heads));
+  cfg_.num_key_value_heads = static_cast<int>(ds.get_i64("num_key_value_heads", cfg_.num_key_value_heads));
+  cfg_.head_dim = static_cast<int>(ds.get_i64("head_dim", cfg_.head_dim));
+  cfg_.intermediate_size = static_cast<int>(ds.get_i64("intermediate_size", cfg_.intermediate_size));
+  cfg_.block_size = static_cast<int>(ds.get_i64("block_size", cfg_.block_size));
+  cfg_.markov_rank = static_cast<int>(ds.get_i64("markov_rank", cfg_.markov_rank));
+  cfg_.sliding_window_size = static_cast<int>(ds.get_i64("sliding_window_size", cfg_.sliding_window_size));
 
   cfg_.target_layer_ids.clear();
-  if (ds.has("target_layer_ids") && ds["target_layer_ids"].is_array()) {
-    for (const auto& v : ds["target_layer_ids"].as_array()) {
-      cfg_.target_layer_ids.push_back(static_cast<int>(v.as_int()));
+  if (ds.has("target_layer_ids") && ds.at("target_layer_ids").is_array()) {
+    for (const auto& v : ds.at("target_layer_ids").arr()) {
+      cfg_.target_layer_ids.push_back(v.i32());
     }
   }
   cfg_.local_layer_ids.clear();
-  if (ds.has("local_layer_ids") && ds["local_layer_ids"].is_array()) {
-    for (const auto& v : ds["local_layer_ids"].as_array()) {
-      cfg_.local_layer_ids.insert(static_cast<int>(v.as_int()));
+  if (ds.has("local_layer_ids") && ds.at("local_layer_ids").is_array()) {
+    for (const auto& v : ds.at("local_layer_ids").arr()) {
+      cfg_.local_layer_ids.insert(v.i32());
     }
   }
 

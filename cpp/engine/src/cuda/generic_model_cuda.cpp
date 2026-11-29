@@ -44,9 +44,9 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
   if (!profile_json.empty()) {
     auto pj = generic::Json::parse(profile_json);
     if (pj.is_object()) {
-      if (pj.has("kv")) kv_mode_ = pj["kv"].as_string();
-      if (pj.has("digests")) collect_digests_ = pj["digests"].as_bool();
-      if (pj.has("context_window")) context_window_ = static_cast<int>(pj["context_window"].as_int());
+      kv_mode_ = pj.get_str("kv", kv_mode_);
+      collect_digests_ = pj.get_bool("digests", collect_digests_);
+      context_window_ = static_cast<int>(pj.get_i64("context_window", context_window_));
     }
   }
 
@@ -76,11 +76,11 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
     graph_runners_[static_cast<size_t>(i)] = std::make_unique<LayerGraphRunner>();
   }
 
-  if (recipe_.has("hidden_size")) hidden_size_ = static_cast<int>(recipe_["hidden_size"].as_int());
-  if (recipe_.has("vocab_size")) vocab_size_ = static_cast<int>(recipe_["vocab_size"].as_int());
-  if (recipe_.has("num_hidden_layers")) num_layers_ = static_cast<int>(recipe_["num_hidden_layers"].as_int());
-  if (recipe_.has("rms_norm_eps")) rms_eps_ = static_cast<float>(recipe_["rms_norm_eps"].as_double());
-  if (recipe_.has("arch") && recipe_["arch"].as_string() == "inkling2_loop") {
+  hidden_size_ = static_cast<int>(recipe_.get_i64("hidden_size", hidden_size_));
+  vocab_size_ = static_cast<int>(recipe_.get_i64("vocab_size", vocab_size_));
+  num_layers_ = static_cast<int>(recipe_.get_i64("num_hidden_layers", num_layers_));
+  rms_eps_ = static_cast<float>(recipe_.get_num("rms_norm_eps", rms_eps_));
+  if (recipe_.get_str("arch", "") == "inkling2_loop") {
     is_inkling_loop_ = true;
   }
 
@@ -321,9 +321,9 @@ uint32_t GenericModelCuda::step(CudaSessionState& st, const char* sampler_json) 
   if (sampler_json && sampler_json[0] != '\0') {
     auto sj = generic::Json::parse(sampler_json);
     if (sj.is_object()) {
-      if (sj.has("temperature")) temp = static_cast<float>(sj["temperature"].as_double());
-      if (sj.has("top_p")) top_p = static_cast<float>(sj["top_p"].as_double());
-      if (sj.has("top_k")) top_k = static_cast<int>(sj["top_k"].as_int());
+      temp = static_cast<float>(sj.get_num("temperature", temp));
+      top_p = static_cast<float>(sj.get_num("top_p", top_p));
+      top_k = static_cast<int>(sj.get_i64("top_k", top_k));
     }
   }
   uint32_t dummy = 1;
@@ -331,9 +331,8 @@ uint32_t GenericModelCuda::step(CudaSessionState& st, const char* sampler_json) 
   TensorView logits_tv{d_logits_bufs_[0], DType::F32, {std::max(1, vocab_size_)}, 0};
   int32_t tok = sample(logits_tv, temp, top_p, top_k, st.rng_seed++);
   if (collect_digests_) {
-    generic::Sha256 h;
-    h.update(st.last_logits_f32.data(), st.last_logits_f32.size() * sizeof(float));
-    st.last_logit_digest = h.hex_digest();
+    st.last_logit_digest = generic::sha256_hex(
+        st.last_logits_f32.data(), st.last_logits_f32.size() * sizeof(float));
   }
   return static_cast<uint32_t>(std::max(0, tok));
 }

@@ -76,11 +76,11 @@ QuantSpec WeightLoader::quant_for(const std::string& module_path) const {
   if (idx_.has(module_path + ".scales")) {
     q.quantized = true;
   }
-  if (recipe_.is_object() && recipe_.has("quantization") && recipe_["quantization"].is_object()) {
-    const auto& qobj = recipe_["quantization"];
-    if (qobj.has("group_size")) q.group_size = static_cast<int>(qobj["group_size"].as_int());
-    if (qobj.has("bits")) q.bits = static_cast<int>(qobj["bits"].as_int());
-    if (qobj.has("mode")) q.mode = qobj["mode"].as_string();
+  if (recipe_.is_object() && recipe_.has("quantization") && recipe_.at("quantization").is_object()) {
+    const auto& qobj = recipe_.at("quantization");
+    q.group_size = static_cast<int>(qobj.get_i64("group_size", q.group_size));
+    q.bits = static_cast<int>(qobj.get_i64("bits", q.bits));
+    q.mode = qobj.get_str("mode", q.mode);
   }
   return q;
 }

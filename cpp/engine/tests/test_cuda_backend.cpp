@@ -886,6 +886,5 @@ int main() {
   ctx.shutdown();
 
   test_generic_model_e2e_gpu();
-  test_capi_dlopen();
   return 0;
 }

@@ -130,5 +130,12 @@ add_executable(test_cuda_backend tests/test_cuda_backend.cpp)
 target_link_libraries(test_cuda_backend PRIVATE veystrix_cuda ${CMAKE_DL_LIBS})
 if(TARGET veystrix_c)
   add_dependencies(test_cuda_backend veystrix_c)
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME capi_dlopen
+      COMMAND ${Python3_EXECUTABLE} -c
+      "import ctypes, os; os.environ['VEYSTRIX_C_CPP_FAKE']='1'; lib=ctypes.CDLL('./libveystrix_c.so'); assert lib.vx_abi_version()==2; lib.vx_mode.restype=ctypes.c_char_p; assert lib.vx_mode()==b'fake'; print('[PASS] capi_dlopen (Python ctypes ABI v2)')"
+    )
+  endif()
 endif()
 add_test(NAME cuda_backend COMMAND test_cuda_backend)

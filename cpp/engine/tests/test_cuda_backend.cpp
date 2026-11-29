@@ -1087,8 +1087,21 @@ void test_inkling2_loop_e2e_gpu() {
   s2.reset();
   s1.reset();
   model.close();
+
+  // Also verify Expert Parallelism (EP=2 on 2+ GPUs; safe fallback on 1 GPU) matches greedy output
+  {
+    GenericModelCuda ep_model;
+    ep_model.open(dir.string(), "{\"kv\":\"bf16\",\"ep\":true,\"cuda_graphs\":true}");
+    auto sep = ep_model.create_session();
+    ep_model.prefill(*sep, prompt, 3, false);
+    uint32_t t0_ep = ep_model.step(*sep, "{\"temperature\":0.0}");
+    assert(t0_ep == t0);
+    sep.reset();
+    ep_model.close();
+  }
+
   fs::remove_all(dir);
-  std::cout << "[PASS] test_inkling2_loop_e2e_gpu (4-layer/6-visit recipe/3, tokens="
+  std::cout << "[PASS] test_inkling2_loop_e2e_gpu (4-layer/6-visit recipe/3 + EP parity, tokens="
             << t0 << "," << t1 << "," << t2 << ", digest=" << digest0.substr(0, 12) << "...)\n";
 }
 
@@ -1202,6 +1215,93 @@ void test_nvfp4_gemv_and_cpu_parity_gpu(CudaContext& ctx) {
   std::cout << "[PASS] test_nvfp4_gemv_and_cpu_parity_gpu (NVFP4 g=16 + Affine Q8 g=64 + Q8 embed)\n";
 }
 
+void test_dequant_and_moe_accum_gpu(CudaContext& ctx) {
+  auto& dev = ctx.device(0);
+  VX_CUDA_CHECK(cudaSetDevice(0));
+
+  // 1) Q4 dequant -> cublasLt dense GEMM parity vs host reference (rows=4)
+  const int out_f = 16, in_f = 64, gs = 64, rows = 4;
+  const int words_per_row = in_f / 8;
+  std::vector<uint32_t> hw(out_f * words_per_row, 0);
+  std::vector<float> hs(out_f), hb(out_f), hx(rows * in_f), ref(rows * out_f, 0.0f);
+  for (size_t i = 0; i < hx.size(); ++i) hx[i] = 0.2f * std::sin(0.11f * i);
+  for (int r = 0; r < out_f; ++r) {
+    hs[r] = 0.04f * (1 + (r % 3));
+    hb[r] = -0.15f + 0.03f * (r % 4);
+    for (int wi = 0; wi < words_per_row; ++wi) {
+      uint32_t packed = 0;
+      for (int b = 0; b < 8; ++b) {
+        uint32_t q = static_cast<uint32_t>((r * 5 + wi * 3 + b * 7) & 0xFu);
+        packed |= (q << (b * 4));
+        float wv = static_cast<float>(q) * hs[r] + hb[r];
+        for (int t = 0; t < rows; ++t) {
+          ref[t * out_f + r] += wv * hx[t * in_f + wi * 8 + b];
+        }
+      }
+      hw[r * words_per_row + wi] = packed;
+    }
+  }
+  auto fs = f32_to_f16(hs), fb = f32_to_f16(hb), fx = f32_to_f16(hx);
+  auto* dw = dev_alloc_copy(hw);
+  auto* ds = dev_alloc_copy(fs);
+  auto* db = dev_alloc_copy(fb);
+  auto* dx = dev_alloc_copy(fx);
+  __half *dw16 = nullptr, *dy = nullptr;
+  VX_CUDA_CHECK(cudaMalloc(&dw16, out_f * in_f * sizeof(__half)));
+  VX_CUDA_CHECK(cudaMalloc(&dy, rows * out_f * sizeof(__half)));
+
+  K::launch_dequant_q4(dw, ds, db, dw16, out_f, in_f, gs, false, dev.compute_stream);
+  K::launch_dense_gemm(dev.cublas_lt, dev.cublas_workspace, dev.cublas_workspace_bytes,
+                       dw16, dx, dy, out_f, rows, in_f, false, dev.compute_stream);
+  VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+  assert(max_abs_diff(f16_to_f32(dev_copy_back(dy, rows * out_f)), ref) < 3e-2f);
+  VX_CUDA_CHECK(cudaFree(dw));
+  VX_CUDA_CHECK(cudaFree(ds));
+  VX_CUDA_CHECK(cudaFree(db));
+  VX_CUDA_CHECK(cudaFree(dx));
+  VX_CUDA_CHECK(cudaFree(dw16));
+  VX_CUDA_CHECK(cudaFree(dy));
+
+  // 2) GPU FP32 weighted_accum + gather/scatter + add_f32_inplace + f32_to_compute16 parity
+  const int H = 32, T = 3;
+  std::vector<float> hsrc(T * H), hacc_ref(T * H, 0.0f);
+  for (int i = 0; i < T * H; ++i) hsrc[i] = 0.25f * std::cos(0.19f * i);
+  auto fsrc = f32_to_f16(hsrc);
+  auto* dsrc = dev_alloc_copy(fsrc);
+  float* dacc = nullptr;
+  __half *dgath = nullptr, *dout16 = nullptr;
+  VX_CUDA_CHECK(cudaMalloc(&dacc, T * H * sizeof(float)));
+  VX_CUDA_CHECK(cudaMemset(dacc, 0, T * H * sizeof(float)));
+  VX_CUDA_CHECK(cudaMalloc(&dgath, 2 * H * sizeof(__half)));
+  VX_CUDA_CHECK(cudaMalloc(&dout16, T * H * sizeof(__half)));
+
+  std::vector<int> hidx = {2, 0};
+  std::vector<float> hwts = {0.75f, 0.5f};
+  auto* didx = dev_alloc_copy(hidx);
+  auto* dwts = dev_alloc_copy(hwts);
+
+  K::launch_gather_rows_16(dsrc, didx, dgath, 2, H, false, dev.compute_stream);
+  K::launch_scatter_weighted_accum_f32(dacc, dgath, didx, dwts, 2, H, 2.0f, false, dev.compute_stream);
+  K::launch_weighted_accum_f32(dacc + H, dsrc + H, 1.5f, H, false, dev.compute_stream);
+  K::launch_f32_to_compute16(dacc, dout16, T * H, false, dev.compute_stream);
+  VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+
+  for (int c = 0; c < H; ++c) {
+    hacc_ref[0 * H + c] = 0.5f * 2.0f * hsrc[0 * H + c];
+    hacc_ref[1 * H + c] = 1.5f * hsrc[1 * H + c];
+    hacc_ref[2 * H + c] = 0.75f * 2.0f * hsrc[2 * H + c];
+  }
+  assert(max_abs_diff(f16_to_f32(dev_copy_back(dout16, T * H)), hacc_ref) < 5e-3f);
+
+  VX_CUDA_CHECK(cudaFree(dsrc));
+  VX_CUDA_CHECK(cudaFree(dacc));
+  VX_CUDA_CHECK(cudaFree(dgath));
+  VX_CUDA_CHECK(cudaFree(dout16));
+  VX_CUDA_CHECK(cudaFree(didx));
+  VX_CUDA_CHECK(cudaFree(dwts));
+  std::cout << "[PASS] test_dequant_and_moe_accum_gpu (dequant+GEMM + GPU FP32 MoE accum)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1215,6 +1315,7 @@ int main() {
   test_rms_norm_and_rope_gpu(ctx);
   test_q4_gemv_and_dense_gemm_gpu(ctx);
   test_nvfp4_gemv_and_cpu_parity_gpu(ctx);
+  test_dequant_and_moe_accum_gpu(ctx);
   test_rel_sink_and_quant_kv_attn_gpu(ctx);
   test_inkling_ops_gpu(ctx);
   test_moe_dispatch_gpu(ctx);

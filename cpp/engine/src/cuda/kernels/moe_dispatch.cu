@@ -163,6 +163,60 @@ __global__ void add_residual_kernel(T* __restrict__ dst, const T* __restrict__ s
   dst[i] = from_f32<T>(to_f32(dst[i]) + to_f32(src[i]));
 }
 
+template <typename T>
+__global__ void weighted_accum_f32_kernel(float* __restrict__ acc_f32,
+                                          const T* __restrict__ src_16,
+                                          float weight, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  acc_f32[i] += weight * to_f32(src_16[i]);
+}
+
+template <typename T>
+__global__ void f32_to_compute16_kernel(const float* __restrict__ src_f32,
+                                        T* __restrict__ dst_16, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  dst_16[i] = from_f32<T>(src_f32[i]);
+}
+
+template <typename T>
+__global__ void gather_rows_16_kernel(const T* __restrict__ src_rows,
+                                      const int* __restrict__ row_indices,
+                                      T* __restrict__ dst_rows,
+                                      int num_rows, int cols) {
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t total = static_cast<size_t>(num_rows) * cols;
+  if (idx >= total) return;
+  const int r = static_cast<int>(idx / cols);
+  const int c = static_cast<int>(idx % cols);
+  const int src_r = row_indices[r];
+  dst_rows[idx] = src_rows[static_cast<size_t>(src_r) * cols + c];
+}
+
+template <typename T>
+__global__ void scatter_weighted_accum_f32_kernel(float* __restrict__ dst_f32,
+                                                  const T* __restrict__ src_rows_16,
+                                                  const int* __restrict__ row_indices,
+                                                  const float* __restrict__ row_weights,
+                                                  int num_rows, int cols, float extra_scale) {
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t total = static_cast<size_t>(num_rows) * cols;
+  if (idx >= total) return;
+  const int r = static_cast<int>(idx / cols);
+  const int c = static_cast<int>(idx % cols);
+  const int dst_r = row_indices[r];
+  const float w = row_weights[r] * extra_scale;
+  atomicAdd(&dst_f32[static_cast<size_t>(dst_r) * cols + c], w * to_f32(src_rows_16[idx]));
+}
+
+__global__ void add_f32_inplace_kernel(float* __restrict__ dst,
+                                       const float* __restrict__ src, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  dst[i] += src[i];
+}
+
 }  // namespace
 
 void launch_topk_softmax(const void* router_logits, int* topk_ids, float* topk_weights,
@@ -252,6 +306,79 @@ void launch_add_residual(void* dst, const void* src, int n,
         static_cast<__half*>(dst),
         static_cast<const __half*>(src), n);
   }
+}
+
+void launch_weighted_accum_f32(float* acc_f32, const void* src_16, float weight,
+                               int n, bool is_bf16, cudaStream_t stream) {
+  if (n <= 0) return;
+  int threads = 256;
+  int grid = (n + threads - 1) / threads;
+  if (is_bf16) {
+    weighted_accum_f32_kernel<<<grid, threads, 0, stream>>>(
+        acc_f32, static_cast<const __nv_bfloat16*>(src_16), weight, n);
+  } else {
+    weighted_accum_f32_kernel<<<grid, threads, 0, stream>>>(
+        acc_f32, static_cast<const __half*>(src_16), weight, n);
+  }
+}
+
+void launch_f32_to_compute16(const float* src_f32, void* dst_16, int n,
+                             bool is_bf16, cudaStream_t stream) {
+  if (n <= 0) return;
+  int threads = 256;
+  int grid = (n + threads - 1) / threads;
+  if (is_bf16) {
+    f32_to_compute16_kernel<<<grid, threads, 0, stream>>>(
+        src_f32, static_cast<__nv_bfloat16*>(dst_16), n);
+  } else {
+    f32_to_compute16_kernel<<<grid, threads, 0, stream>>>(
+        src_f32, static_cast<__half*>(dst_16), n);
+  }
+}
+
+void launch_gather_rows_16(const void* src_rows, const int* row_indices,
+                           void* dst_rows, int num_rows, int cols,
+                           bool is_bf16, cudaStream_t stream) {
+  const size_t total = static_cast<size_t>(num_rows) * cols;
+  if (total == 0) return;
+  const int threads = 256;
+  const int grid = static_cast<int>((total + threads - 1) / threads);
+  if (is_bf16) {
+    gather_rows_16_kernel<<<grid, threads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(src_rows), row_indices,
+        static_cast<__nv_bfloat16*>(dst_rows), num_rows, cols);
+  } else {
+    gather_rows_16_kernel<<<grid, threads, 0, stream>>>(
+        static_cast<const __half*>(src_rows), row_indices,
+        static_cast<__half*>(dst_rows), num_rows, cols);
+  }
+}
+
+void launch_scatter_weighted_accum_f32(float* dst_f32, const void* src_rows_16,
+                                       const int* row_indices, const float* row_weights,
+                                       int num_rows, int cols, float extra_scale,
+                                       bool is_bf16, cudaStream_t stream) {
+  const size_t total = static_cast<size_t>(num_rows) * cols;
+  if (total == 0) return;
+  const int threads = 256;
+  const int grid = static_cast<int>((total + threads - 1) / threads);
+  if (is_bf16) {
+    scatter_weighted_accum_f32_kernel<<<grid, threads, 0, stream>>>(
+        dst_f32, static_cast<const __nv_bfloat16*>(src_rows_16),
+        row_indices, row_weights, num_rows, cols, extra_scale);
+  } else {
+    scatter_weighted_accum_f32_kernel<<<grid, threads, 0, stream>>>(
+        dst_f32, static_cast<const __half*>(src_rows_16),
+        row_indices, row_weights, num_rows, cols, extra_scale);
+  }
+}
+
+void launch_add_f32_inplace(float* dst_f32, const float* src_f32, int n,
+                            cudaStream_t stream) {
+  if (n <= 0) return;
+  const int threads = 256;
+  const int grid = (n + threads - 1) / threads;
+  add_f32_inplace_kernel<<<grid, threads, 0, stream>>>(dst_f32, src_f32, n);
 }
 
 }  // namespace veystrix::engine::cuda::kernels

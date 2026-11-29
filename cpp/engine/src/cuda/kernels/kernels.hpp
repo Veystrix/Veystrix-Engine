@@ -39,6 +39,19 @@ void launch_quant_embed_lookup(const void* w_packed, const void* scales, const v
                                int hidden_size, int bits, int group_size,
                                bool is_bf16, cudaStream_t stream);
 
+void launch_dequant_q4(const void* w_packed, const void* scales, const void* biases,
+                       void* out_16, int out_features, int in_features, int group_size,
+                       bool is_bf16, cudaStream_t stream);
+
+void launch_dequant_q8(const void* w_packed, const void* scales, const void* biases,
+                       void* out_16, int out_features, int in_features, int group_size,
+                       bool is_bf16, cudaStream_t stream);
+
+void launch_dequant_nvfp4(const void* w_packed_u8, const void* scales_e4m3,
+                          void* out_16, int out_features, int in_features,
+                          int group_size, float global_scale,
+                          bool is_bf16, cudaStream_t stream);
+
 void launch_dense_gemm(cublasLtHandle_t lt, void* workspace, size_t workspace_bytes,
                        const void* a, const void* b, void* c,
                        int m, int n, int k, bool is_bf16, cudaStream_t stream);
@@ -47,7 +60,8 @@ void launch_rel_sink_attn(const void* q, const void* k_cache, const void* v_cach
                           const void* rel_logits, const void* sink, void* out,
                           int num_q_heads, int num_kv_heads, int head_dim,
                           int q_len, int kv_len, int rel_max, float scale,
-                          bool is_bf16, cudaStream_t stream, int sliding_window = 0);
+                          bool is_bf16, cudaStream_t stream, int sliding_window = 0,
+                          bool causal = true);
 
 void launch_quant_kv_attn_decode(const void* q, const void* k_packed, const void* k_scales,
                                   const void* k_zeros, const void* v_packed, const void* v_scales,
@@ -126,5 +140,23 @@ void launch_softcap_swiglu_interleaved(const void* w13_out, void* out,
 
 void launch_add_residual(void* dst, const void* src, int n,
                          bool is_bf16, cudaStream_t stream);
+
+void launch_weighted_accum_f32(float* acc_f32, const void* src_16, float weight,
+                               int n, bool is_bf16, cudaStream_t stream);
+
+void launch_f32_to_compute16(const float* src_f32, void* dst_16, int n,
+                             bool is_bf16, cudaStream_t stream);
+
+void launch_gather_rows_16(const void* src_rows, const int* row_indices,
+                           void* dst_rows, int num_rows, int cols,
+                           bool is_bf16, cudaStream_t stream);
+
+void launch_scatter_weighted_accum_f32(float* dst_f32, const void* src_rows_16,
+                                       const int* row_indices, const float* row_weights,
+                                       int num_rows, int cols, float extra_scale,
+                                       bool is_bf16, cudaStream_t stream);
+
+void launch_add_f32_inplace(float* dst_f32, const float* src_f32, int n,
+                            cudaStream_t stream);
 
 }  // namespace veystrix::engine::cuda::kernels

@@ -91,6 +91,22 @@ void CudaContext::init(const std::vector<int>& device_ids) {
 
     devices_.push_back(ctx);
   }
+  // Enable P2P peer access between GPUs when supported by the PCIe/NVLink topology.
+  for (size_t i = 0; i < devices_.size(); ++i) {
+    for (size_t j = 0; j < devices_.size(); ++j) {
+      if (i == j) continue;
+      int can_access = 0;
+      if (cudaDeviceCanAccessPeer(&can_access, devices_[i].caps.device_id,
+                                  devices_[j].caps.device_id) == cudaSuccess &&
+          can_access) {
+        cudaSetDevice(devices_[i].caps.device_id);
+        cudaError_t perr = cudaDeviceEnablePeerAccess(devices_[j].caps.device_id, 0);
+        if (perr == cudaErrorPeerAccessAlreadyEnabled) {
+          cudaGetLastError();
+        }
+      }
+    }
+  }
   VX_CUDA_CHECK(cudaSetDevice(devices_.front().caps.device_id));
   initialized_ = true;
 }

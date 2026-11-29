@@ -195,6 +195,85 @@ __global__ void quant_embed_lookup_kernel(const uint32_t* __restrict__ w_packed,
   out_row[i] = from_f32<T>(q * sc + bz);
 }
 
+// Dequantize affine 4-bit [out_features, in_features/8] -> row-major [out_features, in_features] FP16/BF16.
+template <typename T>
+__global__ void dequant_q4_kernel(const uint32_t* __restrict__ w_packed,
+                                  const T* __restrict__ scales,
+                                  const T* __restrict__ biases,
+                                  T* __restrict__ out,
+                                  int out_features, int in_features, int group_size) {
+  const int words_per_row = in_features / 8;
+  const size_t total_words = static_cast<size_t>(out_features) * words_per_row;
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_words) return;
+  const int row = static_cast<int>(idx / words_per_row);
+  const int wi = static_cast<int>(idx % words_per_row);
+  const int k_base = wi * 8;
+  const int groups_per_row = in_features / group_size;
+  const int g = k_base / group_size;
+  const size_t s_idx = static_cast<size_t>(row) * groups_per_row + g;
+  const float sc = to_f32(scales[s_idx]);
+  const float bz = biases ? to_f32(biases[s_idx]) : 0.0f;
+  const uint32_t packed = w_packed[idx];
+  T* dst = out + static_cast<size_t>(row) * in_features + k_base;
+  #pragma unroll
+  for (int b = 0; b < 8; ++b) {
+    float q = static_cast<float>((packed >> (b * 4)) & 0xFu);
+    dst[b] = from_f32<T>(q * sc + bz);
+  }
+}
+
+// Dequantize affine 8-bit [out_features, in_features/4] -> row-major [out_features, in_features] FP16/BF16.
+template <typename T>
+__global__ void dequant_q8_kernel(const uint32_t* __restrict__ w_packed,
+                                  const T* __restrict__ scales,
+                                  const T* __restrict__ biases,
+                                  T* __restrict__ out,
+                                  int out_features, int in_features, int group_size) {
+  const int words_per_row = in_features / 4;
+  const size_t total_words = static_cast<size_t>(out_features) * words_per_row;
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_words) return;
+  const int row = static_cast<int>(idx / words_per_row);
+  const int wi = static_cast<int>(idx % words_per_row);
+  const int k_base = wi * 4;
+  const int groups_per_row = in_features / group_size;
+  const int g = k_base / group_size;
+  const size_t s_idx = static_cast<size_t>(row) * groups_per_row + g;
+  const float sc = to_f32(scales[s_idx]);
+  const float bz = biases ? to_f32(biases[s_idx]) : 0.0f;
+  const uint32_t packed = w_packed[idx];
+  T* dst = out + static_cast<size_t>(row) * in_features + k_base;
+  #pragma unroll
+  for (int b = 0; b < 4; ++b) {
+    float q = static_cast<float>((packed >> (b * 8)) & 0xFFu);
+    dst[b] = from_f32<T>(q * sc + bz);
+  }
+}
+
+// Dequantize NVFP4 [out_features, in_features/2] -> row-major [out_features, in_features] FP16/BF16.
+template <typename T>
+__global__ void dequant_nvfp4_kernel(const uint8_t* __restrict__ w_packed,
+                                     const uint8_t* __restrict__ scales_e4m3,
+                                     T* __restrict__ out,
+                                     int out_features, int in_features,
+                                     int group_size, float global_scale) {
+  const int bytes_per_row = in_features / 2;
+  const size_t total_bytes = static_cast<size_t>(out_features) * bytes_per_row;
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_bytes) return;
+  const int row = static_cast<int>(idx / bytes_per_row);
+  const int bi = static_cast<int>(idx % bytes_per_row);
+  const int k0 = bi * 2;
+  const int groups_per_row = in_features / group_size;
+  const int g = k0 / group_size;
+  const float sc = decode_fp8_e4m3fn(scales_e4m3[static_cast<size_t>(row) * groups_per_row + g]) * global_scale;
+  const uint8_t packed = w_packed[idx];
+  T* dst = out + static_cast<size_t>(row) * in_features + k0;
+  dst[0] = from_f32<T>(decode_fp4_e2m1(packed & 0xFu) * sc);
+  dst[1] = from_f32<T>(decode_fp4_e2m1(packed >> 4) * sc);
+}
+
 }  // namespace
 
 void launch_q4_gemv(const void* w_packed, const void* scales, const void* biases,
@@ -294,6 +373,77 @@ void launch_quant_embed_lookup(const void* w_packed, const void* scales, const v
         static_cast<const __half*>(biases),
         token_id, static_cast<__half*>(out_row),
         hidden_size, bits, group_size);
+  }
+}
+
+void launch_dequant_q4(const void* w_packed, const void* scales, const void* biases,
+                       void* out_16, int out_features, int in_features, int group_size,
+                       bool is_bf16, cudaStream_t stream) {
+  if (out_features <= 0 || in_features <= 0) return;
+  const size_t total_words = static_cast<size_t>(out_features) * (in_features / 8);
+  const int threads = 256;
+  const int grid = static_cast<int>((total_words + threads - 1) / threads);
+  if (is_bf16) {
+    dequant_q4_kernel<<<grid, threads, 0, stream>>>(
+        static_cast<const uint32_t*>(w_packed),
+        static_cast<const __nv_bfloat16*>(scales),
+        static_cast<const __nv_bfloat16*>(biases),
+        static_cast<__nv_bfloat16*>(out_16),
+        out_features, in_features, group_size);
+  } else {
+    dequant_q4_kernel<<<grid, threads, 0, stream>>>(
+        static_cast<const uint32_t*>(w_packed),
+        static_cast<const __half*>(scales),
+        static_cast<const __half*>(biases),
+        static_cast<__half*>(out_16),
+        out_features, in_features, group_size);
+  }
+}
+
+void launch_dequant_q8(const void* w_packed, const void* scales, const void* biases,
+                       void* out_16, int out_features, int in_features, int group_size,
+                       bool is_bf16, cudaStream_t stream) {
+  if (out_features <= 0 || in_features <= 0) return;
+  const size_t total_words = static_cast<size_t>(out_features) * (in_features / 4);
+  const int threads = 256;
+  const int grid = static_cast<int>((total_words + threads - 1) / threads);
+  if (is_bf16) {
+    dequant_q8_kernel<<<grid, threads, 0, stream>>>(
+        static_cast<const uint32_t*>(w_packed),
+        static_cast<const __nv_bfloat16*>(scales),
+        static_cast<const __nv_bfloat16*>(biases),
+        static_cast<__nv_bfloat16*>(out_16),
+        out_features, in_features, group_size);
+  } else {
+    dequant_q8_kernel<<<grid, threads, 0, stream>>>(
+        static_cast<const uint32_t*>(w_packed),
+        static_cast<const __half*>(scales),
+        static_cast<const __half*>(biases),
+        static_cast<__half*>(out_16),
+        out_features, in_features, group_size);
+  }
+}
+
+void launch_dequant_nvfp4(const void* w_packed_u8, const void* scales_e4m3,
+                          void* out_16, int out_features, int in_features,
+                          int group_size, float global_scale,
+                          bool is_bf16, cudaStream_t stream) {
+  if (out_features <= 0 || in_features <= 0) return;
+  const size_t total_bytes = static_cast<size_t>(out_features) * (in_features / 2);
+  const int threads = 256;
+  const int grid = static_cast<int>((total_bytes + threads - 1) / threads);
+  if (is_bf16) {
+    dequant_nvfp4_kernel<<<grid, threads, 0, stream>>>(
+        static_cast<const uint8_t*>(w_packed_u8),
+        static_cast<const uint8_t*>(scales_e4m3),
+        static_cast<__nv_bfloat16*>(out_16),
+        out_features, in_features, group_size, global_scale);
+  } else {
+    dequant_nvfp4_kernel<<<grid, threads, 0, stream>>>(
+        static_cast<const uint8_t*>(w_packed_u8),
+        static_cast<const uint8_t*>(scales_e4m3),
+        static_cast<__half*>(out_16),
+        out_features, in_features, group_size, global_scale);
   }
 }
 

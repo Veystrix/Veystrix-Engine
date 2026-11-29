@@ -38,6 +38,16 @@ struct VisitConvStateCuda {
   void zero(cudaStream_t stream);
 };
 
+struct VisitConvVerifyRec {
+  int device_id = 0;
+  std::vector<uint8_t> k_hist;      // (3 + B) * dk * 2 bytes
+  std::vector<uint8_t> v_hist;      // (3 + B) * dk * 2 bytes
+  std::vector<uint8_t> attn_s_hist; // (3 + B) * H * 2 bytes
+  std::vector<uint8_t> mlp_s_hist;  // (3 + B) * H * 2 bytes
+  size_t kv_row_bytes = 0;
+  size_t res_row_bytes = 0;
+};
+
 struct CudaSessionState {
   int64_t tokens = 0;
   uint32_t last_token = 0;
@@ -150,11 +160,31 @@ class GenericModelCuda final : public IBackendOps {
                  int top_k, uint64_t rng_seed) override;
 
  private:
+  struct CapturedTargetFeats {
+    int device_id = 0;
+    int seq_len = 0;
+    std::vector<void*> d_feats;  // [num_targets] on GPU 0, each [seq_len, H] compute16
+    CapturedTargetFeats() = default;
+    ~CapturedTargetFeats();
+    CapturedTargetFeats(const CapturedTargetFeats&) = delete;
+    CapturedTargetFeats& operator=(const CapturedTargetFeats&) = delete;
+  };
+
   void forward_tokens(CudaSessionState& st, const uint32_t* tokens, int n);
-  void forward_inkling_tokens(CudaSessionState& st, const uint32_t* tokens, int n);
+  void forward_inkling_tokens(CudaSessionState& st, const uint32_t* tokens, int n,
+                              bool return_all_logits = false,
+                              std::vector<std::vector<float>>* all_logits_out = nullptr,
+                              bool commit_dspark_now = true,
+                              CapturedTargetFeats* captured_feats_out = nullptr,
+                              std::vector<VisitConvVerifyRec>* conv_verify_rec = nullptr);
   void forward_inkling_mixer(int layer_idx, int visit_idx, CudaSessionState& st,
                              const void* d_xq, const void* d_xk, const void* d_xv,
-                             void* d_out, int seq_len, bool is_bf16, cudaStream_t stream);
+                             void* d_out, int seq_len, bool is_bf16, cudaStream_t stream,
+                             VisitConvVerifyRec* conv_rec = nullptr);
+  void embed_single_token_normed(int32_t token_id, void* d_out_1xH, bool is_bf16,
+                                 cudaStream_t stream);
+  void lm_head_single_logits(const void* d_hidden_1xH, std::vector<float>& logits_f32,
+                             bool is_bf16, cudaStream_t stream);
   void apply_loop_msg_cuda(const void* d_x, const void* d_prev_sn, int num_prev,
                            const LoopGateCuda& lg, int target_idx, void* d_out,
                            int seq_len, int dev_idx, bool is_bf16, cudaStream_t stream);
@@ -204,6 +234,39 @@ class GenericModelCuda final : public IBackendOps {
   std::vector<CudaLayerDesc> layers_;
 
   // Reusable device scratch per device
+  struct DeviceScratch {
+    int device_id = 0;
+    void* d_dequant = nullptr;     size_t dequant_bytes = 0;
+    void* d_moe_ids = nullptr;     size_t moe_ids_bytes = 0;
+    void* d_moe_wts = nullptr;     size_t moe_wts_bytes = 0;
+    void* d_moe_out_f32 = nullptr; size_t moe_out_f32_bytes = 0;
+    void* d_moe_x_batch = nullptr; size_t moe_x_batch_bytes = 0;
+    void* d_moe_gate = nullptr;    size_t moe_gate_bytes = 0;
+    void* d_moe_up = nullptr;      size_t moe_up_bytes = 0;
+    void* d_moe_act = nullptr;     size_t moe_act_bytes = 0;
+    void* d_moe_eout = nullptr;    size_t moe_eout_bytes = 0;
+    void* d_moe_idx = nullptr;     size_t moe_idx_bytes = 0;
+    void* d_moe_wt_row = nullptr;  size_t moe_wt_row_bytes = 0;
+    void* d_moe_cpu_f32 = nullptr; size_t moe_cpu_f32_bytes = 0;
+    void* d_moe_ep_x = nullptr;    size_t moe_ep_x_bytes = 0;
+    void* d_moe_ep_f32 = nullptr;  size_t moe_ep_f32_bytes = 0;
+
+    static void* ensure(int dev_id, void*& ptr, size_t& cap, size_t need);
+    void free_all();
+  };
+
+  void run_moe_device_subset(int dev_idx, int layer_idx, const void* d_x_dev,
+                             int seq_len, const MoEConfig& cfg, bool is_bf16,
+                             const std::vector<std::tuple<int, int, float>>& tasks,
+                             float* d_out_f32, std::vector<ExpertCache::CpuTask>& cpu_tasks,
+                             std::vector<std::vector<float>>& cpu_task_outs,
+                             std::vector<int>& cpu_task_tok,
+                             std::vector<float>& h_xf32, bool& h_xf32_ready);
+
+  bool ep_enabled_ = false;
+  bool use_cuda_graphs_ = true;
+  bool dspark_enabled_ = true;
+  std::vector<DeviceScratch> dev_scratch_;
   std::vector<void*> d_hidden_bufs_;
   std::vector<void*> d_scratch_bufs_;
   std::vector<void*> d_logits_bufs_;

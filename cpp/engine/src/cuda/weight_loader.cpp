@@ -413,51 +413,44 @@ std::vector<HostExpertWeights> WeightLoader::load_stacked_experts_host(
     }
   }
 
-  // Read each stacked tensor in one contiguous sequential pread (in parallel across tensors)
-  // so network/FUSE filesystems (e.g. Kaggle /kaggle/input GCS mount) stream sequentially
-  // instead of stalling on thousands of random seeks, then slice in RAM in parallel.
+  // Read the stacked tensors sequentially in file-offset order so both local SSDs
+  // and remote FUSE mounts (e.g. Kaggle /kaggle/input) get pure sequential streaming
+  // without competing seeks, then slice into HostExpertWeights in parallel in RAM.
   struct RawPart {
     std::string name;
     bool convert_bf16 = false;
+    int64_t file_offset = 0;
     std::vector<uint8_t> buf;
   };
   RawPart parts[6] = {
-      {w13_p + ".weight", !quantized, {}},
-      {w13_p + ".scales", !is_nvfp4_13, {}},
-      {w13_p + ".biases", true, {}},
-      {w2_p + ".weight", !quantized, {}},
-      {w2_p + ".scales", !is_nvfp4_2, {}},
-      {w2_p + ".biases", true, {}},
+      {w13_p + ".weight", !quantized, 0, {}},
+      {w13_p + ".scales", !is_nvfp4_13, 0, {}},
+      {w13_p + ".biases", true, 0, {}},
+      {w2_p + ".weight", !quantized, 0, {}},
+      {w2_p + ".scales", !is_nvfp4_2, 0, {}},
+      {w2_p + ".biases", true, 0, {}},
   };
 
-  auto load_one_part = [&](RawPart& p) {
-    const auto* info = idx_.find(p.name);
-    if (!info || info->nbytes <= 0) return;
-    p.buf.resize(static_cast<size_t>(info->nbytes));
-    idx_.read_raw(p.name, p.buf.data(), p.buf.size());
-    if (p.convert_bf16 && map_st_dtype(info->dtype) == DType::BF16 && use_fp16) {
-      uint16_t* ptr = reinterpret_cast<uint16_t*>(p.buf.data());
-      const size_t n = p.buf.size() / 2;
+  std::vector<int> read_order;
+  read_order.reserve(6);
+  for (int p = 0; p < 6; ++p) {
+    if (const auto* info = idx_.find(parts[p].name); info && info->nbytes > 0) {
+      parts[p].file_offset = info->offset;
+      read_order.push_back(p);
+    }
+  }
+  std::sort(read_order.begin(), read_order.end(), [&](int a, int b) {
+    return parts[a].file_offset < parts[b].file_offset;
+  });
+
+  for (int p : read_order) {
+    const auto& info = idx_.at(parts[p].name);
+    parts[p].buf.resize(static_cast<size_t>(info.nbytes));
+    idx_.read_raw(parts[p].name, parts[p].buf.data(), parts[p].buf.size());
+    if (parts[p].convert_bf16 && map_st_dtype(info.dtype) == DType::BF16 && use_fp16) {
+      uint16_t* ptr = reinterpret_cast<uint16_t*>(parts[p].buf.data());
+      const size_t n = parts[p].buf.size() / 2;
       for (size_t i = 0; i < n; ++i) ptr[i] = bf16_to_fp16_bits(ptr[i]);
-    }
-  };
-
-  {
-    std::vector<std::thread> io_threads;
-    std::vector<std::exception_ptr> io_errors(6, nullptr);
-    for (int p = 0; p < 6; ++p) {
-      if (!idx_.has(parts[p].name)) continue;
-      io_threads.emplace_back([&, p]() {
-        try {
-          load_one_part(parts[p]);
-        } catch (...) {
-          io_errors[static_cast<size_t>(p)] = std::current_exception();
-        }
-      });
-    }
-    for (auto& th : io_threads) th.join();
-    for (const auto& ep : io_errors) {
-      if (ep) std::rethrow_exception(ep);
     }
   }
 

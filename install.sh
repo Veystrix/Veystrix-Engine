@@ -11,15 +11,25 @@ HOME_DIR="$HOME/.veystrix"
 BIN_DIR="${VEYSTRIX_BIN_DIR:-$HOME/.local/bin}"
 die() { echo "veystrix install: $*" >&2; exit 1; }
 
-[[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]] || die "Veystrix needs a Mac with Apple silicon"
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+if [[ "$OS" == "Darwin" && "$ARCH" == "arm64" ]]; then
+  TARGET_SUFFIX="arm64"
+  SHA_CMD="shasum -a 256"
+elif [[ "$OS" == "Linux" && "$ARCH" == "x86_64" ]]; then
+  TARGET_SUFFIX="linux-x86_64-cuda"
+  SHA_CMD="sha256sum"
+else
+  die "Veystrix supports Apple silicon macOS (arm64) and Linux x86_64 CUDA"
+fi
 
-echo "==> finding the newest Veystrix build"
+echo "==> finding the newest Veystrix build ($TARGET_SUFFIX)"
 api="$(curl -fsSL -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/releases?per_page=30")" \
   || die "could not reach GitHub"
-url="$(printf '%s' "$api" | grep -o '"browser_download_url": *"[^"]*/veystrix-engine-[^"/]*-arm64\.tar\.gz"' \
+url="$(printf '%s' "$api" | grep -o "\"browser_download_url\": *\"[^\"]*/veystrix-engine-[^\"]*-${TARGET_SUFFIX}\\.tar\\.gz\"" \
        | head -1 | sed 's/.*"\(https:[^"]*\)"$/\1/')"
-[[ -n "$url" ]] || die "no Veystrix terminal build is published yet"
-base="${url%/*}"; asset="${url##*/}"; version="${asset#veystrix-engine-}"; version="${version%-arm64.tar.gz}"
+[[ -n "$url" ]] || die "no Veystrix terminal build for $TARGET_SUFFIX is published yet"
+base="${url%/*}"; asset="${url##*/}"; version="${asset#veystrix-engine-}"; version="${version%-${TARGET_SUFFIX}.tar.gz}"
 
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 echo "==> downloading Veystrix $version"
@@ -34,7 +44,7 @@ else
   echo "    (minisign not installed: checking the SHA-256 only; \`veystrix update\` checks signatures)"
 fi
 want="$(awk -v n="$asset" '$2==n {print $1}' "$WORK/SHA256SUMS.txt")"
-have="$(shasum -a 256 "$WORK/$asset" | awk '{print $1}')"
+have="$($SHA_CMD "$WORK/$asset" | awk '{print $1}')"
 [[ -n "$want" && "$want" == "$have" ]] || die "checksum mismatch for $asset; nothing was installed"
 echo "==> checksum OK"
 

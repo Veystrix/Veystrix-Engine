@@ -12,11 +12,15 @@
 #include <string>
 #include <vector>
 
+#ifndef VEYSTRIX_NO_MLX
 #include <mlx/mlx.h>
+#endif
 
 namespace veystrix::engine::generic {
 
+#ifndef VEYSTRIX_NO_MLX
 namespace mx = mlx::core;
+#endif
 
 struct TensorInfo {
   std::string name;
@@ -29,7 +33,9 @@ struct TensorInfo {
   int64_t nbytes = 0;
 };
 
+#ifndef VEYSTRIX_NO_MLX
 mx::Dtype dtype_from_st(const std::string& st);
+#endif
 
 class StIndex {
  public:
@@ -44,8 +50,13 @@ class StIndex {
   const std::map<std::string, TensorInfo>& all() const { return tensors_; }
   const std::vector<std::string>& shards() const { return shard_paths_; }
 
+#ifndef VEYSTRIX_NO_MLX
   // Read a whole tensor into a fresh MLX buffer (pread, exact bytes).
   mx::array load(const std::string& name) const;
+#endif
+
+  // Read a whole tensor into a caller-provided raw host buffer (MLX-free).
+  void read_raw(const std::string& name, void* dst, size_t bytes) const;
 
   // Return the F_NOCACHE descriptor for a shard (falling back to the regular fd)
   // for one-shot resident loads so macOS does not duplicate weights in page cache.

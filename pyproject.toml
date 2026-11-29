@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "veystrix"
 version = "0.1.0"
-description = "Veystrix: local inference engine for Apple Silicon"
+description = "Veystrix: local inference engine for Apple Silicon and Linux CUDA"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
@@ -14,19 +14,26 @@ authors = [{ name = "Veystrix" }]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: MacOS X",
+  "Environment :: GPU :: NVIDIA CUDA",
   "Operating System :: MacOS :: MacOS X",
+  "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3.12",
 ]
 
 dependencies = [
-  "mlx==0.32.2",
-  "mlx-lm==0.31.3",
-  "mlx-vlm==0.6.17",
+  "mlx==0.32.2; sys_platform == 'darwin' and platform_machine == 'arm64'",
+  "mlx-lm==0.31.3; sys_platform == 'darwin' and platform_machine == 'arm64'",
+  "mlx-vlm==0.6.17; sys_platform == 'darwin' and platform_machine == 'arm64'",
   "transformers==5.16.1",
   "numpy==2.5.2",
   "requests==2.34.2",
   "huggingface-hub==1.29.0",
   "tomlkit==0.15.2",
+]
+
+[project.optional-dependencies]
+cuda = [
+  "safetensors>=0.4.3",
 ]
 
 [project.scripts]

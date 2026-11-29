@@ -66,6 +66,21 @@ inline uint64_t phys_footprint_bytes() {
   struct rusage_info_v2 ri;
   if (proc_pid_rusage(getpid(), RUSAGE_INFO_V2, (rusage_info_t*)&ri) == 0)
     return (uint64_t)ri.ri_phys_footprint;
+#elif defined(__linux__)
+  FILE* f = std::fopen("/proc/self/status", "r");
+  if (f) {
+    char line[256];
+    uint64_t kb = 0;
+    while (std::fgets(line, sizeof(line), f)) {
+      if (std::strncmp(line, "VmRSS:", 6) == 0) {
+        unsigned long long val = 0;
+        if (std::sscanf(line + 6, "%llu", &val) == 1) kb = static_cast<uint64_t>(val);
+        break;
+      }
+    }
+    std::fclose(f);
+    if (kb > 0) return kb * 1024ULL;
+  }
 #endif
   return 0;
 }

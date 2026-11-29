@@ -14,6 +14,8 @@
 
 #ifdef __APPLE__
 #include <compression.h>
+#elif defined(VEYSTRIX_HAVE_LZ4)
+#include <lz4.h>
 #endif
 
 #include "generic/sha256.hpp"
@@ -29,6 +31,7 @@ constexpr char kPageMagic[8] = {'V', 'X', 'P', 'G', '2', 0, 0, 0};
 constexpr uint32_t kFormatVersion = 2;
 constexpr size_t kMinPagedBytes = 4096;
 
+#ifndef VEYSTRIX_NO_MLX
 WireDtype to_wire_dtype(mx::Dtype dt) {
   if (dt == mx::bool_) return WireDtype::Bool;
   if (dt == mx::uint8) return WireDtype::UInt8;
@@ -62,6 +65,7 @@ mx::Dtype from_wire_dtype(WireDtype w) {
   }
   throw std::runtime_error("vxkv2: unknown wire dtype");
 }
+#endif
 
 size_t wire_dtype_itemsize(WireDtype w) {
   switch (w) {
@@ -148,6 +152,16 @@ size_t compress_buffer(SnapshotCodec codec, const uint8_t* src, size_t src_len,
   compression_algorithm alg =
       (codec == SnapshotCodec::LZFSE) ? COMPRESSION_LZFSE : COMPRESSION_LZ4;
   return compression_encode_buffer(dst, dst_cap, src, src_len, nullptr, alg);
+#elif defined(VEYSTRIX_HAVE_LZ4)
+  if (codec != SnapshotCodec::LZ4) return 0;
+  if (src_len > static_cast<size_t>(LZ4_MAX_INPUT_SIZE) ||
+      dst_cap > static_cast<size_t>(INT32_MAX)) {
+    return 0;
+  }
+  int written = LZ4_compress_default(
+      reinterpret_cast<const char*>(src), reinterpret_cast<char*>(dst),
+      static_cast<int>(src_len), static_cast<int>(dst_cap));
+  return written > 0 ? static_cast<size_t>(written) : 0;
 #else
   (void)src;
   (void)src_len;
@@ -168,12 +182,24 @@ size_t decompress_buffer(SnapshotCodec codec, const uint8_t* src, size_t src_len
   compression_algorithm alg =
       (codec == SnapshotCodec::LZFSE) ? COMPRESSION_LZFSE : COMPRESSION_LZ4;
   return compression_decode_buffer(dst, dst_cap, src, src_len, nullptr, alg);
+#elif defined(VEYSTRIX_HAVE_LZ4)
+  if (codec != SnapshotCodec::LZ4) {
+    throw std::runtime_error("vxkv2: LZFSE snapshot requires Apple libcompression (Linux supports LZ4/None)");
+  }
+  if (src_len > static_cast<size_t>(INT32_MAX) ||
+      dst_cap > static_cast<size_t>(INT32_MAX)) {
+    return 0;
+  }
+  int out = LZ4_decompress_safe(
+      reinterpret_cast<const char*>(src), reinterpret_cast<char*>(dst),
+      static_cast<int>(src_len), static_cast<int>(dst_cap));
+  return out > 0 ? static_cast<size_t>(out) : 0;
 #else
   (void)src;
   (void)src_len;
   (void)dst;
   (void)dst_cap;
-  throw std::runtime_error("vxkv2: compressed snapshot requires Apple libcompression");
+  throw std::runtime_error("vxkv2: compressed snapshot requires Apple libcompression or liblz4");
 #endif
 }
 
@@ -854,6 +880,7 @@ load_vxkv2_raw(const std::string& snapshot_dir,
   return {std::move(tensors), std::move(meta)};
 }
 
+#ifndef VEYSTRIX_NO_MLX
 SnapshotSaveStats save_vxkv2_snapshot(
     const std::string& snapshot_dir,
     const std::unordered_map<std::string, mx::array>& arrays,
@@ -912,6 +939,7 @@ load_vxkv2_snapshot(const std::string& snapshot_dir,
   }
   return {std::move(arrays), std::move(meta)};
 }
+#endif
 
 std::pair<uint64_t, uint64_t> gc_cas_pages(const std::string& prefix_cache_root,
                                            const std::string& cas_dir_in) {

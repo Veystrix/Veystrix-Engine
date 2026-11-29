@@ -14,6 +14,7 @@
 
 namespace veystrix::engine::generic {
 
+#ifndef VEYSTRIX_NO_MLX
 mx::Dtype dtype_from_st(const std::string& st) {
   if (st == "BF16") return mx::bfloat16;
   if (st == "F16") return mx::float16;
@@ -29,6 +30,7 @@ mx::Dtype dtype_from_st(const std::string& st) {
   if (st == "BOOL") return mx::bool_;
   throw std::runtime_error("safetensors: unsupported dtype " + st);
 }
+#endif
 
 void pread_full(int fd, void* dst, int64_t len, int64_t off) {
   auto* p = static_cast<uint8_t*>(dst);
@@ -131,6 +133,16 @@ const TensorInfo& StIndex::at(const std::string& name) const {
   return *t;
 }
 
+void StIndex::read_raw(const std::string& name, void* dst, size_t bytes) const {
+  const TensorInfo& t = at(name);
+  if (static_cast<int64_t>(bytes) < t.nbytes) {
+    throw std::runtime_error("generic: read_raw buffer too small for " + name);
+  }
+  pread_full(load_fd(t.shard, t.fd), dst, t.nbytes, t.offset);
+  loaded_bytes_ += t.nbytes;
+}
+
+#ifndef VEYSTRIX_NO_MLX
 mx::array StIndex::load(const std::string& name) const {
   const TensorInfo& t = at(name);
   mx::Shape shape;
@@ -152,5 +164,6 @@ mx::array StIndex::load(const std::string& name) const {
   loaded_bytes_ += t.nbytes;
   return mx::array(b, std::move(shape), dt);
 }
+#endif
 
 }  // namespace veystrix::engine::generic

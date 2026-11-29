@@ -16,7 +16,9 @@
 //   - Garbage-collects unreferenced CAS pages when snapshots are pruned.
 #pragma once
 
+#ifndef VEYSTRIX_NO_MLX
 #include <mlx/mlx.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -27,7 +29,9 @@
 
 namespace veystrix::engine::generic {
 
+#ifndef VEYSTRIX_NO_MLX
 namespace mx = mlx::core;
+#endif
 
 enum class SnapshotCodec : uint8_t {
   None = 0,
@@ -65,7 +69,11 @@ struct HostTensor {
 };
 
 struct SnapshotSaveOptions {
+#ifdef __APPLE__
   SnapshotCodec codec = SnapshotCodec::LZFSE;
+#else
+  SnapshotCodec codec = SnapshotCodec::LZ4;
+#endif
   int page_tokens = 256;
   int io_threads = 4;
   std::string cas_dir;  // optional explicit CAS root; auto-resolved if empty
@@ -120,6 +128,7 @@ load_vxkv2_raw(const std::string& snapshot_dir,
                int io_threads = 4,
                SnapshotRestoreStats* stats = nullptr);
 
+#ifndef VEYSTRIX_NO_MLX
 // Save named MLX arrays + string metadata into `snapshot_dir/snapshot.vxkv2` + shared CAS pool.
 SnapshotSaveStats save_vxkv2_snapshot(
     const std::string& snapshot_dir,
@@ -133,6 +142,7 @@ load_vxkv2_snapshot(const std::string& snapshot_dir,
                     const std::string& cas_dir_override = "",
                     int io_threads = 4,
                     SnapshotRestoreStats* stats = nullptr);
+#endif
 
 // Garbage-collect unreferenced `.vxpg` files under `cas_dir` given all live snapshot dirs
 // under `prefix_cache_root`. Returns number of deleted page files and reclaimed bytes.

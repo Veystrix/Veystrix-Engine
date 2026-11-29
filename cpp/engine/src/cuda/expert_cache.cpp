@@ -1,0 +1,470 @@
+#include "cuda/expert_cache.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+#endif
+
+namespace veystrix::engine::cuda {
+
+namespace {
+
+inline float bf16_to_f32(uint16_t b) {
+  uint32_t u = static_cast<uint32_t>(b) << 16;
+  float f;
+  std::memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+inline float fp16_to_f32(uint16_t h) {
+  uint32_t sign = (h & 0x8000u) << 16;
+  uint32_t exp = (h >> 10) & 0x1Fu;
+  uint32_t mant = h & 0x3FFu;
+  uint32_t u;
+  if (exp == 0) {
+    if (mant == 0) {
+      u = sign;
+    } else {
+      exp = 1;
+      while ((mant & 0x400u) == 0) {
+        mant <<= 1;
+        --exp;
+      }
+      mant &= 0x3FFu;
+      u = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+  } else if (exp == 31) {
+    u = sign | 0x7F800000u | (mant << 13);
+  } else {
+    u = sign | ((exp + 112u) << 23) | (mant << 13);
+  }
+  float f;
+  std::memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+inline float read_scale_or_bias(const uint8_t* buf, int idx, bool is_bf16) {
+  uint16_t v;
+  std::memcpy(&v, buf + idx * 2, sizeof(v));
+  return is_bf16 ? bf16_to_f32(v) : fp16_to_f32(v);
+}
+
+// 4-bit affine quantized matvec: y[out_dim] = W[out_dim, in_dim] * x[in_dim]
+// Packed uint32 holds 8 x 4-bit nibbles (LSB-first), group_size=64.
+void q4_matvec_cpu(const uint8_t* w_bytes, const uint8_t* s_bytes, const uint8_t* b_bytes,
+                   const float* x, float* y, int out_dim, int in_dim,
+                   int group_size, bool is_bf16) {
+  const int words_per_row = in_dim / 8;
+  const int groups_per_row = in_dim / group_size;
+  const uint32_t* w32 = reinterpret_cast<const uint32_t*>(w_bytes);
+
+  for (int r = 0; r < out_dim; ++r) {
+    const uint32_t* row_w = w32 + static_cast<size_t>(r) * words_per_row;
+    const int sb_base = r * groups_per_row;
+    float acc = 0.0f;
+
+    for (int g = 0; g < groups_per_row; ++g) {
+      const float scale = read_scale_or_bias(s_bytes, sb_base + g, is_bf16);
+      const float bias = read_scale_or_bias(b_bytes, sb_base + g, is_bf16);
+      const int k_start = g * group_size;
+      const int w_start = k_start / 8;
+      const int w_count = group_size / 8;
+
+#if defined(__AVX2__) && defined(__FMA__)
+      __m256 vsum = _mm256_setzero_ps();
+      __m256 vxsum = _mm256_setzero_ps();
+      const __m256i mask4 = _mm256_set1_epi32(0xF);
+      const __m256i shifts = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
+      for (int wi = 0; wi < w_count; ++wi) {
+        uint32_t packed = row_w[w_start + wi];
+        __m256i vp = _mm256_set1_epi32(static_cast<int>(packed));
+        __m256i nibs = _mm256_and_si256(_mm256_srlv_epi32(vp, shifts), mask4);
+        __m256 vf = _mm256_cvtepi32_ps(nibs);
+        __m256 vx = _mm256_loadu_ps(x + k_start + wi * 8);
+        vsum = _mm256_fmadd_ps(vf, vx, vsum);
+        vxsum = _mm256_add_ps(vxsum, vx);
+      }
+      // Horizontal sum
+      __m128 lo = _mm256_castps256_ps128(vsum);
+      __m128 hi = _mm256_extractf128_ps(vsum, 1);
+      __m128 s128 = _mm_add_ps(lo, hi);
+      s128 = _mm_hadd_ps(s128, s128);
+      s128 = _mm_hadd_ps(s128, s128);
+      float dot_q = _mm_cvtss_f32(s128);
+
+      __m128 xlo = _mm256_castps256_ps128(vxsum);
+      __m128 xhi = _mm256_extractf128_ps(vxsum, 1);
+      __m128 x128 = _mm_add_ps(xlo, xhi);
+      x128 = _mm_hadd_ps(x128, x128);
+      x128 = _mm_hadd_ps(x128, x128);
+      float sum_x = _mm_cvtss_f32(x128);
+
+      acc += scale * dot_q + bias * sum_x;
+#else
+      float dot_q = 0.0f;
+      float sum_x = 0.0f;
+      for (int wi = 0; wi < w_count; ++wi) {
+        uint32_t packed = row_w[w_start + wi];
+        const float* xp = x + k_start + wi * 8;
+        for (int b = 0; b < 8; ++b) {
+          float q = static_cast<float>((packed >> (b * 4)) & 0xFu);
+          dot_q += q * xp[b];
+          sum_x += xp[b];
+        }
+      }
+      acc += scale * dot_q + bias * sum_x;
+#endif
+    }
+    y[r] = acc;
+  }
+}
+
+void dense_matvec_cpu(const uint8_t* w_bytes, const float* x, float* y,
+                      int out_dim, int in_dim, bool is_bf16) {
+  const uint16_t* w16 = reinterpret_cast<const uint16_t*>(w_bytes);
+  for (int r = 0; r < out_dim; ++r) {
+    const uint16_t* row = w16 + static_cast<size_t>(r) * in_dim;
+    float acc = 0.0f;
+    for (int c = 0; c < in_dim; ++c) {
+      float w = is_bf16 ? bf16_to_f32(row[c]) : fp16_to_f32(row[c]);
+      acc += w * x[c];
+    }
+    y[r] = acc;
+  }
+}
+
+}  // namespace
+
+ExpertCache::~ExpertCache() {
+  shutdown();
+}
+
+void ExpertCache::init(CudaContext* ctx, VramSlab* slab, int device_idx,
+                       size_t slot_bytes, int max_slots, int cpu_threads) {
+  shutdown();
+  ctx_ = ctx;
+  slab_ = slab;
+  device_idx_ = device_idx;
+  slot_bytes_ = slot_bytes;
+  max_slots_ = std::max(0, max_slots);
+
+  if (slab_ && max_slots_ > 0 && slot_bytes_ > 0) {
+    slots_.resize(static_cast<size_t>(max_slots_));
+    for (int i = 0; i < max_slots_; ++i) {
+      slots_[i].slot_id = i;
+      slots_[i].d_blob = slab_->alloc(SlabRegion::ExpertCache, slot_bytes_);
+      if (!slots_[i].d_blob) {
+        slots_.resize(static_cast<size_t>(i));
+        max_slots_ = i;
+        break;
+      }
+      slots_[i].blob_bytes = slot_bytes_;
+    }
+    slab_->set_expert_evict_callback(
+        [this](size_t min_bytes) -> size_t { return this->evict_bytes(min_bytes); });
+  }
+
+  if (cpu_threads <= 0) {
+    unsigned hw = std::thread::hardware_concurrency();
+    cpu_threads = hw > 2 ? static_cast<int>(std::min(hw / 2, 16u)) : 2;
+  }
+  start_workers(cpu_threads);
+}
+
+void ExpertCache::shutdown() {
+  stop_workers();
+  std::lock_guard<std::mutex> lock(mu_);
+  if (slab_) {
+    for (auto& s : slots_) {
+      if (s.d_blob) {
+        slab_->free(SlabRegion::ExpertCache, s.d_blob, s.blob_bytes);
+        s.d_blob = nullptr;
+      }
+    }
+  }
+  slots_.clear();
+  vram_map_.clear();
+  small_q_.clear();
+  main_q_.clear();
+  ghost_q_.clear();
+  host_experts_.clear();
+}
+
+void ExpertCache::register_host_expert(HostExpertWeights expert) {
+  std::lock_guard<std::mutex> lock(mu_);
+  ExpertKey k = expert.key;
+  host_experts_.insert_or_assign(k, std::move(expert));
+}
+
+const HostExpertWeights* ExpertCache::get_host_expert(const ExpertKey& key) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it = host_experts_.find(key);
+  return (it == host_experts_.end()) ? nullptr : &it->second;
+}
+
+const VramExpertSlot* ExpertCache::lookup(const ExpertKey& key) {
+  std::lock_guard<std::mutex> lock(mu_);
+  // Update EMA locality score
+  for (auto& kv : ema_scores_) kv.second *= 0.99;
+  ema_scores_[key] += 1.0;
+
+  auto it = vram_map_.find(key);
+  if (it == vram_map_.end()) {
+    ++cpu_misses_;
+    return nullptr;
+  }
+  ++gpu_hits_;
+  auto& slot = slots_[static_cast<size_t>(it->second)];
+  if (slot.freq < 3) ++slot.freq;
+  slot.ema_score = ema_scores_[key];
+  return &slot;
+}
+
+int ExpertCache::evict_one_s3fifo_locked() {
+  // S3-FIFO eviction: drain small_q_ first (promote if freq > 0, else evict to ghost_q_)
+  while (!small_q_.empty()) {
+    int sid = small_q_.front();
+    small_q_.pop_front();
+    auto& s = slots_[static_cast<size_t>(sid)];
+    if (!s.occupied) continue;
+    if (s.freq > 0) {
+      s.in_main = true;
+      s.freq = 0;
+      main_q_.push_back(sid);
+    } else {
+      vram_map_.erase(s.key);
+      ghost_q_.push_back(s.key);
+      if (ghost_q_.size() > static_cast<size_t>(max_slots_ * 2 + 16)) {
+        ghost_q_.pop_front();
+      }
+      s.occupied = false;
+      ++evictions_;
+      return sid;
+    }
+  }
+  while (!main_q_.empty()) {
+    int sid = main_q_.front();
+    main_q_.pop_front();
+    auto& s = slots_[static_cast<size_t>(sid)];
+    if (!s.occupied) continue;
+    if (s.freq > 0) {
+      --s.freq;
+      main_q_.push_back(sid);
+    } else {
+      vram_map_.erase(s.key);
+      s.occupied = false;
+      s.in_main = false;
+      ++evictions_;
+      return sid;
+    }
+  }
+  return -1;
+}
+
+const VramExpertSlot* ExpertCache::promote_async(const ExpertKey& key, cudaStream_t h2d_stream) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (slots_.empty()) return nullptr;
+  if (auto it = vram_map_.find(key); it != vram_map_.end()) {
+    return &slots_[static_cast<size_t>(it->second)];
+  }
+  auto hit = host_experts_.find(key);
+  if (hit == host_experts_.end()) return nullptr;
+  const HostExpertWeights& hw = hit->second;
+  if (hw.total_bytes() > slot_bytes_) return nullptr;
+
+  int target_sid = -1;
+  for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
+    if (!slots_[i].occupied) {
+      target_sid = i;
+      break;
+    }
+  }
+  if (target_sid < 0) {
+    target_sid = evict_one_s3fifo_locked();
+  }
+  if (target_sid < 0) return nullptr;
+
+  auto& slot = slots_[static_cast<size_t>(target_sid)];
+  bool in_ghost = std::find(ghost_q_.begin(), ghost_q_.end(), key) != ghost_q_.end();
+
+  // Pack and H2D copy asynchronously on h2d_stream
+  size_t off = 0;
+  auto copy_part = [&](const std::vector<uint8_t>& src, size_t& out_off) {
+    out_off = off;
+    if (!src.empty() && slot.d_blob) {
+      uint8_t* dst = static_cast<uint8_t*>(slot.d_blob) + off;
+      if (ctx_ && ctx_->is_initialized()) {
+        VX_CUDA_CHECK(cudaMemcpyAsync(dst, src.data(), src.size(),
+                                      cudaMemcpyHostToDevice, h2d_stream));
+      }
+      off += ((src.size() + 255) / 256) * 256;
+    }
+  };
+  copy_part(hw.gate_w, slot.gate_w_off);
+  copy_part(hw.gate_s, slot.gate_s_off);
+  copy_part(hw.gate_b, slot.gate_b_off);
+  copy_part(hw.up_w, slot.up_w_off);
+  copy_part(hw.up_s, slot.up_s_off);
+  copy_part(hw.up_b, slot.up_b_off);
+  copy_part(hw.down_w, slot.down_w_off);
+  copy_part(hw.down_s, slot.down_s_off);
+  copy_part(hw.down_b, slot.down_b_off);
+
+  slot.occupied = true;
+  slot.key = key;
+  slot.freq = 1;
+  slot.ema_score = ema_scores_[key];
+  slot.in_main = in_ghost;
+  vram_map_[key] = target_sid;
+  if (in_ghost) {
+    main_q_.push_back(target_sid);
+  } else {
+    small_q_.push_back(target_sid);
+  }
+  ++promotions_;
+  return &slot;
+}
+
+size_t ExpertCache::evict_bytes(size_t min_bytes) {
+  std::lock_guard<std::mutex> lock(mu_);
+  size_t freed = 0;
+  while (freed < min_bytes && !slots_.empty()) {
+    int sid = evict_one_s3fifo_locked();
+    if (sid < 0) {
+      // Also reclaim any unoccupied tail slot
+      for (int i = static_cast<int>(slots_.size()) - 1; i >= 0; --i) {
+        if (!slots_[i].occupied && slots_[i].d_blob) {
+          sid = i;
+          break;
+        }
+      }
+      if (sid < 0) break;
+    }
+    auto& s = slots_[static_cast<size_t>(sid)];
+    if (s.d_blob && slab_) {
+      slab_->free(SlabRegion::ExpertCache, s.d_blob, s.blob_bytes);
+      freed += s.blob_bytes;
+      s.d_blob = nullptr;
+      s.blob_bytes = 0;
+    }
+  }
+  return freed;
+}
+
+void ExpertCache::compute_expert_cpu(const ExpertKey& key, const float* x_f32, float weight,
+                                     float* out_f32) const {
+  const HostExpertWeights* hw = get_host_expert(key);
+  if (!hw) return;
+
+  const int H = hw->hidden_size;
+  const int M = hw->intermediate_size;
+  std::vector<float> gate(static_cast<size_t>(M), 0.0f);
+  std::vector<float> up(static_cast<size_t>(M), 0.0f);
+  std::vector<float> out_tmp(static_cast<size_t>(H), 0.0f);
+
+  if (hw->quantized) {
+    q4_matvec_cpu(hw->gate_w.data(), hw->gate_s.data(), hw->gate_b.data(),
+                  x_f32, gate.data(), M, H, hw->group_size, hw->is_bf16);
+    q4_matvec_cpu(hw->up_w.data(), hw->up_s.data(), hw->up_b.data(),
+                  x_f32, up.data(), M, H, hw->group_size, hw->is_bf16);
+  } else {
+    dense_matvec_cpu(hw->gate_w.data(), x_f32, gate.data(), M, H, hw->is_bf16);
+    dense_matvec_cpu(hw->up_w.data(), x_f32, up.data(), M, H, hw->is_bf16);
+  }
+
+  // SwiGLU: silu(gate) * up
+  for (int i = 0; i < M; ++i) {
+    float g = gate[static_cast<size_t>(i)];
+    float sig = 1.0f / (1.0f + std::exp(-g));
+    gate[static_cast<size_t>(i)] = (g * sig) * up[static_cast<size_t>(i)];
+  }
+
+  if (hw->quantized) {
+    q4_matvec_cpu(hw->down_w.data(), hw->down_s.data(), hw->down_b.data(),
+                  gate.data(), out_tmp.data(), H, M, hw->group_size, hw->is_bf16);
+  } else {
+    dense_matvec_cpu(hw->down_w.data(), gate.data(), out_tmp.data(), H, M, hw->is_bf16);
+  }
+
+  for (int i = 0; i < H; ++i) {
+    out_f32[i] = out_tmp[static_cast<size_t>(i)] * weight;
+  }
+}
+
+void ExpertCache::start_workers(int num_threads) {
+  stop_pool_ = false;
+  for (int t = 0; t < num_threads; ++t) {
+    workers_.emplace_back([this]() {
+      for (;;) {
+        CpuTask task;
+        {
+          std::unique_lock<std::mutex> lk(pool_mu_);
+          pool_cv_.wait(lk, [this]() {
+            return stop_pool_ || next_task_idx_ < pending_tasks_.size();
+          });
+          if (stop_pool_ && next_task_idx_ >= pending_tasks_.size()) return;
+          task = pending_tasks_[next_task_idx_++];
+          ++active_workers_;
+        }
+        compute_expert_cpu(task.key, task.x_f32, task.router_weight, task.out_f32);
+        {
+          std::lock_guard<std::mutex> lk(pool_mu_);
+          --active_workers_;
+          if (next_task_idx_ >= pending_tasks_.size() && active_workers_ == 0) {
+            pool_done_cv_.notify_all();
+          }
+        }
+      }
+    });
+  }
+}
+
+void ExpertCache::stop_workers() {
+  {
+    std::lock_guard<std::mutex> lk(pool_mu_);
+    stop_pool_ = true;
+  }
+  pool_cv_.notify_all();
+  for (auto& w : workers_) {
+    if (w.joinable()) w.join();
+  }
+  workers_.clear();
+}
+
+void ExpertCache::run_cpu_misses(const std::vector<CpuTask>& tasks) {
+  if (tasks.empty()) return;
+  if (workers_.empty()) {
+    for (const auto& t : tasks) {
+      compute_expert_cpu(t.key, t.x_f32, t.router_weight, t.out_f32);
+    }
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lk(pool_mu_);
+    pending_tasks_ = tasks;
+    next_task_idx_ = 0;
+  }
+  pool_cv_.notify_all();
+  std::unique_lock<std::mutex> lk(pool_mu_);
+  pool_done_cv_.wait(lk, [this]() {
+    return next_task_idx_ >= pending_tasks_.size() && active_workers_ == 0;
+  });
+  pending_tasks_.clear();
+}
+
+ExpertCacheStats ExpertCache::stats() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  int occ = 0;
+  for (const auto& s : slots_) {
+    if (s.occupied) ++occ;
+  }
+  return ExpertCacheStats{gpu_hits_, cpu_misses_, promotions_, evictions_,
+                          static_cast<int>(slots_.size()), occ};
+}
+
+}  // namespace veystrix::engine::cuda

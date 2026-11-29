@@ -1,0 +1,232 @@
+#include "cuda/kernels/kernels.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cfloat>
+#include <cmath>
+
+namespace veystrix::engine::cuda::kernels {
+
+namespace {
+
+template <typename T>
+__device__ __forceinline__ float to_f32(T v);
+template <> __device__ __forceinline__ float to_f32<__half>(__half v) { return __half2float(v); }
+template <> __device__ __forceinline__ float to_f32<__nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
+
+template <typename T>
+__device__ __forceinline__ T from_f32(float v);
+template <> __device__ __forceinline__ __half from_f32<__half>(float v) { return __float2half_rn(v); }
+template <> __device__ __forceinline__ __nv_bfloat16 from_f32<__nv_bfloat16>(float v) { return __float2bfloat16_rn(v); }
+
+// Inkling 2 Mini relative-position bias + zero-value sink attention:
+//   score(i, j, h) = q_i . k_j * scale + rel_logits[h, i, i - j] for 0 <= i - j < rel_max
+//   sink contributes exp(sink[h, i]) to softmax denominator with zero value.
+template <typename T>
+__global__ void rel_sink_attn_kernel(const T* __restrict__ q,
+                                     const T* __restrict__ k_cache,
+                                     const T* __restrict__ v_cache,
+                                     const float* __restrict__ rel_logits,
+                                     const float* __restrict__ sink,
+                                     T* __restrict__ out,
+                                     int num_q_heads, int num_kv_heads,
+                                     int head_dim, int q_len, int kv_len,
+                                     int rel_max, float scale) {
+  const int qi = blockIdx.x;
+  const int h = blockIdx.y;
+  if (qi >= q_len || h >= num_q_heads) return;
+
+  const int gqa = num_q_heads / num_kv_heads;
+  const int kvh = h / gqa;
+  const int q_global_pos = (kv_len - q_len) + qi;
+
+  const T* q_vec = q + (static_cast<size_t>(qi) * num_q_heads + h) * head_dim;
+
+  // Online softmax over [0..q_global_pos] + zero-value sink
+  float max_score = sink ? sink[static_cast<size_t>(h) * q_len + qi] : -FLT_MAX;
+  float sum_exp = sink ? 1.0f : 0.0f;
+
+  // First pass: max_score and sum_exp
+  for (int j = 0; j <= q_global_pos; ++j) {
+    const T* k_vec = k_cache + (static_cast<size_t>(j) * num_kv_heads + kvh) * head_dim;
+    float dot = 0.0f;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+      dot += to_f32(q_vec[d]) * to_f32(k_vec[d]);
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+      dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
+    }
+    dot = __shfl_sync(0xFFFFFFFFu, dot, 0);
+
+    float s = dot * scale;
+    int rel_dist = q_global_pos - j;
+    if (rel_logits && rel_dist >= 0 && rel_dist < rel_max) {
+      s += rel_logits[(static_cast<size_t>(h) * q_len + qi) * rel_max + rel_dist];
+    }
+
+    if (s > max_score) {
+      sum_exp = sum_exp * expf(max_score - s) + 1.0f;
+      max_score = s;
+    } else {
+      sum_exp += expf(s - max_score);
+    }
+  }
+
+  // Second pass: weighted V accumulation
+  T* o_vec = out + (static_cast<size_t>(qi) * num_q_heads + h) * head_dim;
+  for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+    float acc = 0.0f;
+    for (int j = 0; j <= q_global_pos; ++j) {
+      const T* k_vec = k_cache + (static_cast<size_t>(j) * num_kv_heads + kvh) * head_dim;
+      const T* v_vec = v_cache + (static_cast<size_t>(j) * num_kv_heads + kvh) * head_dim;
+      float dot = 0.0f;
+      for (int dd = 0; dd < head_dim; ++dd) {
+        dot += to_f32(q_vec[dd]) * to_f32(k_vec[dd]);
+      }
+      float s = dot * scale;
+      int rel_dist = q_global_pos - j;
+      if (rel_logits && rel_dist >= 0 && rel_dist < rel_max) {
+        s += rel_logits[(static_cast<size_t>(h) * q_len + qi) * rel_max + rel_dist];
+      }
+      float p = expf(s - max_score) / sum_exp;
+      acc += p * to_f32(v_vec[d]);
+    }
+    o_vec[d] = from_f32<T>(acc);
+  }
+}
+
+__device__ __forceinline__ float unpack_nbits(const uint8_t* packed, int idx, int bits) {
+  int bit_pos = idx * bits;
+  int byte_idx = bit_pos >> 3;
+  int bit_off = bit_pos & 7;
+  uint32_t word = packed[byte_idx];
+  if (bit_off + bits > 8) {
+    word |= static_cast<uint32_t>(packed[byte_idx + 1]) << 8;
+  }
+  uint32_t mask = (1u << bits) - 1u;
+  return static_cast<float>((word >> bit_off) & mask);
+}
+
+// Asymmetric quantized KV decode attention (k4v2 / k3v2 / int2).
+template <typename T>
+__global__ void quant_kv_attn_decode_kernel(
+    const T* __restrict__ q,
+    const uint8_t* __restrict__ k_packed, const float* __restrict__ k_scales, const float* __restrict__ k_zeros,
+    const uint8_t* __restrict__ v_packed, const float* __restrict__ v_scales, const float* __restrict__ v_zeros,
+    T* __restrict__ out,
+    int num_q_heads, int num_kv_heads, int head_dim,
+    int kv_len, int k_bits, int v_bits, float scale) {
+  const int h = blockIdx.x;
+  if (h >= num_q_heads) return;
+
+  const int gqa = num_q_heads / num_kv_heads;
+  const int kvh = h / gqa;
+  const T* q_vec = q + static_cast<size_t>(h) * head_dim;
+
+  float max_s = -FLT_MAX;
+  float sum_exp = 0.0f;
+
+  for (int j = 0; j < kv_len; ++j) {
+    int sb_idx = j * num_kv_heads + kvh;
+    float ks = k_scales[sb_idx];
+    float kz = k_zeros[sb_idx];
+    int k_elem_base = sb_idx * head_dim;
+
+    float dot = 0.0f;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+      float kv = unpack_nbits(k_packed, k_elem_base + d, k_bits) * ks + kz;
+      dot += to_f32(q_vec[d]) * kv;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+      dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
+    }
+    dot = __shfl_sync(0xFFFFFFFFu, dot, 0) * scale;
+    if (dot > max_s) {
+      sum_exp = sum_exp * expf(max_s - dot) + 1.0f;
+      max_s = dot;
+    } else {
+      sum_exp += expf(dot - max_s);
+    }
+  }
+
+  T* o_vec = out + static_cast<size_t>(h) * head_dim;
+  for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+    float acc = 0.0f;
+    for (int j = 0; j < kv_len; ++j) {
+      int sb_idx = j * num_kv_heads + kvh;
+      float ks = k_scales[sb_idx];
+      float kz = k_zeros[sb_idx];
+      float vs = v_scales[sb_idx];
+      float vz = v_zeros[sb_idx];
+      int elem_base = sb_idx * head_dim;
+
+      float dot = 0.0f;
+      for (int dd = 0; dd < head_dim; ++dd) {
+        float kv = unpack_nbits(k_packed, elem_base + dd, k_bits) * ks + kz;
+        dot += to_f32(q_vec[dd]) * kv;
+      }
+      float p = expf(dot * scale - max_s) / sum_exp;
+      float vv = unpack_nbits(v_packed, elem_base + d, v_bits) * vs + vz;
+      acc += p * vv;
+    }
+    o_vec[d] = from_f32<T>(acc);
+  }
+}
+
+}  // namespace
+
+void launch_rel_sink_attn(const void* q, const void* k_cache, const void* v_cache,
+                          const void* rel_logits, const void* sink, void* out,
+                          int num_q_heads, int num_kv_heads, int head_dim,
+                          int q_len, int kv_len, int rel_max, float scale,
+                          bool is_bf16, cudaStream_t stream) {
+  if (q_len <= 0 || kv_len <= 0) return;
+  dim3 grid(q_len, num_q_heads);
+  int threads = 32;
+  if (is_bf16) {
+    rel_sink_attn_kernel<<<grid, threads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(q),
+        static_cast<const __nv_bfloat16*>(k_cache),
+        static_cast<const __nv_bfloat16*>(v_cache),
+        static_cast<const float*>(rel_logits),
+        static_cast<const float*>(sink),
+        static_cast<__nv_bfloat16*>(out),
+        num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale);
+  } else {
+    rel_sink_attn_kernel<<<grid, threads, 0, stream>>>(
+        static_cast<const __half*>(q),
+        static_cast<const __half*>(k_cache),
+        static_cast<const __half*>(v_cache),
+        static_cast<const float*>(rel_logits),
+        static_cast<const float*>(sink),
+        static_cast<__half*>(out),
+        num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale);
+  }
+}
+
+void launch_quant_kv_attn_decode(const void* q, const void* k_packed, const void* k_scales,
+                                  const void* k_zeros, const void* v_packed, const void* v_scales,
+                                  const void* v_zeros, void* out,
+                                  int num_q_heads, int num_kv_heads, int head_dim,
+                                  int kv_len, int k_bits, int v_bits, float scale,
+                                  bool is_bf16, cudaStream_t stream) {
+  if (kv_len <= 0) return;
+  int threads = 32;
+  if (is_bf16) {
+    quant_kv_attn_decode_kernel<<<num_q_heads, threads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(q),
+        static_cast<const uint8_t*>(k_packed), static_cast<const float*>(k_scales), static_cast<const float*>(k_zeros),
+        static_cast<const uint8_t*>(v_packed), static_cast<const float*>(v_scales), static_cast<const float*>(v_zeros),
+        static_cast<__nv_bfloat16*>(out),
+        num_q_heads, num_kv_heads, head_dim, kv_len, k_bits, v_bits, scale);
+  } else {
+    quant_kv_attn_decode_kernel<<<num_q_heads, threads, 0, stream>>>(
+        static_cast<const __half*>(q),
+        static_cast<const uint8_t*>(k_packed), static_cast<const float*>(k_scales), static_cast<const float*>(k_zeros),
+        static_cast<const uint8_t*>(v_packed), static_cast<const float*>(v_scales), static_cast<const float*>(v_zeros),
+        static_cast<__half*>(out),
+        num_q_heads, num_kv_heads, head_dim, kv_len, k_bits, v_bits, scale);
+  }
+}
+
+}  // namespace veystrix::engine::cuda::kernels

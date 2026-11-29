@@ -2,7 +2,9 @@
 // (Page-level Content-Addressed Storage + Byte-Plane/Bit-Plane Shuffled LZFSE/LZ4)
 // and Phase 2 ultra-low-bit KV modes (k4v2 / k2v2).
 #include "generic/kv_snapshot_store.hpp"
+#ifndef VEYSTRIX_NO_MLX
 #include "generic/kv_store.hpp"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -278,6 +280,7 @@ void test_vxkv2_bit_exact_and_cas_dedup() {
 }
 
 void test_phase2_low_bit_kv_policy() {
+#ifndef VEYSTRIX_NO_MLX
   auto p_k4v2 = KVPolicy::from_mode("sparse-paged-k4v2");
   check(p_k4v2.hist_k_bits == 4 && p_k4v2.hist_v_bits == 2 && p_k4v2.sparse_paged, "sparse-paged-k4v2 parsed");
   auto p_k2v2 = KVPolicy::from_mode("sparse-paged-k2v2");
@@ -290,6 +293,9 @@ void test_phase2_low_bit_kv_policy() {
   check(bpv_k4v2 < bpv_int4 && bpv_k2v2 < bpv_k4v2, "monotonic bytes_per_value reduction");
   std::printf("[PASS] test_phase2_low_bit_kv_policy (1M bpv: int4=%.4f, k4v2=%.4f, k2v2=%.4f)\n",
               bpv_int4, bpv_k4v2, bpv_k2v2);
+#else
+  std::printf("[SKIP] test_phase2_low_bit_kv_policy (MLX-free build; covered by test_cuda_backend)\n");
+#endif
 }
 
 void run_benchmark() {

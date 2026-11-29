@@ -108,21 +108,24 @@ __global__ void dynamic_short_conv4_kernel(const T* __restrict__ x,
   conv_state[2 * dk + c] = from_f32<T>(s2);
 }
 
-// Per-vector optional scale + L2 norm clipping + extra scalar multiplier.
+// Per-vector optional scale ([vec_dim] or [scale_num_heads, vec_dim]) + L2 norm clipping + extra scalar multiplier.
 template <typename T>
 __global__ void scale_l2_clip_kernel(const T* __restrict__ x,
                                      const float* __restrict__ scale_f32,
                                      T* __restrict__ out,
                                      int num_vecs, int vec_dim,
+                                     int scale_num_heads,
                                      float thr, float eps, float extra_mult) {
   const int v = blockIdx.x;
   if (v >= num_vecs) return;
   const T* x_row = x + static_cast<size_t>(v) * vec_dim;
   T* o_row = out + static_cast<size_t>(v) * vec_dim;
+  const int head = (scale_num_heads > 1) ? (v % scale_num_heads) : 0;
+  const float* s_row = scale_f32 ? (scale_f32 + static_cast<size_t>(head) * vec_dim) : nullptr;
 
   float ss = 0.0f;
   for (int d = threadIdx.x; d < vec_dim; d += blockDim.x) {
-    float val = to_f32(x_row[d]) * (scale_f32 ? scale_f32[d] : 1.0f);
+    float val = to_f32(x_row[d]) * (s_row ? s_row[d] : 1.0f);
     ss += val * val;
   }
   ss = warp_reduce_sum(ss);
@@ -146,7 +149,7 @@ __global__ void scale_l2_clip_kernel(const T* __restrict__ x,
 
   const float mult = shared[0];
   for (int d = threadIdx.x; d < vec_dim; d += blockDim.x) {
-    float val = to_f32(x_row[d]) * (scale_f32 ? scale_f32[d] : 1.0f) * mult;
+    float val = to_f32(x_row[d]) * (s_row ? s_row[d] : 1.0f) * mult;
     o_row[d] = from_f32<T>(val);
   }
 }
@@ -388,17 +391,20 @@ void launch_dynamic_short_conv4(const void* x, const float* static_w_f32,
 
 void launch_scale_l2_clip(const void* x, const float* scale_f32, void* out,
                           int num_vecs, int vec_dim, float thr, float eps,
-                          float extra_mult, bool is_bf16, cudaStream_t stream) {
+                          float extra_mult, bool is_bf16, cudaStream_t stream,
+                          int scale_num_heads) {
   if (num_vecs <= 0 || vec_dim <= 0) return;
   int threads = (vec_dim <= 32) ? 32 : ((vec_dim <= 128) ? 128 : 256);
   if (is_bf16) {
     scale_l2_clip_kernel<<<num_vecs, threads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x), scale_f32,
-        static_cast<__nv_bfloat16*>(out), num_vecs, vec_dim, thr, eps, extra_mult);
+        static_cast<__nv_bfloat16*>(out), num_vecs, vec_dim, scale_num_heads,
+        thr, eps, extra_mult);
   } else {
     scale_l2_clip_kernel<<<num_vecs, threads, 0, stream>>>(
         static_cast<const __half*>(x), scale_f32,
-        static_cast<__half*>(out), num_vecs, vec_dim, thr, eps, extra_mult);
+        static_cast<__half*>(out), num_vecs, vec_dim, scale_num_heads,
+        thr, eps, extra_mult);
   }
 }
 

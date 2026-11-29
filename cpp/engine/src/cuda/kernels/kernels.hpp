@@ -68,7 +68,8 @@ void launch_dynamic_short_conv4(const void* x, const float* static_w_f32,
 
 void launch_scale_l2_clip(const void* x, const float* scale_f32, void* out,
                           int num_vecs, int vec_dim, float thr, float eps,
-                          float extra_mult, bool is_bf16, cudaStream_t stream);
+                          float extra_mult, bool is_bf16, cudaStream_t stream,
+                          int scale_num_heads = 1);
 
 void launch_gate_mul_sigmoid(const void* attn_out, const void* gate, void* out,
                              int n, bool is_bf16, cudaStream_t stream);

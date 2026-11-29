@@ -1176,15 +1176,21 @@ void GenericModelCuda::forward_inkling_mixer(int layer_idx, int visit_idx, CudaS
     log_mult = 1.0f + ld.log_scaling_alpha * std::log(ratio);
   }
 
+  const int q_scale_heads =
+      (ld.q_scale_f32.shape.size() >= 2) ? static_cast<int>(ld.q_scale_f32.shape[0]) : 1;
+  const int r_scale_heads =
+      (ld.r_scale_f32.shape.size() >= 2) ? static_cast<int>(ld.r_scale_f32.shape[0]) : 1;
   kernels::launch_scale_l2_clip(d_q.ptr, static_cast<const float*>(ld.q_scale_f32.data), d_q.ptr,
-                                seq_len * nqh, hd, ld.qk_l2_clip, rms_eps_, log_mult, is_bf16, stream);
+                                seq_len * nqh, hd, ld.qk_l2_clip, rms_eps_, log_mult, is_bf16, stream,
+                                q_scale_heads);
   kernels::launch_scale_l2_clip(d_k.ptr, nullptr, d_k.ptr,
                                 seq_len * nkvh, hd, ld.qk_l2_clip, rms_eps_, 1.0f, is_bf16, stream);
   if (ld.use_value_norm_no_gamma) {
     kernels::launch_rms_norm_no_gamma(d_v.ptr, d_v.ptr, seq_len * nkvh, hd, rms_eps_, is_bf16, stream);
   }
   kernels::launch_scale_l2_clip(d_r.ptr, static_cast<const float*>(ld.r_scale_f32.data), d_r.ptr,
-                                seq_len * nqh, ld.d_rel, ld.rel_l2_clip, rms_eps_, 1.0f, is_bf16, stream);
+                                seq_len * nqh, ld.d_rel, ld.rel_l2_clip, rms_eps_, 1.0f, is_bf16, stream,
+                                r_scale_heads);
 
   kv.append_kv(d_k.ptr, d_v.ptr, seq_len, is_bf16, stream);
   const int kv_len = static_cast<int>(kv.offset());

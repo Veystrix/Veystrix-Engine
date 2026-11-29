@@ -858,7 +858,8 @@ void GenericModelCuda::moe_hybrid_forward(int layer_idx, const TensorView& x,
         if (hw->fused_w13) {
           if (hw->quantized && is_nvfp4) {
             kernels::launch_nvfp4_gemv(base + slot->gate_w_off, base + slot->gate_s_off,
-                                       xt, d_gate.ptr, 2 * I, H, hw->group_size, 1.0f, is_bf16, dev.compute_stream);
+                                       xt, d_gate.ptr, 2 * I, H, hw->group_size,
+                                       hw->w13_global_scale, is_bf16, dev.compute_stream);
           } else if (hw->quantized) {
             kernels::launch_q4_gemv(base + slot->gate_w_off, base + slot->gate_s_off, gb,
                                     xt, d_gate.ptr, 2 * I, H, hw->group_size, is_bf16, dev.compute_stream);
@@ -868,10 +869,11 @@ void GenericModelCuda::moe_hybrid_forward(int layer_idx, const TensorView& x,
           }
           kernels::launch_softcap_swiglu_interleaved(
               d_gate.ptr, d_act.ptr, 1, I, hw->gate_softcap, hw->up_softcap,
-              hw->w13_global_scale, is_bf16, dev.compute_stream);
+              (hw->quantized && is_nvfp4) ? 1.0f : hw->w13_global_scale, is_bf16, dev.compute_stream);
           if (hw->quantized && is_nvfp4) {
             kernels::launch_nvfp4_gemv(base + slot->down_w_off, base + slot->down_s_off,
-                                       d_act.ptr, d_eout.ptr, H, I, hw->group_size, 1.0f, is_bf16, dev.compute_stream);
+                                       d_act.ptr, d_eout.ptr, H, I, hw->group_size,
+                                       hw->w2_global_scale, is_bf16, dev.compute_stream);
           } else if (hw->quantized) {
             kernels::launch_q4_gemv(base + slot->down_w_off, base + slot->down_s_off, db,
                                     d_act.ptr, d_eout.ptr, H, I, hw->group_size, is_bf16, dev.compute_stream);
@@ -907,7 +909,7 @@ void GenericModelCuda::moe_hybrid_forward(int layer_idx, const TensorView& x,
         VX_CUDA_CHECK(cudaMemcpyAsync(h_gpu_eout.data(), d_eout.ptr, H * sizeof(uint16_t),
                                       cudaMemcpyDeviceToHost, dev.compute_stream));
         VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
-        const float eff_wt = wt * (hw->fused_w13 ? hw->w2_global_scale : 1.0f);
+        const float eff_wt = wt * ((hw->fused_w13 && !(hw->quantized && is_nvfp4)) ? hw->w2_global_scale : 1.0f);
         for (int i = 0; i < H; ++i) {
           float v = is_bf16 ? bf16_to_f32_host(h_gpu_eout[static_cast<size_t>(i)])
                             : fp16_to_f32_host(h_gpu_eout[static_cast<size_t>(i)]);

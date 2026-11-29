@@ -31,7 +31,7 @@ __global__ void rel_sink_attn_kernel(const T* __restrict__ q,
                                      T* __restrict__ out,
                                      int num_q_heads, int num_kv_heads,
                                      int head_dim, int q_len, int kv_len,
-                                     int rel_max, float scale) {
+                                     int rel_max, float scale, int sliding_window) {
   const int qi = blockIdx.x;
   const int h = blockIdx.y;
   if (qi >= q_len || h >= num_q_heads) return;
@@ -39,15 +39,18 @@ __global__ void rel_sink_attn_kernel(const T* __restrict__ q,
   const int gqa = num_q_heads / num_kv_heads;
   const int kvh = h / gqa;
   const int q_global_pos = (kv_len - q_len) + qi;
+  const int j_start = (sliding_window > 0 && q_global_pos - sliding_window + 1 > 0)
+                          ? (q_global_pos - sliding_window + 1)
+                          : 0;
 
   const T* q_vec = q + (static_cast<size_t>(qi) * num_q_heads + h) * head_dim;
 
-  // Online softmax over [0..q_global_pos] + zero-value sink
+  // Online softmax over [j_start..q_global_pos] + zero-value sink
   float max_score = sink ? sink[static_cast<size_t>(h) * q_len + qi] : -FLT_MAX;
   float sum_exp = sink ? 1.0f : 0.0f;
 
   // First pass: max_score and sum_exp
-  for (int j = 0; j <= q_global_pos; ++j) {
+  for (int j = j_start; j <= q_global_pos; ++j) {
     const T* k_vec = k_cache + (static_cast<size_t>(j) * num_kv_heads + kvh) * head_dim;
     float dot = 0.0f;
     for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
@@ -76,7 +79,7 @@ __global__ void rel_sink_attn_kernel(const T* __restrict__ q,
   T* o_vec = out + (static_cast<size_t>(qi) * num_q_heads + h) * head_dim;
   for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
     float acc = 0.0f;
-    for (int j = 0; j <= q_global_pos; ++j) {
+    for (int j = j_start; j <= q_global_pos; ++j) {
       const T* k_vec = k_cache + (static_cast<size_t>(j) * num_kv_heads + kvh) * head_dim;
       const T* v_vec = v_cache + (static_cast<size_t>(j) * num_kv_heads + kvh) * head_dim;
       float dot = 0.0f;

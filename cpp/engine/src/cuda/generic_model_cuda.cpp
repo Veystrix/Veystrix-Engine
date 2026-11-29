@@ -1847,10 +1847,12 @@ void GenericModelCuda::save_snapshot(const CudaSessionState& st, const std::stri
         if (!d_ptr || nbytes == 0) return;
         generic::HostTensor ht;
         ht.name = name;
-        ht.dtype = (dev.caps.preferred_precision == ComputePrecision::BF16) ? "BF16" : "F16";
+        ht.dtype = (dev.caps.preferred_precision == ComputePrecision::BF16)
+                       ? generic::WireDtype::BFloat16
+                       : generic::WireDtype::Float16;
         ht.shape = {static_cast<int64_t>(nbytes / 2)};
-        ht.bytes.resize(nbytes);
-        VX_CUDA_CHECK(cudaMemcpy(ht.bytes.data(), d_ptr, nbytes, cudaMemcpyDeviceToHost));
+        ht.data.resize(nbytes);
+        VX_CUDA_CHECK(cudaMemcpy(ht.data.data(), d_ptr, nbytes, cudaMemcpyDeviceToHost));
         tensors.push_back(std::move(ht));
       };
       const std::string vp = "l" + std::to_string(v);
@@ -1885,8 +1887,8 @@ void GenericModelCuda::restore_snapshot(CudaSessionState& st, const std::string&
       auto load_buf = [&](const std::string& name, void* d_ptr, size_t nbytes) {
         if (!d_ptr || nbytes == 0) return;
         for (const auto& t : tensors) {
-          if (t.name == name && t.bytes.size() == nbytes) {
-            VX_CUDA_CHECK(cudaMemcpy(d_ptr, t.bytes.data(), nbytes, cudaMemcpyHostToDevice));
+          if (t.name == name && t.data.size() == nbytes) {
+            VX_CUDA_CHECK(cudaMemcpy(d_ptr, t.data.data(), nbytes, cudaMemcpyHostToDevice));
             break;
           }
         }

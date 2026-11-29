@@ -334,6 +334,8 @@ class GenericModelCuda final : public IBackendOps {
   bool use_cuda_graphs_ = true;
   bool dspark_enabled_ = true;
   bool verbose_ = false;
+  bool profile_ = false;
+  int profile_decode_count_ = 0;
   bool no_cpu_experts_ = false;
   std::vector<DeviceScratch> dev_scratch_;
   std::vector<cudaEvent_t> p2p_events_;

@@ -73,14 +73,12 @@ __global__ void q4_gemv_kernel(const uint32_t* __restrict__ w_packed,
   }
 }
 
-// Branchless IEEE-754 FP4 E2M1 -> FP32 decode (zero LUT / zero local-mem spills on sm_75+).
 __device__ __forceinline__ float decode_fp4_e2m1(uint8_t code) {
-  const uint32_t c = code & 0xFu;
-  const uint32_t e = (c >> 1) & 3u;
-  const uint32_t m = c & 1u;
-  const float mag = (e == 0u) ? (m ? 0.5f : 0.0f)
-                              : __uint_as_float(((e + 126u) << 23) | (m << 22));
-  return (c & 8u) ? -mag : mag;
+  static constexpr float kLut[16] = {
+      0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+  };
+  return kLut[code & 0xFu];
 }
 
 // Fast bit-exact FP8 E4M3FN -> FP32 (no ldexpf software call).

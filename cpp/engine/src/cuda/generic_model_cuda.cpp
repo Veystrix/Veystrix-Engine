@@ -378,6 +378,8 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
   use_cuda_graphs_ = env_flag_set("VEYSTRIX_CUDA_GRAPHS", true);
   dspark_enabled_ = env_flag_set("VEYSTRIX_CUDA_DSPARK", true);
   verbose_ = env_flag_set("VEYSTRIX_CUDA_VERBOSE", false);
+  profile_ = env_flag_set("VEYSTRIX_CUDA_PROFILE", false);
+  profile_decode_count_ = 0;
   no_cpu_experts_ = env_flag_set("VEYSTRIX_CUDA_NO_CPU_EXPERTS", false);
 
   std::string recipe_override;
@@ -2369,6 +2371,18 @@ void GenericModelCuda::forward_inkling_tokens(
   void* prev_sn_ptr = nullptr;
   int prev_sn_count = 0;
 
+  const bool do_prof = profile_ && (n >= 200 || (n == 1 && ++profile_decode_count_ == 10));
+  double p_pre_ms = 0.0, p_mixer_ms = 0.0, p_post_ms = 0.0, p_moe_ms = 0.0, p_tail_ms = 0.0;
+  auto prof_tick = [&](cudaStream_t strm) {
+    if (do_prof) VX_CUDA_CHECK(cudaStreamSynchronize(strm));
+    return std::chrono::steady_clock::now();
+  };
+  auto prof_add = [&](double& dst, cudaStream_t strm, std::chrono::steady_clock::time_point t0) {
+    if (!do_prof) return;
+    VX_CUDA_CHECK(cudaStreamSynchronize(strm));
+    dst += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  };
+
   auto migrate_state_to = [&](int next_dev) {
     if (next_dev == cur_dev) return;
     int next_id = ctx_.device(next_dev).caps.device_id;
@@ -2508,7 +2522,8 @@ void GenericModelCuda::forward_inkling_tokens(
       forward_inkling_mixer(l, static_cast<int>(v), st, d_xq, d_xk, d_xv,
                             d_attn_out, n, is_bf16, stream, vrec);
     } else {
-      if (ld.attn_res_q_f32.data) {
+      auto tp_pre = prof_tick(stream);
+    if (ld.attn_res_q_f32.data) {
         kernels::launch_attn_res_mix(banks_ptr, num_banks, pnorm_ptr,
                                      static_cast<const float*>(ld.attn_res_q_f32.data),
                                      d_xq, n, H, is_bf16, stream);
@@ -2537,15 +2552,22 @@ void GenericModelCuda::forward_inkling_tokens(
         norm_with(d_xq, ld.q_in_norm);
         norm_with(d_xk, ld.k_in_norm);
         norm_with(d_xv, ld.v_in_norm);
+        auto tp_mx = prof_tick(stream);
+        prof_add(p_pre_ms, stream, tp_pre);
         forward_inkling_mixer(l, static_cast<int>(v), st, d_xq, d_xk, d_xv,
                               d_attn_out, n, is_bf16, stream, vrec);
+        prof_add(p_mixer_ms, stream, tp_mx);
       } else {
         norm_with(d_xq, ld.input_norm);
+        auto tp_mx = prof_tick(stream);
+        prof_add(p_pre_ms, stream, tp_pre);
         forward_inkling_mixer(l, static_cast<int>(v), st, d_xq, d_xq, d_xq,
                               d_attn_out, n, is_bf16, stream, vrec);
+        prof_add(p_mixer_ms, stream, tp_mx);
       }
     }
 
+    auto tp_post = prof_tick(stream);
     if (ld.attn_sconv.data && st.visit_convs[v]->d_attn_sconv) {
       if (vrec) record_conv_history(vrec->attn_s_hist, st.visit_convs[v]->d_attn_sconv, d_attn_out, n, one_h, stream);
       void* d_sc_out = scr.ensure(scr.d_tok_sc_out, scr.tok_sc_out_bytes, sh_bytes);
@@ -2582,6 +2604,8 @@ void GenericModelCuda::forward_inkling_tokens(
       rms_norm(tv_m, ld.post_attn_norm, rms_eps_, tv_m);
     }
 
+    prof_add(p_post_ms, stream, tp_post);
+    auto tp_moe = prof_tick(stream);
     void* d_mlp_out = scr.ensure(scr.d_tok_mlp_out, scr.tok_mlp_out_bytes, sh_bytes);
     if ((ld.mlp_type == "moe.inkling2_sigmoid" || ld.mlp_type == "moe.softmax_topk") &&
         ld.router.weight.data && ld.moe_cfg.num_experts > 0) {
@@ -2595,6 +2619,7 @@ void GenericModelCuda::forward_inkling_tokens(
     } else {
       VX_CUDA_CHECK(cudaMemsetAsync(d_mlp_out, 0, sh_bytes, stream));
     }
+    prof_add(p_moe_ms, stream, tp_moe);
 
     if (ld.mlp_sconv.data && st.visit_convs[v]->d_mlp_sconv) {
       if (vrec) record_conv_history(vrec->mlp_s_hist, st.visit_convs[v]->d_mlp_sconv, d_mlp_out, n, one_h, stream);
@@ -2631,6 +2656,7 @@ void GenericModelCuda::forward_inkling_tokens(
   migrate_state_to(0);
   cudaStream_t s0 = ctx_.device(0).compute_stream;
   auto& scr0 = dev_scratch_[0];
+  auto tp_tail = prof_tick(s0);
 
   const bool need_all_final = return_all_logits || (all_argmax_out != nullptr) || (active_feats != nullptr);
   if (need_all_final && n > 1) {
@@ -2795,6 +2821,15 @@ void GenericModelCuda::forward_inkling_tokens(
   if (commit_dspark_now && active_feats && !active_feats->d_feats.empty()) {
     std::vector<const void*> fptrs(active_feats->d_feats.begin(), active_feats->d_feats.end());
     dspark_.commit_context_device(st.dspark, fptrs, n, is_bf16, s0);
+  }
+
+  prof_add(p_tail_ms, s0, tp_tail);
+  if (do_prof) {
+    const double tot = p_pre_ms + p_mixer_ms + p_post_ms + p_moe_ms + p_tail_ms;
+    std::fprintf(stderr,
+                 "[veystrix-prof] n=%d mode=%s | pre=%.2fms mixer=%.2fms post=%.2fms moe=%.2fms tail=%.2fms | sum=%.2fms\n",
+                 n, ep_enabled_ ? "EP" : "PP", p_pre_ms, p_mixer_ms, p_post_ms, p_moe_ms, p_tail_ms, tot);
+    std::fflush(stderr);
   }
 
   st.has_pending_logits = true;

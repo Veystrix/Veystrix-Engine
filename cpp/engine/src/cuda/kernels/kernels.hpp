@@ -168,4 +168,8 @@ void launch_scatter_weighted_accum_f32(float* dst_f32, const void* src_rows_16,
 void launch_add_f32_inplace(float* dst_f32, const float* src_f32, int n,
                             cudaStream_t stream);
 
+void launch_argmax_16(const void* logits_16, int n, int* out_idx,
+                      bool is_bf16, cudaStream_t stream,
+                      float* out_prob = nullptr);
+
 }  // namespace veystrix::engine::cuda::kernels

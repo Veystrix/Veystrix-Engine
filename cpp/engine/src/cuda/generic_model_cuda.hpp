@@ -58,6 +58,7 @@ struct CudaSessionState {
   DSparkStateCuda dspark;
   std::string last_logit_digest;
   std::vector<float> last_logits_f32;
+  bool has_pending_logits = false;
 };
 
 struct LoopGateCuda {
@@ -176,15 +177,19 @@ class GenericModelCuda final : public IBackendOps {
                               std::vector<std::vector<float>>* all_logits_out = nullptr,
                               bool commit_dspark_now = true,
                               CapturedTargetFeats* captured_feats_out = nullptr,
-                              std::vector<VisitConvVerifyRec>* conv_verify_rec = nullptr);
+                              std::vector<VisitConvVerifyRec>* conv_verify_rec = nullptr,
+                              std::vector<int32_t>* all_argmax_out = nullptr);
   void forward_inkling_mixer(int layer_idx, int visit_idx, CudaSessionState& st,
                              const void* d_xq, const void* d_xk, const void* d_xv,
                              void* d_out, int seq_len, bool is_bf16, cudaStream_t stream,
                              VisitConvVerifyRec* conv_rec = nullptr);
   void embed_single_token_normed(int32_t token_id, void* d_out_1xH, bool is_bf16,
                                  cudaStream_t stream);
+  void lm_head_single_gpu(const void* d_hidden_1xH, bool is_bf16, cudaStream_t stream);
   void lm_head_single_logits(const void* d_hidden_1xH, std::vector<float>& logits_f32,
                              bool is_bf16, cudaStream_t stream);
+  std::pair<int32_t, float> lm_head_single_argmax_prob(const void* d_hidden_1xH,
+                                                       bool is_bf16, cudaStream_t stream);
   void apply_loop_msg_cuda(const void* d_x, const void* d_prev_sn, int num_prev,
                            const LoopGateCuda& lg, int target_idx, void* d_out,
                            int seq_len, int dev_idx, bool is_bf16, cudaStream_t stream);
@@ -298,6 +303,8 @@ class GenericModelCuda final : public IBackendOps {
     void* d_tok_rlog = nullptr;          size_t tok_rlog_bytes = 0;
     void* d_tok_final_all = nullptr;     size_t tok_final_all_bytes = 0;
     void* d_tok_last_banks = nullptr;    size_t tok_last_banks_bytes = 0;
+    void* d_argmax = nullptr;            size_t argmax_bytes = 0;
+    void* d_argmax_prob = nullptr;       size_t argmax_prob_bytes = 0;
     // Pinned host staging for batched MoE prefill gather indices/weights
     void* h_moe_gather_idx = nullptr;    size_t h_moe_gather_idx_bytes = 0; bool h_moe_gather_idx_pinned = false;
     void* h_moe_gather_wt = nullptr;     size_t h_moe_gather_wt_bytes = 0;  bool h_moe_gather_wt_pinned = false;

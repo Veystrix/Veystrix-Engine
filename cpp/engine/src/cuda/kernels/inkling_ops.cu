@@ -336,6 +336,89 @@ __global__ void loop_msg_qkv_kernel(const T* __restrict__ x,
   qkv_out[i] = from_f32<T>(xv + gv * mv);
 }
 
+// Fast single-block 256-thread GPU argmax (and optional top-1 softmax prob) for FP16/BF16 vocab logits.
+// Deterministic tie-breaking: smallest index wins (matches std::max_element).
+template <typename T>
+__global__ void argmax_16_kernel(const T* __restrict__ logits, int n,
+                                 int* __restrict__ out_idx,
+                                 float* __restrict__ out_prob) {
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  float best_v = -FLT_MAX;
+  int best_i = 0;
+  bool has_any = false;
+  for (int i = tid; i < n; i += blockDim.x) {
+    float v = to_f32(logits[i]);
+    if (!has_any || v > best_v || (v == best_v && i < best_i)) {
+      best_v = v;
+      best_i = i;
+      has_any = true;
+    }
+  }
+  if (!has_any) {
+    best_v = -FLT_MAX;
+    best_i = n;
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+    int oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+    if (ov > best_v || (ov == best_v && oi < best_i)) {
+      best_v = ov;
+      best_i = oi;
+    }
+  }
+  __shared__ float smem_v[8];
+  __shared__ int smem_i[8];
+  __shared__ float smem_gmax;
+  if (lane == 0) {
+    smem_v[wid] = best_v;
+    smem_i[wid] = best_i;
+  }
+  __syncthreads();
+  if (wid == 0) {
+    float wv = (lane < 8) ? smem_v[lane] : -FLT_MAX;
+    int wi = (lane < 8) ? smem_i[lane] : n;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
+      int oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+      if (ov > wv || (ov == wv && oi < wi)) {
+        wv = ov;
+        wi = oi;
+      }
+    }
+    if (lane == 0) {
+      *out_idx = (wi < n) ? wi : 0;
+      smem_gmax = wv;
+    }
+  }
+  if (!out_prob) return;
+  __syncthreads();
+  const float gmax = smem_gmax;
+  float local_sum = 0.0f;
+  for (int i = tid; i < n; i += blockDim.x) {
+    local_sum += expf(to_f32(logits[i]) - gmax);
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_sum += __shfl_xor_sync(0xFFFFFFFFu, local_sum, off);
+  }
+  if (lane == 0) smem_v[wid] = local_sum;
+  __syncthreads();
+  if (wid == 0) {
+    float ws = (lane < 8) ? smem_v[lane] : 0.0f;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      ws += __shfl_xor_sync(0xFFFFFFFFu, ws, off);
+    }
+    if (lane == 0) {
+      *out_prob = 1.0f / fmaxf(ws, 1e-12f);
+    }
+  }
+}
+
 }  // namespace
 
 void launch_short_conv4(const void* x, const void* w, const void* bias,
@@ -554,6 +637,19 @@ void launch_loop_msg_qkv(const void* x, const void* msg_proj_w, const void* gate
         static_cast<const __half*>(gate_w),
         static_cast<__half*>(qkv_out),
         hidden_dim);
+  }
+}
+
+void launch_argmax_16(const void* logits_16, int n, int* out_idx,
+                      bool is_bf16, cudaStream_t stream,
+                      float* out_prob) {
+  if (n <= 0) return;
+  if (is_bf16) {
+    argmax_16_kernel<<<1, 256, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(logits_16), n, out_idx, out_prob);
+  } else {
+    argmax_16_kernel<<<1, 256, 0, stream>>>(
+        static_cast<const __half*>(logits_16), n, out_idx, out_prob);
   }
 }
 

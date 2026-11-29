@@ -4,6 +4,7 @@
 #include <functional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cuda/backend_ops.hpp"
@@ -89,7 +90,8 @@ class DSparkCuda {
       float temperature, uint64_t rng_seed,
       const std::function<void(int32_t, void*, cudaStream_t)>& embed_one_fn,
       const std::function<void(const void*, std::vector<float>&, cudaStream_t)>& lm_head_logits_fn,
-      bool is_bf16, cudaStream_t stream, float min_cum_prob = 0.05f) const;
+      bool is_bf16, cudaStream_t stream, float min_cum_prob = 0.05f,
+      const std::function<std::pair<int32_t, float>(const void*, cudaStream_t)>& lm_head_argmax_prob_fn = nullptr) const;
 
   // Legacy simplified draft_block kept for unit-test compatibility.
   std::vector<int32_t> draft_block(DSparkStateCuda& st, int32_t anchor_token,
@@ -158,6 +160,7 @@ class DSparkCuda {
     void* d_hcorr = nullptr;    size_t hcorr_bytes = 0;
     void* d_hstep = nullptr;    size_t hstep_bytes = 0;
     void* d_hb = nullptr;       size_t hb_bytes = 0;
+    void* d_dequant = nullptr;  size_t dequant_bytes = 0;
     bool hb_uploaded = false;
 
     void* ensure(void*& ptr, size_t& cap, size_t need);

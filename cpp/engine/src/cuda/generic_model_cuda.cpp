@@ -318,6 +318,8 @@ void GenericModelCuda::DeviceScratch::free_all(CudaContext* ctx) {
   rel(d_tok_rlog, tok_rlog_bytes);
   rel(d_tok_final_all, tok_final_all_bytes);
   rel(d_tok_last_banks, tok_last_banks_bytes);
+  rel(d_argmax, argmax_bytes);
+  rel(d_argmax_prob, argmax_prob_bytes);
   rel_host(h_moe_gather_idx, h_moe_gather_idx_bytes, h_moe_gather_idx_pinned);
   rel_host(h_moe_gather_wt, h_moe_gather_wt_bytes, h_moe_gather_wt_pinned);
 }
@@ -1706,6 +1708,21 @@ int32_t GenericModelCuda::sample(const TensorView& logits, float temperature, fl
   const int v = static_cast<int>(logits.numel());
   if (v <= 0 || !logits.data) return 0;
 
+  // Fast GPU-side argmax for greedy decoding (copies 4 bytes instead of 262 KB + 131k CPU conversions)
+  if (temperature <= 0.0f &&
+      (logits.dtype == DType::F16 || logits.dtype == DType::BF16) &&
+      logits.device_id >= 0 && logits.device_id < static_cast<int>(dev_scratch_.size())) {
+    const auto& dev = ctx_.device(logits.device_id);
+    VX_CUDA_CHECK(cudaSetDevice(dev.caps.device_id));
+    auto& scr = dev_scratch_[static_cast<size_t>(logits.device_id)];
+    int* d_idx = static_cast<int*>(scr.ensure(scr.d_argmax, scr.argmax_bytes, sizeof(int)));
+    kernels::launch_argmax_16(logits.data, v, d_idx, (logits.dtype == DType::BF16), dev.compute_stream);
+    int best_idx = 0;
+    VX_CUDA_CHECK(cudaMemcpyAsync(&best_idx, d_idx, sizeof(int), cudaMemcpyDeviceToHost, dev.compute_stream));
+    VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+    return best_idx;
+  }
+
   std::vector<float> host_logits(static_cast<size_t>(v), 0.0f);
   if (logits.dtype == DType::F32) {
     VX_CUDA_CHECK(cudaMemcpy(host_logits.data(), logits.data,
@@ -1803,9 +1820,8 @@ void GenericModelCuda::embed_single_token_normed(int32_t token_id, void* d_out_1
   }
 }
 
-void GenericModelCuda::lm_head_single_logits(const void* d_hidden_1xH,
-                                             std::vector<float>& logits_f32,
-                                             bool is_bf16, cudaStream_t stream) {
+void GenericModelCuda::lm_head_single_gpu(const void* d_hidden_1xH,
+                                          bool is_bf16, cudaStream_t stream) {
   const int H = std::max(1, hidden_size_);
   const DType dt = is_bf16 ? DType::BF16 : DType::F16;
   TensorView tv_in{const_cast<void*>(d_hidden_1xH), dt, {1, H}, 0};
@@ -1826,6 +1842,28 @@ void GenericModelCuda::lm_head_single_logits(const void* d_hidden_1xH,
     kernels::launch_logit_softcap_and_mask(d_logits_bufs_[0], vocab_size_, unpadded_vocab_size_,
                                            final_logit_softcap_, is_bf16, stream);
   }
+}
+
+std::pair<int32_t, float> GenericModelCuda::lm_head_single_argmax_prob(
+    const void* d_hidden_1xH, bool is_bf16, cudaStream_t stream) {
+  if (vocab_size_ <= 0) return {0, 1.0f};
+  lm_head_single_gpu(d_hidden_1xH, is_bf16, stream);
+  auto& scr0 = dev_scratch_[0];
+  int* d_idx = static_cast<int*>(scr0.ensure(scr0.d_argmax, scr0.argmax_bytes, sizeof(int)));
+  float* d_prob = static_cast<float*>(scr0.ensure(scr0.d_argmax_prob, scr0.argmax_prob_bytes, sizeof(float)));
+  kernels::launch_argmax_16(d_logits_bufs_[0], vocab_size_, d_idx, is_bf16, stream, d_prob);
+  int32_t idx = 0;
+  float prob = 1.0f;
+  VX_CUDA_CHECK(cudaMemcpyAsync(&idx, d_idx, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+  VX_CUDA_CHECK(cudaMemcpyAsync(&prob, d_prob, sizeof(float), cudaMemcpyDeviceToHost, stream));
+  VX_CUDA_CHECK(cudaStreamSynchronize(stream));
+  return {idx, prob};
+}
+
+void GenericModelCuda::lm_head_single_logits(const void* d_hidden_1xH,
+                                             std::vector<float>& logits_f32,
+                                             bool is_bf16, cudaStream_t stream) {
+  lm_head_single_gpu(d_hidden_1xH, is_bf16, stream);
   VX_CUDA_CHECK(cudaStreamSynchronize(stream));
   if (vocab_size_ > 0) {
     std::vector<uint16_t> raw(static_cast<size_t>(vocab_size_));
@@ -2099,7 +2137,8 @@ void GenericModelCuda::forward_inkling_tokens(
     CudaSessionState& st, const uint32_t* tokens, int n,
     bool return_all_logits, std::vector<std::vector<float>>* all_logits_out,
     bool commit_dspark_now, CapturedTargetFeats* captured_feats_out,
-    std::vector<VisitConvVerifyRec>* conv_verify_rec) {
+    std::vector<VisitConvVerifyRec>* conv_verify_rec,
+    std::vector<int32_t>* all_argmax_out) {
   if (n <= 0) return;
   const bool is_bf16 = (ctx_.device(0).caps.preferred_precision == ComputePrecision::BF16);
   const DType dt = is_bf16 ? DType::BF16 : DType::F16;
@@ -2434,7 +2473,7 @@ void GenericModelCuda::forward_inkling_tokens(
   cudaStream_t s0 = ctx_.device(0).compute_stream;
   auto& scr0 = dev_scratch_[0];
 
-  const bool need_all_final = return_all_logits || (active_feats != nullptr);
+  const bool need_all_final = return_all_logits || (all_argmax_out != nullptr) || (active_feats != nullptr);
   if (need_all_final && n > 1) {
     void* d_final_all = scr0.ensure(scr0.d_tok_final_all, scr0.tok_final_all_bytes, sh_bytes);
     void* d_all_pnorm = scr0.ensure(scr0.d_tok_pnorm, scr0.tok_pnorm_bytes, sh_bytes);
@@ -2461,7 +2500,24 @@ void GenericModelCuda::forward_inkling_tokens(
     if (active_feats) {
       capture_feature_at(static_cast<int>(visit_layer_.size()), d_final_all);
     }
-    if (return_all_logits && all_logits_out) {
+    if (all_argmax_out && !return_all_logits) {
+      int* d_idx = static_cast<int*>(scr0.ensure(scr0.d_argmax, scr0.argmax_bytes,
+                                                 static_cast<size_t>(n) * sizeof(int)));
+      for (int t = 0; t < n; ++t) {
+        const uint8_t* h_t = static_cast<const uint8_t*>(d_final_all) + static_cast<size_t>(t) * one_h;
+        lm_head_single_gpu(h_t, is_bf16, s0);
+        if (vocab_size_ > 0) {
+          kernels::launch_argmax_16(d_logits_bufs_[0], vocab_size_, d_idx + t, is_bf16, s0);
+        }
+      }
+      all_argmax_out->assign(static_cast<size_t>(n), 0);
+      if (vocab_size_ > 0) {
+        VX_CUDA_CHECK(cudaMemcpyAsync(all_argmax_out->data(), d_idx,
+                                      static_cast<size_t>(n) * sizeof(int32_t),
+                                      cudaMemcpyDeviceToHost, s0));
+      }
+      VX_CUDA_CHECK(cudaStreamSynchronize(s0));
+    } else if (return_all_logits && all_logits_out) {
       all_logits_out->resize(static_cast<size_t>(n));
       for (int t = 0; t < n; ++t) {
         const uint8_t* h_t = static_cast<const uint8_t*>(d_final_all) + static_cast<size_t>(t) * one_h;
@@ -2470,7 +2526,11 @@ void GenericModelCuda::forward_inkling_tokens(
       st.last_logits_f32 = all_logits_out->back();
     } else {
       const uint8_t* h_last = static_cast<const uint8_t*>(d_final_all) + static_cast<size_t>(n - 1) * one_h;
-      lm_head_single_logits(h_last, st.last_logits_f32, is_bf16, s0);
+      if (collect_digests_) {
+        lm_head_single_logits(h_last, st.last_logits_f32, is_bf16, s0);
+      } else {
+        lm_head_single_gpu(h_last, is_bf16, s0);
+      }
     }
   } else {
     // Fast 1-token (or last-token-only) path with CUDA Graph capture for final_norm + lm_head + softcap
@@ -2545,20 +2605,31 @@ void GenericModelCuda::forward_inkling_tokens(
       }
     }
 
-    VX_CUDA_CHECK(cudaStreamSynchronize(s0));
-    if (vocab_size_ > 0) {
-      std::vector<uint16_t> raw(static_cast<size_t>(vocab_size_));
-      VX_CUDA_CHECK(cudaMemcpy(raw.data(), d_logits_bufs_[0],
-                               raw.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-      st.last_logits_f32.resize(static_cast<size_t>(vocab_size_));
-      for (int i = 0; i < vocab_size_; ++i) {
-        st.last_logits_f32[static_cast<size_t>(i)] =
-            is_bf16 ? bf16_to_f32_host(raw[static_cast<size_t>(i)])
-                    : fp16_to_f32_host(raw[static_cast<size_t>(i)]);
+    if (all_argmax_out && !return_all_logits) {
+      int* d_idx = static_cast<int*>(scr0.ensure(scr0.d_argmax, scr0.argmax_bytes, sizeof(int)));
+      int32_t idx = 0;
+      if (vocab_size_ > 0) {
+        kernels::launch_argmax_16(d_logits_bufs_[0], vocab_size_, d_idx, is_bf16, s0);
+        VX_CUDA_CHECK(cudaMemcpyAsync(&idx, d_idx, sizeof(int32_t), cudaMemcpyDeviceToHost, s0));
+        VX_CUDA_CHECK(cudaStreamSynchronize(s0));
       }
-    }
-    if (return_all_logits && all_logits_out) {
-      *all_logits_out = {st.last_logits_f32};
+      *all_argmax_out = {idx};
+    } else if (collect_digests_ || (return_all_logits && all_logits_out)) {
+      VX_CUDA_CHECK(cudaStreamSynchronize(s0));
+      if (vocab_size_ > 0) {
+        std::vector<uint16_t> raw(static_cast<size_t>(vocab_size_));
+        VX_CUDA_CHECK(cudaMemcpy(raw.data(), d_logits_bufs_[0],
+                                 raw.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        st.last_logits_f32.resize(static_cast<size_t>(vocab_size_));
+        for (int i = 0; i < vocab_size_; ++i) {
+          st.last_logits_f32[static_cast<size_t>(i)] =
+              is_bf16 ? bf16_to_f32_host(raw[static_cast<size_t>(i)])
+                      : fp16_to_f32_host(raw[static_cast<size_t>(i)]);
+        }
+      }
+      if (return_all_logits && all_logits_out) {
+        *all_logits_out = {st.last_logits_f32};
+      }
     }
   }
 
@@ -2567,6 +2638,7 @@ void GenericModelCuda::forward_inkling_tokens(
     dspark_.commit_context_device(st.dspark, fptrs, n, is_bf16, s0);
   }
 
+  st.has_pending_logits = true;
   st.tokens += n;
   st.last_token = tokens[n - 1];
 }
@@ -2798,20 +2870,22 @@ void GenericModelCuda::forward_tokens(CudaSessionState& st, const uint32_t* toke
     qlinear(tv_fnorm, tied_head, tv_logits);
   }
 
-  VX_CUDA_CHECK(cudaStreamSynchronize(ctx_.device(0).compute_stream));
-
-  if (vocab_size_ > 0) {
-    std::vector<uint16_t> raw(static_cast<size_t>(vocab_size_));
-    VX_CUDA_CHECK(cudaMemcpy(raw.data(), d_logits_bufs_[0],
-                             raw.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-    st.last_logits_f32.resize(static_cast<size_t>(vocab_size_));
-    for (int i = 0; i < vocab_size_; ++i) {
-      st.last_logits_f32[static_cast<size_t>(i)] =
-          is_bf16 ? bf16_to_f32_host(raw[static_cast<size_t>(i)])
-                  : fp16_to_f32_host(raw[static_cast<size_t>(i)]);
+  if (collect_digests_) {
+    VX_CUDA_CHECK(cudaStreamSynchronize(ctx_.device(0).compute_stream));
+    if (vocab_size_ > 0) {
+      std::vector<uint16_t> raw(static_cast<size_t>(vocab_size_));
+      VX_CUDA_CHECK(cudaMemcpy(raw.data(), d_logits_bufs_[0],
+                               raw.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+      st.last_logits_f32.resize(static_cast<size_t>(vocab_size_));
+      for (int i = 0; i < vocab_size_; ++i) {
+        st.last_logits_f32[static_cast<size_t>(i)] =
+            is_bf16 ? bf16_to_f32_host(raw[static_cast<size_t>(i)])
+                    : fp16_to_f32_host(raw[static_cast<size_t>(i)]);
+      }
     }
   }
 
+  st.has_pending_logits = true;
   st.tokens += n;
   st.last_token = tokens[n - 1];
 }
@@ -2828,6 +2902,8 @@ void GenericModelCuda::prefill(CudaSessionState& st, const uint32_t* tokens, int
     dspark_.reset(st.dspark);
     st.tokens = 0;
     st.last_token = 0;
+    st.has_pending_logits = false;
+    st.last_logits_f32.clear();
   } else {
     st.dspark.pending_tokens.clear();
   }
@@ -2860,7 +2936,7 @@ uint32_t GenericModelCuda::step(CudaSessionState& st, const char* sampler_json) 
   const DType dt = is_bf16 ? DType::BF16 : DType::F16;
 
   // Lossless DSpark speculative decoding when weights are loaded and we are decoding
-  if (st.last_logits_f32.empty() && dspark_enabled_ && dspark_.weights_loaded() &&
+  if (!st.has_pending_logits && dspark_enabled_ && dspark_.weights_loaded() &&
       block_attn_res_ && !collect_digests_ && st.dspark.ctx_len > 0) {
     const int req_k = std::clamp(env_int_val("VEYSTRIX_DSPARK_K", 4), 1, dspark_.max_draft_tokens());
     cudaStream_t s0 = ctx_.device(0).compute_stream;
@@ -2872,7 +2948,10 @@ uint32_t GenericModelCuda::step(CudaSessionState& st, const char* sampler_json) 
         [&](const void* d_h, std::vector<float>& logits, cudaStream_t stream) {
           lm_head_single_logits(d_h, logits, is_bf16, stream);
         },
-        is_bf16, s0);
+        is_bf16, s0, /*min_cum_prob=*/0.05f,
+        [&](const void* d_h, cudaStream_t stream) {
+          return lm_head_single_argmax_prob(d_h, is_bf16, stream);
+        });
 
     if (!drafted.empty()) {
       const int K = static_cast<int>(drafted.size());
@@ -2885,10 +2964,17 @@ uint32_t GenericModelCuda::step(CudaSessionState& st, const char* sampler_json) 
 
       const int64_t old_n = st.tokens;
       std::vector<std::vector<float>> all_logits;
+      std::vector<int32_t> all_argmax;
       CapturedTargetFeats cap_feats;
       std::vector<VisitConvVerifyRec> conv_recs;
-      forward_inkling_tokens(st, verify_toks.data(), B, /*return_all_logits=*/true,
-                             &all_logits, /*commit_dspark_now=*/false, &cap_feats, &conv_recs);
+      if (temp <= 0.0f) {
+        forward_inkling_tokens(st, verify_toks.data(), B, /*return_all_logits=*/false,
+                               nullptr, /*commit_dspark_now=*/false, &cap_feats, &conv_recs,
+                               &all_argmax);
+      } else {
+        forward_inkling_tokens(st, verify_toks.data(), B, /*return_all_logits=*/true,
+                               &all_logits, /*commit_dspark_now=*/false, &cap_feats, &conv_recs);
+      }
 
       // Lossless acceptance (greedy for temp <= 0, rejection sampling for temp > 0)
       int matched = 0;
@@ -2919,10 +3005,9 @@ uint32_t GenericModelCuda::step(CudaSessionState& st, const char* sampler_json) 
 
       bool rejected = false;
       for (int k = 0; k < K; ++k) {
-        const auto& lg = all_logits[static_cast<size_t>(k)];
         const uint32_t dtok = verify_toks[static_cast<size_t>(k + 1)];
         if (temp <= 0.0f) {
-          uint32_t ttok = sample_from_f32(lg);
+          uint32_t ttok = static_cast<uint32_t>(std::max(0, all_argmax[static_cast<size_t>(k)]));
           if (ttok == dtok) {
             ++matched;
           } else {
@@ -2931,6 +3016,7 @@ uint32_t GenericModelCuda::step(CudaSessionState& st, const char* sampler_json) 
             break;
           }
         } else {
+          const auto& lg = all_logits[static_cast<size_t>(k)];
           float mx = *std::max_element(lg.begin(), lg.end());
           double sum = 0.0;
           for (float lv : lg) sum += std::exp(static_cast<double>(lv - mx) / temp);
@@ -2948,7 +3034,9 @@ uint32_t GenericModelCuda::step(CudaSessionState& st, const char* sampler_json) 
         }
       }
       if (!rejected) {
-        bonus_tok = sample_from_f32(all_logits[static_cast<size_t>(K)]);
+        bonus_tok = (temp <= 0.0f)
+                        ? static_cast<uint32_t>(std::max(0, all_argmax[static_cast<size_t>(K)]))
+                        : sample_from_f32(all_logits[static_cast<size_t>(K)]);
       }
 
       const int keep = matched + 1;  // anchor + matched draft tokens kept in KV/conv
@@ -2978,6 +3066,7 @@ uint32_t GenericModelCuda::step(CudaSessionState& st, const char* sampler_json) 
       }
 
       // Queue accepted draft tokens + bonus token; next un-fed token is bonus_tok
+      st.has_pending_logits = false;
       st.last_logits_f32.clear();
       st.last_token = bonus_tok;
       for (int k = 0; k < matched; ++k) {
@@ -2990,7 +3079,7 @@ uint32_t GenericModelCuda::step(CudaSessionState& st, const char* sampler_json) 
     }
   }
 
-  if (st.last_logits_f32.empty()) {
+  if (!st.has_pending_logits) {
     uint32_t next_in = st.last_token;
     forward_tokens(st, &next_in, 1);
   }
@@ -3001,6 +3090,7 @@ uint32_t GenericModelCuda::step(CudaSessionState& st, const char* sampler_json) 
         st.last_logits_f32.data(), st.last_logits_f32.size() * sizeof(float));
   }
   uint32_t sampled = static_cast<uint32_t>(std::max(0, tok));
+  st.has_pending_logits = false;
   st.last_logits_f32.clear();
   st.last_token = sampled;
   return sampled;

@@ -162,6 +162,7 @@ void DSparkCuda::DSparkScratch::free_all() {
   rel(d_hcorr, hcorr_bytes);
   rel(d_hstep, hstep_bytes);
   rel(d_hb, hb_bytes);
+  rel(d_dequant, dequant_bytes);
   hb_uploaded = false;
 }
 
@@ -390,35 +391,46 @@ void DSparkCuda::truncate(DSparkStateCuda& st, int64_t new_n) const {
 void DSparkCuda::run_linear(const void* d_x, const QLinearView& w, void* d_out,
                             int rows, bool is_bf16, cudaStream_t stream) const {
   const auto& dev = ctx_->device(0);
+  const int M = static_cast<int>(w.out_features);
+  const int K = static_cast<int>(w.in_features);
   if (w.q.quantized) {
     const bool is_nvfp4 = (w.q.mode == "nvfp4");
+    const size_t deq_bytes = static_cast<size_t>(M) * static_cast<size_t>(K) * 2;
+    if (rows >= 4 && deq_bytes <= (64ULL << 20)) {
+      void* d_w16 = scratch_.ensure(scratch_.d_dequant, scratch_.dequant_bytes, deq_bytes);
+      if (is_nvfp4) {
+        kernels::launch_dequant_nvfp4(w.weight.data, w.scales.data, d_w16, M, K,
+                                      w.q.group_size, w.global_scale, is_bf16, stream);
+      } else if (w.q.bits == 8) {
+        kernels::launch_dequant_q8(w.weight.data, w.scales.data, w.biases.data, d_w16, M, K,
+                                   w.q.group_size, is_bf16, stream);
+      } else {
+        kernels::launch_dequant_q4(w.weight.data, w.scales.data, w.biases.data, d_w16, M, K,
+                                   w.q.group_size, is_bf16, stream);
+      }
+      kernels::launch_dense_gemm(dev.cublas_lt, dev.cublas_workspace, dev.cublas_workspace_bytes,
+                                 d_w16, d_x, d_out, M, rows, K, is_bf16, stream);
+      return;
+    }
     for (int r = 0; r < rows; ++r) {
       const uint8_t* xr = static_cast<const uint8_t*>(d_x) +
-                          static_cast<size_t>(r) * static_cast<size_t>(w.in_features) * 2;
+                          static_cast<size_t>(r) * static_cast<size_t>(K) * 2;
       uint8_t* yr = static_cast<uint8_t*>(d_out) +
-                    static_cast<size_t>(r) * static_cast<size_t>(w.out_features) * 2;
+                    static_cast<size_t>(r) * static_cast<size_t>(M) * 2;
       if (is_nvfp4) {
         kernels::launch_nvfp4_gemv(w.weight.data, w.scales.data, xr, yr,
-                                   static_cast<int>(w.out_features),
-                                   static_cast<int>(w.in_features),
-                                   w.q.group_size, w.global_scale, is_bf16, stream);
+                                   M, K, w.q.group_size, w.global_scale, is_bf16, stream);
       } else if (w.q.bits == 8) {
         kernels::launch_q8_gemv(w.weight.data, w.scales.data, w.biases.data, xr, yr,
-                                static_cast<int>(w.out_features),
-                                static_cast<int>(w.in_features),
-                                w.q.group_size, is_bf16, stream);
+                                M, K, w.q.group_size, is_bf16, stream);
       } else {
         kernels::launch_q4_gemv(w.weight.data, w.scales.data, w.biases.data, xr, yr,
-                                static_cast<int>(w.out_features),
-                                static_cast<int>(w.in_features),
-                                w.q.group_size, is_bf16, stream);
+                                M, K, w.q.group_size, is_bf16, stream);
       }
     }
   } else {
     kernels::launch_dense_gemm(dev.cublas_lt, dev.cublas_workspace, dev.cublas_workspace_bytes,
-                               w.weight.data, d_x, d_out,
-                               static_cast<int>(w.out_features), rows,
-                               static_cast<int>(w.in_features), is_bf16, stream);
+                               w.weight.data, d_x, d_out, M, rows, K, is_bf16, stream);
   }
 }
 
@@ -594,7 +606,8 @@ std::vector<DSparkDraftToken> DSparkCuda::draft_block_full(
     float temperature, uint64_t rng_seed,
     const std::function<void(int32_t, void*, cudaStream_t)>& embed_one_fn,
     const std::function<void(const void*, std::vector<float>&, cudaStream_t)>& lm_head_logits_fn,
-    bool is_bf16, cudaStream_t stream, float min_cum_prob) const {
+    bool is_bf16, cudaStream_t stream, float min_cum_prob,
+    const std::function<std::pair<int32_t, float>(const void*, cudaStream_t)>& lm_head_argmax_prob_fn) const {
   const int K = std::clamp(num_draft, 0, max_draft_tokens());
   if (!enabled_ || !weights_loaded_ || K <= 0 || st.d_last_features.empty() || !ctx_) {
     return {};
@@ -800,38 +813,44 @@ std::vector<DSparkDraftToken> DSparkCuda::draft_block_full(
     kernels::launch_add_residual(d_hstep, d_hcorr, H, is_bf16, stream);
     kernels::launch_add_residual(d_hstep, d_hb, H, is_bf16, stream);
 
-    lm_head_logits_fn(d_hstep, logits_f32, stream);
-    if (logits_f32.empty()) break;
-
     int32_t chosen = 0;
     float prob = 1.0f;
-    if (temperature <= 0.0f) {
-      auto it = std::max_element(logits_f32.begin(), logits_f32.end());
-      chosen = static_cast<int32_t>(std::distance(logits_f32.begin(), it));
-      float mx = *it;
-      double sum_e = 0.0;
-      for (float lv : logits_f32) sum_e += std::exp(static_cast<double>(lv - mx));
-      prob = static_cast<float>(1.0 / std::max(sum_e, 1e-12));
+    if (temperature <= 0.0f && lm_head_argmax_prob_fn) {
+      auto ap = lm_head_argmax_prob_fn(d_hstep, stream);
+      chosen = ap.first;
+      prob = ap.second;
     } else {
-      float mx = *std::max_element(logits_f32.begin(), logits_f32.end());
-      double sum_e = 0.0;
-      std::vector<double> probs(logits_f32.size());
-      for (size_t i = 0; i < logits_f32.size(); ++i) {
-        probs[i] = std::exp(static_cast<double>(logits_f32[i] - mx) / temperature);
-        sum_e += probs[i];
-      }
-      std::uniform_real_distribution<double> dist(0.0, sum_e);
-      double u = dist(rng);
-      double acc = 0.0;
-      chosen = static_cast<int32_t>(logits_f32.size() - 1);
-      for (size_t i = 0; i < probs.size(); ++i) {
-        acc += probs[i];
-        if (acc >= u) {
-          chosen = static_cast<int32_t>(i);
-          break;
+      lm_head_logits_fn(d_hstep, logits_f32, stream);
+      if (logits_f32.empty()) break;
+
+      if (temperature <= 0.0f) {
+        auto it = std::max_element(logits_f32.begin(), logits_f32.end());
+        chosen = static_cast<int32_t>(std::distance(logits_f32.begin(), it));
+        float mx = *it;
+        double sum_e = 0.0;
+        for (float lv : logits_f32) sum_e += std::exp(static_cast<double>(lv - mx));
+        prob = static_cast<float>(1.0 / std::max(sum_e, 1e-12));
+      } else {
+        float mx = *std::max_element(logits_f32.begin(), logits_f32.end());
+        double sum_e = 0.0;
+        std::vector<double> probs(logits_f32.size());
+        for (size_t i = 0; i < logits_f32.size(); ++i) {
+          probs[i] = std::exp(static_cast<double>(logits_f32[i] - mx) / temperature);
+          sum_e += probs[i];
         }
+        std::uniform_real_distribution<double> dist(0.0, sum_e);
+        double u = dist(rng);
+        double acc = 0.0;
+        chosen = static_cast<int32_t>(logits_f32.size() - 1);
+        for (size_t i = 0; i < probs.size(); ++i) {
+          acc += probs[i];
+          if (acc >= u) {
+            chosen = static_cast<int32_t>(i);
+            break;
+          }
+        }
+        prob = static_cast<float>(probs[static_cast<size_t>(chosen)] / std::max(sum_e, 1e-12));
       }
-      prob = static_cast<float>(probs[static_cast<size_t>(chosen)] / std::max(sum_e, 1e-12));
     }
 
     if (min_cum_prob > 0.0f && (prob < 0.15f || (cum_p * prob < min_cum_prob && !drafted.empty()))) {

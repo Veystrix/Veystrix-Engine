@@ -28,7 +28,7 @@ bool is_fake_mode() {
   return v && v[0] == '1';
 }
 
-int write_str(const std::string& s, char* buf, int cap) {
+int write_str(const std::string& s, char* buf, int cap, bool return_len = false) {
   if (!buf || cap <= 0) {
     set_error("invalid buffer");
     return VX_ERR_INVALID_ARGUMENT;
@@ -36,7 +36,7 @@ int write_str(const std::string& s, char* buf, int cap) {
   size_t n = std::min(s.size(), static_cast<size_t>(cap - 1));
   std::memcpy(buf, s.data(), n);
   buf[n] = '\0';
-  return static_cast<int>(s.size());
+  return return_len ? static_cast<int>(s.size()) : VX_OK;
 }
 
 }  // namespace
@@ -302,7 +302,7 @@ VX_API int vx_session_truncate(vx_session* s, uint32_t target_tokens) {
 }
 
 VX_API int vx_generic_block_types(char* buf, int cap) {
-  return write_str(veystrix::engine::cuda::GenericModelCuda::supported_block_types(), buf, cap);
+  return write_str(veystrix::engine::cuda::GenericModelCuda::supported_block_types(), buf, cap, true);
 }
 
 VX_API int vx_selftest_throw(void) {

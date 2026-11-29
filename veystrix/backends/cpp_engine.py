@@ -1286,10 +1286,10 @@ class CppEngineBackend(Conversation):
             # intact; re-appending them next turn would duplicate tokens (#5).
             self._live_at = None
             raise
+        prefill_seconds = time.perf_counter() - prefill_began
         self.last_prefix = CppPrefixInfo(self._last_prefix_restore or 0,
                                          len(prompt_tokens))
         self._prefix_store(prompt_tokens)
-        prefill_seconds = time.perf_counter() - prefill_began
         del self.pending[:]
         if on_prefilled is not None:
             on_prefilled()

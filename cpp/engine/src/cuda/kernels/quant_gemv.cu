@@ -43,26 +43,53 @@ __global__ void q4_gemv_kernel(const uint32_t* __restrict__ w_packed,
   const uint4* x_vec4 = reinterpret_cast<const uint4*>(x);
 
   float acc = 0.0f;
-  for (int wi = lane; wi < words_per_row; wi += 32) {
-    uint32_t packed = w_row[wi];
-    int k_base = wi * 8;
-    int g = k_base / group_size;
-    float sc = to_f32(s_row[g]);
-    float bz = b_row ? to_f32(b_row[g]) : 0.0f;
-
-    // Vectorized 128-bit load of 8 FP16/BF16 input elements
-    uint4 xv4 = x_vec4[wi];
-    const T* xp = reinterpret_cast<const T*>(&xv4);
-    float dot_q = 0.0f;
-    float sum_x = 0.0f;
-    #pragma unroll
-    for (int b = 0; b < 8; ++b) {
-      float q = static_cast<float>((packed >> (b * 4)) & 0xFu);
-      float xv = to_f32(xp[b]);
-      dot_q += q * xv;
-      sum_x += xv;
+  if ((words_per_row & 1) == 0 && group_size >= 16 &&
+      (reinterpret_cast<uintptr_t>(w_row) & 7u) == 0) {
+    // Vectorized 64-bit weight load (16 nibbles) + 2x 128-bit x loads per iteration
+    const int pairs_per_row = words_per_row / 2;
+    const uint2* w_row2 = reinterpret_cast<const uint2*>(w_row);
+    for (int pi = lane; pi < pairs_per_row; pi += 32) {
+      const uint2 w2 = w_row2[pi];
+      const int g = (pi * 16) / group_size;
+      const float sc = to_f32(s_row[g]);
+      const float bz = b_row ? to_f32(b_row[g]) : 0.0f;
+      const uint4 xv0 = x_vec4[pi * 2 + 0];
+      const uint4 xv1 = x_vec4[pi * 2 + 1];
+      const T* xp0 = reinterpret_cast<const T*>(&xv0);
+      const T* xp1 = reinterpret_cast<const T*>(&xv1);
+      float dot_q = 0.0f;
+      float sum_x = 0.0f;
+      #pragma unroll
+      for (int b = 0; b < 8; ++b) {
+        const float v0 = to_f32(xp0[b]);
+        const float v1 = to_f32(xp1[b]);
+        dot_q += static_cast<float>((w2.x >> (b * 4)) & 0xFu) * v0 +
+                 static_cast<float>((w2.y >> (b * 4)) & 0xFu) * v1;
+        sum_x += v0 + v1;
+      }
+      acc += dot_q * sc + sum_x * bz;
     }
-    acc += dot_q * sc + sum_x * bz;
+  } else {
+    for (int wi = lane; wi < words_per_row; wi += 32) {
+      uint32_t packed = w_row[wi];
+      int k_base = wi * 8;
+      int g = k_base / group_size;
+      float sc = to_f32(s_row[g]);
+      float bz = b_row ? to_f32(b_row[g]) : 0.0f;
+
+      uint4 xv4 = x_vec4[wi];
+      const T* xp = reinterpret_cast<const T*>(&xv4);
+      float dot_q = 0.0f;
+      float sum_x = 0.0f;
+      #pragma unroll
+      for (int b = 0; b < 8; ++b) {
+        float q = static_cast<float>((packed >> (b * 4)) & 0xFu);
+        float xv = to_f32(xp[b]);
+        dot_q += q * xv;
+        sum_x += xv;
+      }
+      acc += dot_q * sc + sum_x * bz;
+    }
   }
 
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -181,25 +208,59 @@ __global__ void q8_gemv_kernel(const uint32_t* __restrict__ w_packed,
   const uint2* x_vec2 = reinterpret_cast<const uint2*>(x);
 
   float acc = 0.0f;
-  for (int wi = lane; wi < words_per_row; wi += 32) {
-    uint32_t packed = w_row[wi];
-    int k_base = wi * 4;
-    int g = k_base / group_size;
-    float sc = to_f32(s_row[g]);
-    float bz = b_row ? to_f32(b_row[g]) : 0.0f;
-
-    uint2 xv2 = x_vec2[wi];
-    const T* xp = reinterpret_cast<const T*>(&xv2);
-    float dot_q = 0.0f;
-    float sum_x = 0.0f;
-    #pragma unroll
-    for (int b = 0; b < 4; ++b) {
-      float q = static_cast<float>((packed >> (b * 8)) & 0xFFu);
-      float xv = to_f32(xp[b]);
-      dot_q += q * xv;
-      sum_x += xv;
+  if ((words_per_row & 3) == 0 && group_size >= 16 &&
+      (reinterpret_cast<uintptr_t>(w_row) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(x) & 15u) == 0) {
+    // Vectorized 128-bit Q8 load (16 weights) + 2x 128-bit x loads per iteration (4x fewer scale/bias loads)
+    const int quads_per_row = words_per_row / 4;
+    const uint4* w_row4 = reinterpret_cast<const uint4*>(w_row);
+    const uint4* x_vec4 = reinterpret_cast<const uint4*>(x);
+    for (int qi = lane; qi < quads_per_row; qi += 32) {
+      const uint4 w4 = w_row4[qi];
+      const int g = (qi * 16) / group_size;
+      const float sc = to_f32(s_row[g]);
+      const float bz = b_row ? to_f32(b_row[g]) : 0.0f;
+      const uint4 xv0 = x_vec4[qi * 2 + 0];
+      const uint4 xv1 = x_vec4[qi * 2 + 1];
+      const T* xp0 = reinterpret_cast<const T*>(&xv0);
+      const T* xp1 = reinterpret_cast<const T*>(&xv1);
+      float dot_q = 0.0f;
+      float sum_x = 0.0f;
+      #pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const float v0 = to_f32(xp0[b]);
+        const float v1 = to_f32(xp0[4 + b]);
+        const float v2 = to_f32(xp1[b]);
+        const float v3 = to_f32(xp1[4 + b]);
+        dot_q += static_cast<float>((w4.x >> (b * 8)) & 0xFFu) * v0 +
+                 static_cast<float>((w4.y >> (b * 8)) & 0xFFu) * v1 +
+                 static_cast<float>((w4.z >> (b * 8)) & 0xFFu) * v2 +
+                 static_cast<float>((w4.w >> (b * 8)) & 0xFFu) * v3;
+        sum_x += v0 + v1 + v2 + v3;
+      }
+      acc += dot_q * sc + sum_x * bz;
     }
-    acc += dot_q * sc + sum_x * bz;
+  } else {
+    for (int wi = lane; wi < words_per_row; wi += 32) {
+      uint32_t packed = w_row[wi];
+      int k_base = wi * 4;
+      int g = k_base / group_size;
+      float sc = to_f32(s_row[g]);
+      float bz = b_row ? to_f32(b_row[g]) : 0.0f;
+
+      uint2 xv2 = x_vec2[wi];
+      const T* xp = reinterpret_cast<const T*>(&xv2);
+      float dot_q = 0.0f;
+      float sum_x = 0.0f;
+      #pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        float q = static_cast<float>((packed >> (b * 8)) & 0xFFu);
+        float xv = to_f32(xp[b]);
+        dot_q += q * xv;
+        sum_x += xv;
+      }
+      acc += dot_q * sc + sum_x * bz;
+    }
   }
 
   for (int offset = 16; offset > 0; offset >>= 1) {
@@ -648,15 +709,29 @@ __global__ void fused_moe_w13_swiglu_nvfp4_kernel(
     float gate_softcap, float up_softcap,
     int ep_world, int ep_rank) {
   const int k = blockIdx.y;
-  const int i = blockIdx.x * blockDim.y + threadIdx.y;
-  if (i >= inter_size) return;
-
   const int eid = topk_ids[k];
   if (eid < 0 || eid >= num_experts) return;
   if (ep_world > 1 && (((eid % ep_world) + ep_world) % ep_world) != ep_rank) return;
 
   const ResidentExpertPtrs ep = experts[eid];
   if (!ep.gate_w || !ep.gate_s) return;
+
+  // Cooperatively preload x into shared memory (shared across all 4 warps in block)
+  __shared__ T smem_x[4096];
+  const uint4* x_v = reinterpret_cast<const uint4*>(x);
+  if (hidden_size <= 4096) {
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    const int n_v4 = hidden_size / 8;
+    uint4* sx4 = reinterpret_cast<uint4*>(smem_x);
+    for (int v = tid; v < n_v4; v += 128) {
+      sx4[v] = x_v[v];
+    }
+    __syncthreads();
+    x_v = reinterpret_cast<const uint4*>(smem_x);
+  }
+
+  const int i = blockIdx.x * blockDim.y + threadIdx.y;
+  if (i >= inter_size) return;
 
   const int lane = threadIdx.x;
   const int groups_per_row = hidden_size / 16;
@@ -668,7 +743,6 @@ __global__ void fused_moe_w13_swiglu_nvfp4_kernel(
   const uint2* wu_row = reinterpret_cast<const uint2*>(w_base + static_cast<size_t>(2 * i + 1) * row_bytes);
   const uint8_t* sg_row = s_base + static_cast<size_t>(2 * i) * groups_per_row;
   const uint8_t* su_row = s_base + static_cast<size_t>(2 * i + 1) * groups_per_row;
-  const uint4* x_v = reinterpret_cast<const uint4*>(x);
 
   float acc_g = 0.0f;
   float acc_u = 0.0f;
@@ -794,6 +868,7 @@ __global__ void fused_moe_w13_swiglu_q4_kernel(
 }
 
 // Fused GPU-side 1-token MoE W2 + router-weighted sum across top_k experts for NVFP4 g=16.
+// Half-warp (16 threads) per row -> 90% lane utilization for inter_size=1152 (72 groups / 16 = 4.5 iters).
 template <typename T>
 __global__ void fused_moe_w2_accum_nvfp4_kernel(
     const ResidentExpertPtrs* __restrict__ experts, int num_experts,
@@ -804,7 +879,7 @@ __global__ void fused_moe_w2_accum_nvfp4_kernel(
   const int row = blockIdx.x * blockDim.y + threadIdx.y;
   if (row >= hidden_size) return;
 
-  const int lane = threadIdx.x;
+  const int lane = threadIdx.x;  // [0..15]
   const int groups_per_row = inter_size / 16;
   const size_t row_bytes = static_cast<size_t>(inter_size / 2);
 
@@ -823,7 +898,7 @@ __global__ void fused_moe_w2_accum_nvfp4_kernel(
     const uint4* a_v = reinterpret_cast<const uint4*>(act_in + static_cast<size_t>(k) * inter_size);
 
     float acc = 0.0f;
-    for (int g = lane; g < groups_per_row; g += 32) {
+    for (int g = lane; g < groups_per_row; g += 16) {
       const uint2 w8 = w_row[g];
       const float sc = decode_fp8_e4m3fn(s_row[g]);
       const uint4 av0 = a_v[g * 2 + 0];
@@ -845,8 +920,8 @@ __global__ void fused_moe_w2_accum_nvfp4_kernel(
   }
 
   #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) {
-    total_acc += __shfl_down_sync(0xFFFFFFFFu, total_acc, off);
+  for (int off = 8; off > 0; off >>= 1) {
+    total_acc += __shfl_down_sync(0xFFFFFFFFu, total_acc, off, 16);
   }
   if (lane == 0) {
     if (out_f32) {
@@ -936,12 +1011,14 @@ void launch_fused_moe_1tok(const ResidentExpertPtrs* d_experts, int num_experts,
   int grid_w2 = (hidden_size + 3) / 4;
 
   if (is_nvfp4) {
+    dim3 block_w2(16, 8);
+    int grid_w2_hw = (hidden_size + 7) / 8;
     if (is_bf16) {
       fused_moe_w13_swiglu_nvfp4_kernel<__nv_bfloat16><<<grid_w13, block, 0, stream>>>(
           d_experts, num_experts, d_topk_ids,
           static_cast<const __nv_bfloat16*>(d_x), static_cast<__nv_bfloat16*>(d_act_scratch),
           hidden_size, inter_size, gate_softcap, up_softcap, ep_world, ep_rank);
-      fused_moe_w2_accum_nvfp4_kernel<__nv_bfloat16><<<grid_w2, block, 0, stream>>>(
+      fused_moe_w2_accum_nvfp4_kernel<__nv_bfloat16><<<grid_w2_hw, block_w2, 0, stream>>>(
           d_experts, num_experts, d_topk_ids, d_topk_wts, top_k,
           static_cast<const __nv_bfloat16*>(d_act_scratch), static_cast<__nv_bfloat16*>(out_16), out_f32,
           hidden_size, inter_size, ep_world, ep_rank);
@@ -950,7 +1027,7 @@ void launch_fused_moe_1tok(const ResidentExpertPtrs* d_experts, int num_experts,
           d_experts, num_experts, d_topk_ids,
           static_cast<const __half*>(d_x), static_cast<__half*>(d_act_scratch),
           hidden_size, inter_size, gate_softcap, up_softcap, ep_world, ep_rank);
-      fused_moe_w2_accum_nvfp4_kernel<__half><<<grid_w2, block, 0, stream>>>(
+      fused_moe_w2_accum_nvfp4_kernel<__half><<<grid_w2_hw, block_w2, 0, stream>>>(
           d_experts, num_experts, d_topk_ids, d_topk_wts, top_k,
           static_cast<const __half*>(d_act_scratch), static_cast<__half*>(out_16), out_f32,
           hidden_size, inter_size, ep_world, ep_rank);

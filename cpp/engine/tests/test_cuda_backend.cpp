@@ -1,23 +1,97 @@
 #include "cuda/cuda_context.hpp"
 #include "cuda/dspark_cuda.hpp"
 #include "cuda/expert_cache.hpp"
+#include "cuda/kernels/kernels.hpp"
 #include "cuda/kv_store_cuda.hpp"
 #include "cuda/layer_graph.hpp"
 #include "cuda/vram_slab.hpp"
+#include "veystrix_c.h"
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <dlfcn.h>
+
+#include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 using namespace veystrix::engine::cuda;
+namespace K = veystrix::engine::cuda::kernels;
 
 namespace {
 
+std::vector<__half> f32_to_f16(const std::vector<float>& v) {
+  std::vector<__half> out(v.size());
+  for (size_t i = 0; i < v.size(); ++i) out[i] = __float2half_rn(v[i]);
+  return out;
+}
+
+std::vector<float> f16_to_f32(const std::vector<__half>& v) {
+  std::vector<float> out(v.size());
+  for (size_t i = 0; i < v.size(); ++i) out[i] = __half2float(v[i]);
+  return out;
+}
+
+std::vector<__nv_bfloat16> f32_to_bf16(const std::vector<float>& v) {
+  std::vector<__nv_bfloat16> out(v.size());
+  for (size_t i = 0; i < v.size(); ++i) out[i] = __float2bfloat16_rn(v[i]);
+  return out;
+}
+
+std::vector<float> bf16_to_f32(const std::vector<__nv_bfloat16>& v) {
+  std::vector<float> out(v.size());
+  for (size_t i = 0; i < v.size(); ++i) out[i] = __bfloat162float(v[i]);
+  return out;
+}
+
+float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+  assert(a.size() == b.size());
+  float m = 0.0f;
+  for (size_t i = 0; i < a.size(); ++i) {
+    m = std::max(m, std::fabs(a[i] - b[i]));
+  }
+  return m;
+}
+
+template <typename T>
+T* dev_alloc_copy(const std::vector<T>& h) {
+  T* d = nullptr;
+  VX_CUDA_CHECK(cudaMalloc(&d, h.size() * sizeof(T)));
+  VX_CUDA_CHECK(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+  return d;
+}
+
+template <typename T>
+std::vector<T> dev_copy_back(const T* d, size_t n) {
+  std::vector<T> h(n);
+  VX_CUDA_CHECK(cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost));
+  return h;
+}
+
+void pack_nbits_host(const std::vector<uint8_t>& vals, int bits, std::vector<uint8_t>& packed) {
+  size_t total_bits = vals.size() * static_cast<size_t>(bits);
+  packed.assign((total_bits + 7) / 8 + 1, 0);
+  uint32_t mask = (1u << bits) - 1u;
+  for (size_t i = 0; i < vals.size(); ++i) {
+    size_t bit_pos = i * static_cast<size_t>(bits);
+    size_t byte_idx = bit_pos >> 3;
+    size_t bit_off = bit_pos & 7;
+    uint32_t v = static_cast<uint32_t>(vals[i]) & mask;
+    packed[byte_idx] |= static_cast<uint8_t>(v << bit_off);
+    if (bit_off + bits > 8) {
+      packed[byte_idx + 1] |= static_cast<uint8_t>(v >> (8 - bit_off));
+    }
+  }
+}
+
 void test_vram_slab_dry_run() {
   VramSlab slab;
-  // Simulate an 8 GB VRAM cap
   const size_t cap = 8ULL * 1024 * 1024 * 1024;
   slab.init(0, cap, /*dry_run=*/true);
 
@@ -31,7 +105,6 @@ void test_vram_slab_dry_run() {
   slab.reclaim_prefill_scratch();
   assert(slab.stats().prefill_scratch_bytes == 0);
 
-  // Test expert -> KV slot yielding
   bool evicted = false;
   slab.set_expert_evict_callback([&](size_t min_bytes) -> size_t {
     evicted = true;
@@ -39,12 +112,10 @@ void test_vram_slab_dry_run() {
     return 0;
   });
 
-  // Allocate KV within remaining 6 GiB
   void* kv = slab.alloc(SlabRegion::KvPool, 1ULL * 1024 * 1024 * 1024);
   assert(kv != nullptr);
   assert(!evicted);
 
-  // Requesting more than remaining triggers callback
   void* kv_big = slab.alloc(SlabRegion::KvPool, 6ULL * 1024 * 1024 * 1024);
   assert(kv_big == nullptr);
   assert(evicted);
@@ -66,7 +137,6 @@ void test_expert_cache_cpu_q4() {
   hw.intermediate_size = 64;
   hw.is_bf16 = true;
 
-  // Fill packed Q4 weights with 0 (8 nibbles/word -> 8 words/row)
   hw.gate_w.assign(64 * 8 * 4, 0);
   hw.up_w.assign(64 * 8 * 4, 0);
   hw.down_w.assign(64 * 8 * 4, 0);
@@ -89,7 +159,7 @@ void test_expert_cache_cpu_q4() {
   std::cout << "[PASS] test_expert_cache_cpu_q4\n";
 }
 
-void test_kv_policy_and_cuda_device() {
+void test_kv_policy_and_cuda_device(CudaContext& ctx) {
   auto p1 = KVPolicyCuda::from_mode("k4v2");
   assert(p1.hist_k_bits == 4 && p1.hist_v_bits == 2);
   auto p2 = KVPolicyCuda::from_mode("k3v2");
@@ -97,18 +167,536 @@ void test_kv_policy_and_cuda_device() {
   auto p3 = KVPolicyCuda::from_mode("sparse-paged-k2v2");
   assert(p3.sparse_paged && p3.hist_k_bits == 2 && p3.hist_v_bits == 2);
 
-  CudaContext ctx;
-  ctx.init();
   assert(ctx.num_devices() >= 1);
   const auto& dev = ctx.device(0);
-  std::cout << "[INFO] CUDA device 0: " << dev.caps.name
+  std::cout << "[INFO] CUDA devices=" << ctx.num_devices()
+            << " dev0=" << dev.caps.name
             << " sm_" << dev.caps.sm_arch
             << " native_bf16=" << dev.caps.native_bf16
             << " wsl2=" << ctx.is_wsl2() << "\n";
   auto splits = ctx.compute_layer_splits(24);
   assert(splits.front() == 0 && splits.back() == 24);
-  ctx.shutdown();
   std::cout << "[PASS] test_kv_policy_and_cuda_device\n";
+}
+
+void test_rms_norm_and_rope_gpu(CudaContext& ctx) {
+  auto& dev = ctx.device(0);
+  VX_CUDA_CHECK(cudaSetDevice(0));
+
+  // RMSNorm parity (both FP16 and BF16)
+  const int rows = 3, hidden = 128;
+  const float eps = 1e-6f;
+  std::vector<float> hx(rows * hidden), hw(hidden), ref(rows * hidden);
+  for (int i = 0; i < rows * hidden; ++i) hx[i] = std::sin(0.13f * i) * 1.5f;
+  for (int i = 0; i < hidden; ++i) hw[i] = 0.75f + 0.25f * std::cos(0.17f * i);
+
+  for (int r = 0; r < rows; ++r) {
+    float ss = 0.0f;
+    for (int i = 0; i < hidden; ++i) ss += hx[r * hidden + i] * hx[r * hidden + i];
+    float inv = 1.0f / std::sqrt(ss / hidden + eps);
+    for (int i = 0; i < hidden; ++i) ref[r * hidden + i] = hx[r * hidden + i] * inv * hw[i];
+  }
+
+  for (bool is_bf16 : {false, true}) {
+    void *dx = nullptr, *dw = nullptr, *dout = nullptr;
+    if (is_bf16) {
+      auto bx = f32_to_bf16(hx), bw = f32_to_bf16(hw);
+      dx = dev_alloc_copy(bx);
+      dw = dev_alloc_copy(bw);
+      VX_CUDA_CHECK(cudaMalloc(&dout, bx.size() * sizeof(__nv_bfloat16)));
+    } else {
+      auto fx = f32_to_f16(hx), fw = f32_to_f16(hw);
+      dx = dev_alloc_copy(fx);
+      dw = dev_alloc_copy(fw);
+      VX_CUDA_CHECK(cudaMalloc(&dout, fx.size() * sizeof(__half)));
+    }
+    K::launch_rms_norm(dx, dw, dout, rows, hidden, eps, is_bf16, dev.compute_stream);
+    VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+    auto got = is_bf16 ? bf16_to_f32(dev_copy_back(static_cast<__nv_bfloat16*>(dout), ref.size()))
+                       : f16_to_f32(dev_copy_back(static_cast<__half*>(dout), ref.size()));
+    float diff = max_abs_diff(got, ref);
+    assert(diff < (is_bf16 ? 2e-2f : 5e-3f));
+    VX_CUDA_CHECK(cudaFree(dx));
+    VX_CUDA_CHECK(cudaFree(dw));
+    VX_CUDA_CHECK(cudaFree(dout));
+  }
+
+  // RoPE parity (partial rotary_dim=32 inside head_dim=64)
+  const int nqh = 4, nkvh = 2, hdim = 64, slen = 3, pos_off = 7, rdim = 32;
+  const float theta = 10000.0f;
+  std::vector<float> hq(slen * nqh * hdim), hk(slen * nkvh * hdim);
+  for (size_t i = 0; i < hq.size(); ++i) hq[i] = std::cos(0.07f * i);
+  for (size_t i = 0; i < hk.size(); ++i) hk[i] = std::sin(0.11f * i);
+  std::vector<float> ref_q = hq, ref_k = hk;
+
+  auto apply_ref = [&](std::vector<float>& buf, int nh) {
+    for (int t = 0; t < slen; ++t) {
+      int pos = pos_off + t;
+      for (int h = 0; h < nh; ++h) {
+        size_t base = (static_cast<size_t>(t) * nh + h) * hdim;
+        for (int i = 0; i < rdim / 2; ++i) {
+          float freq = std::pow(theta, -2.0f * i / rdim);
+          float ang = pos * freq;
+          float c = std::cos(ang), s = std::sin(ang);
+          float x0 = buf[base + i], x1 = buf[base + i + rdim / 2];
+          buf[base + i] = x0 * c - x1 * s;
+          buf[base + i + rdim / 2] = x0 * s + x1 * c;
+        }
+      }
+    }
+  };
+  apply_ref(ref_q, nqh);
+  apply_ref(ref_k, nkvh);
+
+  auto fq = f32_to_f16(hq), fk = f32_to_f16(hk);
+  auto* dq = dev_alloc_copy(fq);
+  auto* dk = dev_alloc_copy(fk);
+  K::launch_rope(dq, dk, nqh, nkvh, hdim, slen, pos_off, rdim, theta, false, dev.compute_stream);
+  VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+  assert(max_abs_diff(f16_to_f32(dev_copy_back(dq, fq.size())), ref_q) < 5e-3f);
+  assert(max_abs_diff(f16_to_f32(dev_copy_back(dk, fk.size())), ref_k) < 5e-3f);
+  VX_CUDA_CHECK(cudaFree(dq));
+  VX_CUDA_CHECK(cudaFree(dk));
+  std::cout << "[PASS] test_rms_norm_and_rope_gpu\n";
+}
+
+void test_q4_gemv_and_dense_gemm_gpu(CudaContext& ctx) {
+  auto& dev = ctx.device(0);
+  VX_CUDA_CHECK(cudaSetDevice(0));
+
+  // Affine Q4 GEMV parity
+  const int out_f = 16, in_f = 128, gs = 64;
+  const int words_per_row = in_f / 8;
+  const int groups_per_row = in_f / gs;
+  std::vector<uint32_t> hw(out_f * words_per_row, 0);
+  std::vector<float> hs(out_f * groups_per_row), hb(out_f * groups_per_row), hx(in_f), ref(out_f, 0.0f);
+
+  for (int i = 0; i < in_f; ++i) hx[i] = 0.25f * std::sin(0.19f * i);
+  for (int r = 0; r < out_f; ++r) {
+    for (int g = 0; g < groups_per_row; ++g) {
+      hs[r * groups_per_row + g] = 0.05f * (1 + ((r + g) % 4));
+      hb[r * groups_per_row + g] = -0.2f + 0.05f * ((r * 3 + g) % 5);
+    }
+    float acc = 0.0f;
+    for (int wi = 0; wi < words_per_row; ++wi) {
+      uint32_t packed = 0;
+      int k_base = wi * 8;
+      int g = k_base / gs;
+      float sc = hs[r * groups_per_row + g];
+      float bz = hb[r * groups_per_row + g];
+      for (int b = 0; b < 8; ++b) {
+        uint32_t q = static_cast<uint32_t>((r * 7 + wi * 3 + b * 5) & 0xFu);
+        packed |= (q << (b * 4));
+        acc += (static_cast<float>(q) * sc + bz) * hx[k_base + b];
+      }
+      hw[r * words_per_row + wi] = packed;
+    }
+    ref[r] = acc;
+  }
+
+  auto fs = f32_to_f16(hs), fb = f32_to_f16(hb), fx = f32_to_f16(hx);
+  auto* dw = dev_alloc_copy(hw);
+  auto* ds = dev_alloc_copy(fs);
+  auto* db = dev_alloc_copy(fb);
+  auto* dx = dev_alloc_copy(fx);
+  __half* dy = nullptr;
+  VX_CUDA_CHECK(cudaMalloc(&dy, out_f * sizeof(__half)));
+
+  K::launch_q4_gemv(dw, ds, db, dx, dy, out_f, in_f, gs, false, dev.compute_stream);
+  VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+  assert(max_abs_diff(f16_to_f32(dev_copy_back(dy, out_f)), ref) < 2e-2f);
+  VX_CUDA_CHECK(cudaFree(dw));
+  VX_CUDA_CHECK(cudaFree(ds));
+  VX_CUDA_CHECK(cudaFree(db));
+  VX_CUDA_CHECK(cudaFree(dx));
+  VX_CUDA_CHECK(cudaFree(dy));
+
+  // cuBLASLt dense GEMM parity: C[m, n] (col-major) = A[k, m]^T * B[k, n]
+  const int m = 8, n = 4, k = 32;
+  const bool use_bf16 = dev.caps.native_bf16;
+  std::vector<float> ha(k * m), hbm(k * n), hc_ref(m * n, 0.0f);
+  for (size_t i = 0; i < ha.size(); ++i) ha[i] = 0.2f * std::cos(0.13f * i);
+  for (size_t i = 0; i < hbm.size(); ++i) hbm[i] = 0.2f * std::sin(0.17f * i);
+  for (int col = 0; col < n; ++col) {
+    for (int row = 0; row < m; ++row) {
+      float acc = 0.0f;
+      for (int kk = 0; kk < k; ++kk) acc += ha[row * k + kk] * hbm[col * k + kk];
+      hc_ref[col * m + row] = acc;
+    }
+  }
+
+  void *da = nullptr, *dbm = nullptr, *dc = nullptr, *ws = nullptr;
+  const size_t ws_bytes = 4 * 1024 * 1024;
+  VX_CUDA_CHECK(cudaMalloc(&ws, ws_bytes));
+  if (use_bf16) {
+    auto ba = f32_to_bf16(ha), bb = f32_to_bf16(hbm);
+    da = dev_alloc_copy(ba);
+    dbm = dev_alloc_copy(bb);
+    VX_CUDA_CHECK(cudaMalloc(&dc, hc_ref.size() * sizeof(__nv_bfloat16)));
+  } else {
+    auto fa = f32_to_f16(ha), fb2 = f32_to_f16(hbm);
+    da = dev_alloc_copy(fa);
+    dbm = dev_alloc_copy(fb2);
+    VX_CUDA_CHECK(cudaMalloc(&dc, hc_ref.size() * sizeof(__half)));
+  }
+  K::launch_dense_gemm(dev.cublas_lt, ws, ws_bytes, da, dbm, dc, m, n, k, use_bf16, dev.compute_stream);
+  VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+  auto got_c = use_bf16 ? bf16_to_f32(dev_copy_back(static_cast<__nv_bfloat16*>(dc), hc_ref.size()))
+                        : f16_to_f32(dev_copy_back(static_cast<__half*>(dc), hc_ref.size()));
+  assert(max_abs_diff(got_c, hc_ref) < (use_bf16 ? 2e-2f : 5e-3f));
+  VX_CUDA_CHECK(cudaFree(ws));
+  VX_CUDA_CHECK(cudaFree(da));
+  VX_CUDA_CHECK(cudaFree(dbm));
+  VX_CUDA_CHECK(cudaFree(dc));
+  std::cout << "[PASS] test_q4_gemv_and_dense_gemm_gpu (dense_gemm="
+            << (use_bf16 ? "bf16" : "fp16") << ")\n";
+}
+
+void test_rel_sink_and_quant_kv_attn_gpu(CudaContext& ctx) {
+  auto& dev = ctx.device(0);
+  VX_CUDA_CHECK(cudaSetDevice(0));
+
+  // 1) rel_sink_attn parity (GQA 4:2, q_len=2, kv_len=5, rel_max=4, with sink)
+  const int nqh = 4, nkvh = 2, hdim = 32, q_len = 2, kv_len = 5, rel_max = 4;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(hdim));
+  std::vector<float> hq(q_len * nqh * hdim), hk(kv_len * nkvh * hdim), hv(kv_len * nkvh * hdim);
+  std::vector<float> hrel(nqh * q_len * rel_max), hsink(nqh * q_len), ref(q_len * nqh * hdim, 0.0f);
+
+  for (size_t i = 0; i < hq.size(); ++i) hq[i] = 0.3f * std::sin(0.11f * i);
+  for (size_t i = 0; i < hk.size(); ++i) hk[i] = 0.3f * std::cos(0.13f * i);
+  for (size_t i = 0; i < hv.size(); ++i) hv[i] = 0.4f * std::sin(0.17f * i);
+  for (size_t i = 0; i < hrel.size(); ++i) hrel[i] = 0.1f * std::cos(0.23f * i);
+  for (size_t i = 0; i < hsink.size(); ++i) hsink[i] = 0.25f * static_cast<float>(i % 3);
+
+  for (int qi = 0; qi < q_len; ++qi) {
+    int q_pos = (kv_len - q_len) + qi;
+    for (int h = 0; h < nqh; ++h) {
+      int kvh = h / (nqh / nkvh);
+      float m = hsink[h * q_len + qi];
+      std::vector<float> scores(q_pos + 1);
+      for (int j = 0; j <= q_pos; ++j) {
+        float dot = 0.0f;
+        for (int d = 0; d < hdim; ++d) {
+          dot += hq[(qi * nqh + h) * hdim + d] * hk[(j * nkvh + kvh) * hdim + d];
+        }
+        float s = dot * scale;
+        int dist = q_pos - j;
+        if (dist >= 0 && dist < rel_max) s += hrel[(h * q_len + qi) * rel_max + dist];
+        scores[j] = s;
+        m = std::max(m, s);
+      }
+      float denom = std::exp(hsink[h * q_len + qi] - m);
+      for (int j = 0; j <= q_pos; ++j) denom += std::exp(scores[j] - m);
+      for (int d = 0; d < hdim; ++d) {
+        float acc = 0.0f;
+        for (int j = 0; j <= q_pos; ++j) {
+          float p = std::exp(scores[j] - m) / denom;
+          acc += p * hv[(j * nkvh + kvh) * hdim + d];
+        }
+        ref[(qi * nqh + h) * hdim + d] = acc;
+      }
+    }
+  }
+
+  auto fq = f32_to_f16(hq), fk = f32_to_f16(hk), fv = f32_to_f16(hv);
+  auto* dq = dev_alloc_copy(fq);
+  auto* dk = dev_alloc_copy(fk);
+  auto* dv = dev_alloc_copy(fv);
+  auto* drel = dev_alloc_copy(hrel);
+  auto* dsink = dev_alloc_copy(hsink);
+  __half* dout = nullptr;
+  VX_CUDA_CHECK(cudaMalloc(&dout, ref.size() * sizeof(__half)));
+
+  K::launch_rel_sink_attn(dq, dk, dv, drel, dsink, dout,
+                          nqh, nkvh, hdim, q_len, kv_len, rel_max, scale, false, dev.compute_stream);
+  VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+  assert(max_abs_diff(f16_to_f32(dev_copy_back(dout, ref.size())), ref) < 5e-3f);
+  VX_CUDA_CHECK(cudaFree(dq));
+  VX_CUDA_CHECK(cudaFree(dk));
+  VX_CUDA_CHECK(cudaFree(dv));
+  VX_CUDA_CHECK(cudaFree(drel));
+  VX_CUDA_CHECK(cudaFree(dsink));
+  VX_CUDA_CHECK(cudaFree(dout));
+
+  // 2) Asymmetric quantized KV decode parity (k4v2, k3v2, int2)
+  for (auto [kb, vb] : std::vector<std::pair<int, int>>{{4, 2}, {3, 2}, {2, 2}}) {
+    std::vector<float> hq1(nqh * hdim);
+    for (size_t i = 0; i < hq1.size(); ++i) hq1[i] = 0.3f * std::sin(0.09f * i);
+    const int n_sb = kv_len * nkvh;
+    std::vector<uint8_t> kq(n_sb * hdim), vq(n_sb * hdim);
+    std::vector<float> ks(n_sb), kz(n_sb), vs(n_sb), vz(n_sb);
+    uint8_t kmask = static_cast<uint8_t>((1u << kb) - 1u);
+    uint8_t vmask = static_cast<uint8_t>((1u << vb) - 1u);
+    for (int i = 0; i < n_sb; ++i) {
+      ks[i] = 0.08f; kz[i] = -0.3f;
+      vs[i] = 0.12f; vz[i] = -0.2f;
+    }
+    for (size_t i = 0; i < kq.size(); ++i) {
+      kq[i] = static_cast<uint8_t>((i * 5 + 1) & kmask);
+      vq[i] = static_cast<uint8_t>((i * 3 + 2) & vmask);
+    }
+
+    std::vector<float> qref(nqh * hdim, 0.0f);
+    for (int h = 0; h < nqh; ++h) {
+      int kvh = h / (nqh / nkvh);
+      float m = -std::numeric_limits<float>::max();
+      std::vector<float> sc(kv_len);
+      for (int j = 0; j < kv_len; ++j) {
+        int sb = j * nkvh + kvh;
+        float dot = 0.0f;
+        for (int d = 0; d < hdim; ++d) {
+          dot += hq1[h * hdim + d] * (kq[sb * hdim + d] * ks[sb] + kz[sb]);
+        }
+        sc[j] = dot * scale;
+        m = std::max(m, sc[j]);
+      }
+      float denom = 0.0f;
+      for (int j = 0; j < kv_len; ++j) denom += std::exp(sc[j] - m);
+      for (int d = 0; d < hdim; ++d) {
+        float acc = 0.0f;
+        for (int j = 0; j < kv_len; ++j) {
+          int sb = j * nkvh + kvh;
+          float p = std::exp(sc[j] - m) / denom;
+          acc += p * (vq[sb * hdim + d] * vs[sb] + vz[sb]);
+        }
+        qref[h * hdim + d] = acc;
+      }
+    }
+
+    std::vector<uint8_t> kp, vp;
+    pack_nbits_host(kq, kb, kp);
+    pack_nbits_host(vq, vb, vp);
+    auto fq1 = f32_to_f16(hq1);
+    auto* dq1 = dev_alloc_copy(fq1);
+    auto* dkp = dev_alloc_copy(kp);
+    auto* dks = dev_alloc_copy(ks);
+    auto* dkz = dev_alloc_copy(kz);
+    auto* dvp = dev_alloc_copy(vp);
+    auto* dvs = dev_alloc_copy(vs);
+    auto* dvz = dev_alloc_copy(vz);
+    __half* do1 = nullptr;
+    VX_CUDA_CHECK(cudaMalloc(&do1, qref.size() * sizeof(__half)));
+
+    K::launch_quant_kv_attn_decode(dq1, dkp, dks, dkz, dvp, dvs, dvz, do1,
+                                   nqh, nkvh, hdim, kv_len, kb, vb, scale, false, dev.compute_stream);
+    VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+    assert(max_abs_diff(f16_to_f32(dev_copy_back(do1, qref.size())), qref) < 5e-3f);
+
+    VX_CUDA_CHECK(cudaFree(dq1));
+    VX_CUDA_CHECK(cudaFree(dkp));
+    VX_CUDA_CHECK(cudaFree(dks));
+    VX_CUDA_CHECK(cudaFree(dkz));
+    VX_CUDA_CHECK(cudaFree(dvp));
+    VX_CUDA_CHECK(cudaFree(dvs));
+    VX_CUDA_CHECK(cudaFree(dvz));
+    VX_CUDA_CHECK(cudaFree(do1));
+  }
+  std::cout << "[PASS] test_rel_sink_and_quant_kv_attn_gpu (rel_sink + k4v2/k3v2/int2)\n";
+}
+
+void test_inkling_ops_gpu(CudaContext& ctx) {
+  auto& dev = ctx.device(0);
+  VX_CUDA_CHECK(cudaSetDevice(0));
+
+  // 4-tap causal short conv parity across 2 sequential chunks (prefill + decode step)
+  const int slen = 5, hdim = 64;
+  std::vector<float> hx(slen * hdim), hw(hdim * 4), hb(hdim), hst(3 * hdim, 0.0f), ref(slen * hdim);
+  for (size_t i = 0; i < hx.size(); ++i) hx[i] = std::sin(0.13f * i);
+  for (size_t i = 0; i < hw.size(); ++i) hw[i] = 0.25f * std::cos(0.19f * i);
+  for (size_t i = 0; i < hb.size(); ++i) hb[i] = 0.05f * std::sin(0.29f * i);
+
+  for (int c = 0; c < hdim; ++c) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+    for (int t = 0; t < slen; ++t) {
+      float xt = hx[t * hdim + c];
+      ref[t * hdim + c] = s0 * hw[c * 4 + 0] + s1 * hw[c * 4 + 1] +
+                          s2 * hw[c * 4 + 2] + xt * hw[c * 4 + 3] + hb[c];
+      s0 = s1; s1 = s2; s2 = xt;
+    }
+  }
+
+  auto fx = f32_to_f16(hx), fw = f32_to_f16(hw), fb = f32_to_f16(hb), fst = f32_to_f16(hst);
+  auto* dx = dev_alloc_copy(fx);
+  auto* dw = dev_alloc_copy(fw);
+  auto* db = dev_alloc_copy(fb);
+  auto* dst = dev_alloc_copy(fst);
+  __half* dout = nullptr;
+  VX_CUDA_CHECK(cudaMalloc(&dout, ref.size() * sizeof(__half)));
+
+  // Chunk 1: first 3 tokens; Chunk 2: last 2 tokens (verifies state carry-over)
+  K::launch_short_conv4(dx, dw, db, dst, dout, 3, hdim, false, dev.compute_stream);
+  K::launch_short_conv4(dx + 3 * hdim, dw, db, dst, dout + 3 * hdim, 2, hdim, false, dev.compute_stream);
+  VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+  assert(max_abs_diff(f16_to_f32(dev_copy_back(dout, ref.size())), ref) < 5e-3f);
+
+  // loop_msg_qkv parity
+  std::vector<float> hmsg(hdim), hgate(hdim), ref_loop(hdim);
+  for (int i = 0; i < hdim; ++i) {
+    hmsg[i] = 0.5f * std::cos(0.11f * i);
+    hgate[i] = -1.0f + 0.05f * i;
+    ref_loop[i] = hx[i] + (1.0f / (1.0f + std::exp(-hgate[i]))) * hmsg[i];
+  }
+  auto fmsg = f32_to_f16(hmsg), fgate = f32_to_f16(hgate);
+  auto* dmsg = dev_alloc_copy(fmsg);
+  auto* dgate = dev_alloc_copy(fgate);
+  __half* dloop = nullptr;
+  VX_CUDA_CHECK(cudaMalloc(&dloop, hdim * sizeof(__half)));
+  K::launch_loop_msg_qkv(dx, dmsg, dgate, dloop, hdim, false, dev.compute_stream);
+  VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+  assert(max_abs_diff(f16_to_f32(dev_copy_back(dloop, hdim)), ref_loop) < 5e-3f);
+
+  VX_CUDA_CHECK(cudaFree(dx));
+  VX_CUDA_CHECK(cudaFree(dw));
+  VX_CUDA_CHECK(cudaFree(db));
+  VX_CUDA_CHECK(cudaFree(dst));
+  VX_CUDA_CHECK(cudaFree(dout));
+  VX_CUDA_CHECK(cudaFree(dmsg));
+  VX_CUDA_CHECK(cudaFree(dgate));
+  VX_CUDA_CHECK(cudaFree(dloop));
+  std::cout << "[PASS] test_inkling_ops_gpu\n";
+}
+
+void test_moe_dispatch_gpu(CudaContext& ctx) {
+  auto& dev = ctx.device(0);
+  VX_CUDA_CHECK(cudaSetDevice(0));
+
+  // topk_softmax parity
+  const int n_tok = 2, n_exp = 8, top_k = 2;
+  std::vector<float> hlog = {
+      0.1f, 2.5f, -0.3f, 1.8f, 0.2f, -1.0f, 0.4f, 0.0f,
+      -0.5f, 0.2f, 3.1f, 0.1f, 0.0f, 2.9f, -0.2f, 0.3f,
+  };
+  auto flog = f32_to_f16(hlog);
+  auto* dlog = dev_alloc_copy(flog);
+  int* dids = nullptr;
+  float* dwts = nullptr;
+  VX_CUDA_CHECK(cudaMalloc(&dids, n_tok * top_k * sizeof(int)));
+  VX_CUDA_CHECK(cudaMalloc(&dwts, n_tok * top_k * sizeof(float)));
+
+  K::launch_topk_softmax(dlog, dids, dwts, n_tok, n_exp, top_k, true, 1.0f, false, dev.compute_stream);
+  VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+  auto ids = dev_copy_back(dids, n_tok * top_k);
+  auto wts = dev_copy_back(dwts, n_tok * top_k);
+  assert(ids[0] == 1 && ids[1] == 3);
+  assert(ids[2] == 2 && ids[3] == 5);
+  assert(std::fabs((wts[0] + wts[1]) - 1.0f) < 1e-4f);
+  assert(std::fabs((wts[2] + wts[3]) - 1.0f) < 1e-4f);
+  VX_CUDA_CHECK(cudaFree(dlog));
+  VX_CUDA_CHECK(cudaFree(dids));
+  VX_CUDA_CHECK(cudaFree(dwts));
+
+  // swiglu + add_residual parity
+  const int n = 64;
+  std::vector<float> hg(n), hu(n), ref_s(n), ref_r(n);
+  for (int i = 0; i < n; ++i) {
+    hg[i] = -1.5f + 0.05f * i;
+    hu[i] = 0.5f * std::cos(0.17f * i);
+    float sig = 1.0f / (1.0f + std::exp(-hg[i]));
+    ref_s[i] = (hg[i] * sig) * hu[i];
+    ref_r[i] = ref_s[i] + hu[i];
+  }
+  auto fg = f32_to_f16(hg), fu = f32_to_f16(hu);
+  auto* dg = dev_alloc_copy(fg);
+  auto* du = dev_alloc_copy(fu);
+  __half* do_s = nullptr;
+  VX_CUDA_CHECK(cudaMalloc(&do_s, n * sizeof(__half)));
+  K::launch_swiglu(dg, du, do_s, n, false, dev.compute_stream);
+  VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+  assert(max_abs_diff(f16_to_f32(dev_copy_back(do_s, n)), ref_s) < 5e-3f);
+
+  K::launch_add_residual(do_s, du, n, false, dev.compute_stream);
+  VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+  assert(max_abs_diff(f16_to_f32(dev_copy_back(do_s, n)), ref_r) < 5e-3f);
+
+  VX_CUDA_CHECK(cudaFree(dg));
+  VX_CUDA_CHECK(cudaFree(du));
+  VX_CUDA_CHECK(cudaFree(do_s));
+  std::cout << "[PASS] test_moe_dispatch_gpu\n";
+}
+
+void test_layer_graph_capture_gpu(CudaContext& ctx) {
+  auto& dev = ctx.device(0);
+  VX_CUDA_CHECK(cudaSetDevice(0));
+
+  const int hidden = 128;
+  LayerGraphRunner runner;
+  runner.init(2, hidden * sizeof(__half) * 4, 0);
+
+  std::vector<float> hx(hidden), hw(hidden, 1.0f), hsrc(hidden, 0.25f);
+  for (int i = 0; i < hidden; ++i) hx[i] = 0.5f * std::sin(0.13f * i);
+
+  auto* d_base = static_cast<__half*>(runner.fixed_scratch(0));
+  auto* d_x = d_base;
+  auto* d_w = d_base + hidden;
+  auto* d_src = d_base + 2 * hidden;
+  auto* d_out = d_base + 3 * hidden;
+
+  auto fx = f32_to_f16(hx), fw = f32_to_f16(hw), fsrc = f32_to_f16(hsrc);
+  VX_CUDA_CHECK(cudaMemcpy(d_x, fx.data(), hidden * sizeof(__half), cudaMemcpyHostToDevice));
+  VX_CUDA_CHECK(cudaMemcpy(d_w, fw.data(), hidden * sizeof(__half), cudaMemcpyHostToDevice));
+  VX_CUDA_CHECK(cudaMemcpy(d_src, fsrc.data(), hidden * sizeof(__half), cudaMemcpyHostToDevice));
+
+  auto body = [&]() {
+    K::launch_rms_norm(d_x, d_w, d_out, 1, hidden, 1e-6f, false, dev.compute_stream);
+    K::launch_add_residual(d_out, d_src, hidden, false, dev.compute_stream);
+  };
+
+  // Eager reference
+  body();
+  VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+  auto eager = dev_copy_back(d_out, hidden);
+
+  // Capture & replay via CUDA Graph
+  runner.capture_layer(0, dev.compute_stream, body);
+  assert(runner.is_captured(0));
+  VX_CUDA_CHECK(cudaMemset(d_out, 0, hidden * sizeof(__half)));
+  runner.launch_layer(0, dev.compute_stream, body);
+  VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+  auto graphed = dev_copy_back(d_out, hidden);
+
+  for (int i = 0; i < hidden; ++i) {
+    assert(std::memcmp(&eager[i], &graphed[i], sizeof(__half)) == 0);
+  }
+  runner.ring_doorbell(0);
+  assert(runner.doorbell_seq(0) == 1);
+  runner.shutdown();
+  std::cout << "[PASS] test_layer_graph_capture_gpu (bit-exact vs eager)\n";
+}
+
+void test_capi_dlopen() {
+  setenv("VEYSTRIX_C_CPP_FAKE", "1", 1);
+  void* lib = dlopen("./libveystrix_c.so", RTLD_NOW);
+  assert(lib != nullptr);
+
+  auto fn_abi = reinterpret_cast<int (*)()>(dlsym(lib, "vx_abi_version"));
+  auto fn_mode = reinterpret_cast<const char* (*)()>(dlsym(lib, "vx_mode"));
+  auto fn_blocks = reinterpret_cast<int (*)(char*, int)>(dlsym(lib, "vx_generic_block_types"));
+  auto fn_open = reinterpret_cast<vx_engine* (*)(const char*, const char*)>(dlsym(lib, "vx_engine_open"));
+  auto fn_close = reinterpret_cast<void (*)(vx_engine*)>(dlsym(lib, "vx_engine_close"));
+  auto fn_sopen = reinterpret_cast<vx_session* (*)(vx_engine*)>(dlsym(lib, "vx_session_open"));
+  auto fn_sclose = reinterpret_cast<void (*)(vx_session*)>(dlsym(lib, "vx_session_close"));
+  auto fn_prefill = reinterpret_cast<int (*)(vx_session*, const uint32_t*, int)>(dlsym(lib, "vx_session_prefill"));
+  auto fn_step = reinterpret_cast<int (*)(vx_session*, const char*, uint32_t*)>(dlsym(lib, "vx_session_step"));
+
+  assert(fn_abi && fn_abi() == 2);
+  assert(fn_mode && std::string(fn_mode()) == "fake");
+
+  char buf[512];
+  assert(fn_blocks && fn_blocks(buf, sizeof(buf)) > 0);
+  vx_engine* eng = fn_open("/nonexistent", "{}");
+  assert(eng != nullptr);
+  vx_session* sess = fn_sopen(eng);
+  assert(sess != nullptr);
+  uint32_t toks[2] = {1, 2};
+  assert(fn_prefill(sess, toks, 2) == VX_OK);
+  uint32_t out_tok = 0;
+  assert(fn_step(sess, nullptr, &out_tok) == VX_OK);
+  assert(out_tok == 100);
+  fn_sclose(sess);
+  fn_close(eng);
+  dlclose(lib);
+  unsetenv("VEYSTRIX_C_CPP_FAKE");
+  std::cout << "[PASS] test_capi_dlopen (ABI v2 + fake lifecycle)\n";
 }
 
 }  // namespace
@@ -116,6 +704,18 @@ void test_kv_policy_and_cuda_device() {
 int main() {
   test_vram_slab_dry_run();
   test_expert_cache_cpu_q4();
-  test_kv_policy_and_cuda_device();
+
+  CudaContext ctx;
+  ctx.init();
+  test_kv_policy_and_cuda_device(ctx);
+  test_rms_norm_and_rope_gpu(ctx);
+  test_q4_gemv_and_dense_gemm_gpu(ctx);
+  test_rel_sink_and_quant_kv_attn_gpu(ctx);
+  test_inkling_ops_gpu(ctx);
+  test_moe_dispatch_gpu(ctx);
+  test_layer_graph_capture_gpu(ctx);
+  ctx.shutdown();
+
+  test_capi_dlopen();
   return 0;
 }

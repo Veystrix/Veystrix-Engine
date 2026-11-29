@@ -127,5 +127,8 @@ target_include_directories(test_cpp_profile PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 add_test(NAME cpp_profile COMMAND test_cpp_profile)
 
 add_executable(test_cuda_backend tests/test_cuda_backend.cpp)
-target_link_libraries(test_cuda_backend PRIVATE veystrix_cuda)
+target_link_libraries(test_cuda_backend PRIVATE veystrix_cuda ${CMAKE_DL_LIBS})
+if(TARGET veystrix_c)
+  add_dependencies(test_cuda_backend veystrix_c)
+endif()
 add_test(NAME cuda_backend COMMAND test_cuda_backend)

@@ -121,11 +121,17 @@ void launch_dense_gemm(cublasLtHandle_t lt, void* workspace, size_t workspace_by
       lt, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 1, &heuristic, &returned));
 
   float alpha = 1.0f, beta = 0.0f;
-  if (returned > 0) {
-    VX_CUBLAS_CHECK(cublasLtMatmul(
-        lt, op_desc, &alpha, a, a_desc, b, b_desc, &beta, c, c_desc, c, c_desc,
-        &heuristic.algo, workspace, workspace_bytes, stream));
+  if (returned == 0) {
+    cublasLtMatmulPreferenceDestroy(pref);
+    cublasLtMatrixLayoutDestroy(c_desc);
+    cublasLtMatrixLayoutDestroy(b_desc);
+    cublasLtMatrixLayoutDestroy(a_desc);
+    cublasLtMatmulDescDestroy(op_desc);
+    throw std::runtime_error("cublasLtMatmulAlgoGetHeuristic returned 0 algorithms");
   }
+  VX_CUBLAS_CHECK(cublasLtMatmul(
+      lt, op_desc, &alpha, a, a_desc, b, b_desc, &beta, c, c_desc, c, c_desc,
+      &heuristic.algo, workspace, workspace_bytes, stream));
 
   cublasLtMatmulPreferenceDestroy(pref);
   cublasLtMatrixLayoutDestroy(c_desc);

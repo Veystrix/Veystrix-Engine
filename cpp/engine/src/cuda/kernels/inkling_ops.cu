@@ -288,9 +288,26 @@ __global__ void rel_proj_matmul_kernel(const T* __restrict__ r,
   const int e = blockIdx.x * blockDim.x + threadIdx.x;
   const int t = blockIdx.y;
   const int h = blockIdx.z;
-  if (e >= eff_e || t >= seq_len || h >= num_q_heads) return;
+  if (t >= seq_len || h >= num_q_heads) return;
 
+  __shared__ float smem_r[64];
   const T* r_vec = r + (static_cast<size_t>(t) * num_q_heads + h) * d_rel;
+  if (d_rel <= 64) {
+    if (threadIdx.x < d_rel) {
+      smem_r[threadIdx.x] = to_f32(r_vec[threadIdx.x]);
+    }
+    __syncthreads();
+    if (e >= eff_e) return;
+    float acc = 0.0f;
+    #pragma unroll 8
+    for (int d = 0; d < d_rel; ++d) {
+      acc += smem_r[d] * rel_proj_f32[static_cast<size_t>(d) * rel_extent + e];
+    }
+    rel_logits_f32[(static_cast<size_t>(h) * seq_len + t) * eff_e + e] = acc;
+    return;
+  }
+
+  if (e >= eff_e) return;
   float acc = 0.0f;
   for (int d = 0; d < d_rel; ++d) {
     acc += to_f32(r_vec[d]) * rel_proj_f32[static_cast<size_t>(d) * rel_extent + e];

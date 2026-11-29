@@ -342,9 +342,11 @@ class GenericModelCuda final : public IBackendOps {
   std::vector<void*> d_hidden_bufs_;
   std::vector<void*> d_scratch_bufs_;
   std::vector<void*> d_logits_bufs_;
-  // Reusable pinned host buffers for MoE top-K D2H (avoids pageable sync stalls)
-  void* h_moe_ids_ = nullptr;   size_t h_moe_ids_bytes_ = 0;   bool h_moe_ids_pinned_ = false;
-  void* h_moe_wts_ = nullptr;   size_t h_moe_wts_bytes_ = 0;   bool h_moe_wts_pinned_ = false;
+  // Reusable pinned host buffers for MoE top-K D2H and async non-P2P cross-GPU transfers
+  void* h_moe_ids_ = nullptr;    size_t h_moe_ids_bytes_ = 0;    bool h_moe_ids_pinned_ = false;
+  void* h_moe_wts_ = nullptr;    size_t h_moe_wts_bytes_ = 0;    bool h_moe_wts_pinned_ = false;
+  void* h_p2p_bounce_ = nullptr; size_t h_p2p_bounce_bytes_ = 0; bool h_p2p_bounce_pinned_ = false;
+  int p2p_bounce_last_dst_ = -1;
 };
 
 }  // namespace veystrix::engine::cuda

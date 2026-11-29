@@ -1116,6 +1116,13 @@ void GenericModelCuda::close() {
     h_moe_wts_bytes_ = 0;
     h_moe_wts_pinned_ = false;
   }
+  if (h_p2p_bounce_) {
+    ctx_.free_host_pinned(h_p2p_bounce_, h_p2p_bounce_bytes_, h_p2p_bounce_pinned_);
+    h_p2p_bounce_ = nullptr;
+    h_p2p_bounce_bytes_ = 0;
+    h_p2p_bounce_pinned_ = false;
+    p2p_bounce_last_dst_ = -1;
+  }
   dspark_.shutdown();
   for (auto& gr : graph_runners_) {
     if (gr) gr->shutdown();
@@ -1957,15 +1964,33 @@ void GenericModelCuda::copy_between_devices(int src_dev, const void* src_ptr,
   if (err == cudaSuccess) {
     return;
   }
-  cudaGetLastError();  // Clear non-P2P error and fall back to host staging
+  cudaGetLastError();  // Clear non-P2P error and fall back to async pinned host bounce
+
+  if (!h_p2p_bounce_ || h_p2p_bounce_bytes_ < bytes) {
+    if (p2p_bounce_last_dst_ >= 0 && p2p_bounce_last_dst_ < static_cast<int>(p2p_events_.size()) &&
+        p2p_events_[static_cast<size_t>(p2p_bounce_last_dst_)]) {
+      cudaEventSynchronize(p2p_events_[static_cast<size_t>(p2p_bounce_last_dst_)]);
+    }
+    if (h_p2p_bounce_) {
+      ctx_.free_host_pinned(h_p2p_bounce_, h_p2p_bounce_bytes_, h_p2p_bounce_pinned_);
+    }
+    h_p2p_bounce_bytes_ = std::max(bytes, static_cast<size_t>(64 * 1024));
+    h_p2p_bounce_ = ctx_.alloc_host_pinned(h_p2p_bounce_bytes_, &h_p2p_bounce_pinned_);
+  }
 
   VX_CUDA_CHECK(cudaSetDevice(src_id));
-  VX_CUDA_CHECK(cudaStreamSynchronize(src_stream));
-  std::vector<uint8_t> tmp(bytes);
-  VX_CUDA_CHECK(cudaMemcpy(tmp.data(), src_ptr, bytes, cudaMemcpyDeviceToHost));
+  if (p2p_bounce_last_dst_ >= 0 && p2p_bounce_last_dst_ < static_cast<int>(p2p_events_.size()) &&
+      p2p_events_[static_cast<size_t>(p2p_bounce_last_dst_)]) {
+    VX_CUDA_CHECK(cudaStreamWaitEvent(src_stream, p2p_events_[static_cast<size_t>(p2p_bounce_last_dst_)], 0));
+  }
+  VX_CUDA_CHECK(cudaMemcpyAsync(h_p2p_bounce_, src_ptr, bytes, cudaMemcpyDeviceToHost, src_stream));
+  VX_CUDA_CHECK(cudaEventRecord(p2p_events_[static_cast<size_t>(src_dev)], src_stream));
+
   VX_CUDA_CHECK(cudaSetDevice(dst_id));
-  VX_CUDA_CHECK(cudaMemcpyAsync(dst_ptr, tmp.data(), bytes, cudaMemcpyHostToDevice, dst_stream));
-  VX_CUDA_CHECK(cudaStreamSynchronize(dst_stream));
+  VX_CUDA_CHECK(cudaStreamWaitEvent(dst_stream, p2p_events_[static_cast<size_t>(src_dev)], 0));
+  VX_CUDA_CHECK(cudaMemcpyAsync(dst_ptr, h_p2p_bounce_, bytes, cudaMemcpyHostToDevice, dst_stream));
+  VX_CUDA_CHECK(cudaEventRecord(p2p_events_[static_cast<size_t>(dst_dev)], dst_stream));
+  p2p_bounce_last_dst_ = dst_dev;
 }
 
 void GenericModelCuda::embed_single_token_normed(int32_t token_id, void* d_out_1xH,
@@ -2501,6 +2526,7 @@ void GenericModelCuda::forward_inkling_tokens(
     };
 
     if (three_q) {
+      auto tp_pre3 = prof_tick(stream);
       const float* q3 = static_cast<const float*>(ld.attn_res_q_f32.data);
       kernels::launch_attn_res_mix(banks_ptr, num_banks, pnorm_ptr, q3 + 0 * H, d_xq, n, H, is_bf16, stream);
       kernels::launch_attn_res_mix(banks_ptr, num_banks, pnorm_ptr, q3 + 1 * H, d_xk, n, H, is_bf16, stream);
@@ -2519,8 +2545,11 @@ void GenericModelCuda::forward_inkling_tokens(
       norm_with(d_xq, ld.q_in_norm);
       norm_with(d_xk, ld.k_in_norm);
       norm_with(d_xv, ld.v_in_norm);
+      prof_add(p_pre_ms, stream, tp_pre3);
+      auto tp_mx3 = prof_tick(stream);
       forward_inkling_mixer(l, static_cast<int>(v), st, d_xq, d_xk, d_xv,
                             d_attn_out, n, is_bf16, stream, vrec);
+      prof_add(p_mixer_ms, stream, tp_mx3);
     } else {
       auto tp_pre = prof_tick(stream);
     if (ld.attn_res_q_f32.data) {

@@ -2,6 +2,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <mma.h>
 #include <cfloat>
 #include <cmath>
 
@@ -651,6 +652,238 @@ __global__ void rel_sink_attn_paged_prefill_tiled_kernel(
   }
 }
 
+// Turing+ FP16 Tensor Core (WMMA 16x16x16) FlashAttention-2 prefill kernel for head_dim == 128.
+// 4 warps (128 threads) per block handle Br = 16 queries x Bc = 32 KV tiles using 37.1 KB SRAM.
+__global__ void rel_sink_attn_paged_prefill_wmma_f16_kernel(
+    const __half* __restrict__ q,
+    const __half* const* __restrict__ k_pages,
+    const __half* const* __restrict__ v_pages,
+    int page_tokens,
+    const float* __restrict__ rel_logits,
+    const float* __restrict__ sink,
+    __half* __restrict__ out,
+    int num_q_heads, int num_kv_heads,
+    int q_len, int kv_len,
+    int rel_max, float scale, int sliding_window,
+    bool causal) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+  using namespace nvcuda;
+  constexpr int kBr = 16;
+  constexpr int kBc = 32;
+  constexpr int kD = 128;
+  constexpr int kStride = 136;  // +8 padding avoids shared-memory bank conflicts
+
+  const int q_block = blockIdx.x * kBr;
+  const int h = blockIdx.y;
+  if (q_block >= q_len || h >= num_q_heads) return;
+
+  const int tid = threadIdx.x;  // [0..127]
+  const int lane = tid & 31;
+  const int wid = tid >> 5;     // [0..3]
+  const int gqa = num_q_heads / num_kv_heads;
+  const int kvh = h / gqa;
+
+  __shared__ __half smem_q[kBr][kStride];
+  __shared__ __half smem_k[kBc][kStride];
+  __shared__ __half smem_v[kBc][kStride];
+  __shared__ float smem_o[kBr][kD];
+  __shared__ float smem_s[kBr][kBc];
+  __shared__ __half smem_p[kBr][kBc];
+  __shared__ float smem_pv[4][16][16];
+  __shared__ float smem_max[kBr];
+  __shared__ float smem_sum[kBr];
+  __shared__ float smem_rescale[kBr];
+
+  // 1. Load Q[16, 128] cooperatively (128 threads -> 8 threads/row x 2 uint4 = 128 elems/row)
+  {
+    const int r = tid >> 3;        // [0..15]
+    const int seg = tid & 7;       // [0..7]
+    const int qi = q_block + r;
+    uint4* sq4 = reinterpret_cast<uint4*>(smem_q[r]);
+    if (qi < q_len) {
+      const __half* q_vec = q + (static_cast<size_t>(qi) * num_q_heads + h) * kD;
+      const uint4* q4 = reinterpret_cast<const uint4*>(q_vec);
+      sq4[seg] = q4[seg];
+      sq4[seg + 8] = q4[seg + 8];
+    } else {
+      const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+      sq4[seg] = z;
+      sq4[seg + 8] = z;
+    }
+    // Zero smem_o[16][128]
+    for (int d = seg; d < kD; d += 8) {
+      smem_o[r][d] = 0.0f;
+    }
+  }
+  if (tid < kBr) {
+    const int qi = q_block + tid;
+    if (qi < q_len && sink) {
+      smem_max[tid] = sink[static_cast<size_t>(h) * q_len + qi];
+      smem_sum[tid] = 1.0f;
+    } else {
+      smem_max[tid] = -FLT_MAX;
+      smem_sum[tid] = 0.0f;
+    }
+  }
+  __syncthreads();
+
+  const int first_q_pos = (kv_len - q_len) + q_block;
+  const int last_qi = (q_block + kBr - 1 < q_len) ? (q_block + kBr - 1) : (q_len - 1);
+  const int last_q_pos = (kv_len - q_len) + last_qi;
+  const int blk_j_end = causal ? last_q_pos : (kv_len - 1);
+  const int blk_j_start = (sliding_window > 0 && first_q_pos - sliding_window + 1 > 0)
+                              ? (first_q_pos - sliding_window + 1)
+                              : 0;
+
+  for (int j_base = blk_j_start; j_base <= blk_j_end; j_base += kBc) {
+    const int tile_len = ((blk_j_end - j_base + 1) < kBc) ? (blk_j_end - j_base + 1) : kBc;
+
+    // 2. Cooperatively load K[32, 128] and V[32, 128] (128 threads: 4 threads/row x 4 uint4 = 128 elems/row)
+    {
+      const int c = tid >> 2;      // [0..31]
+      const int seg = tid & 3;     // [0..3]
+      uint4* sk4 = reinterpret_cast<uint4*>(smem_k[c]);
+      uint4* sv4 = reinterpret_cast<uint4*>(smem_v[c]);
+      if (c < tile_len) {
+        const int j = j_base + c;
+        const int pg = j / page_tokens;
+        const int off_in_pg = j - pg * page_tokens;
+        const size_t kv_off = (static_cast<size_t>(off_in_pg) * num_kv_heads + kvh) * kD;
+        const uint4* k4 = reinterpret_cast<const uint4*>(k_pages[pg] + kv_off);
+        const uint4* v4 = reinterpret_cast<const uint4*>(v_pages[pg] + kv_off);
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          sk4[seg + u * 4] = k4[seg + u * 4];
+          sv4[seg + u * 4] = v4[seg + u * 4];
+        }
+      } else {
+        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          sk4[seg + u * 4] = z;
+          sv4[seg + u * 4] = z;
+        }
+      }
+    }
+    __syncthreads();
+
+    // 3. Tensor Core QK^T: S[16, 32] = Q[16, 128] x K[32, 128]^T
+    // Warp 0 computes cols [0..15], Warp 1 computes cols [16..31]
+    if (wid < 2) {
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> s_frag;
+      wmma::fill_fragment(s_frag, 0.0f);
+      const int c_off = wid * 16;
+      #pragma unroll
+      for (int d = 0; d < kD; d += 16) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_frag;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_frag;
+        wmma::load_matrix_sync(a_frag, &smem_q[0][d], kStride);
+        wmma::load_matrix_sync(b_frag, &smem_k[c_off][d], kStride);
+        wmma::mma_sync(s_frag, a_frag, b_frag, s_frag);
+      }
+      wmma::store_matrix_sync(&smem_s[0][c_off], s_frag, kBc, wmma::mem_row_major);
+    }
+    __syncthreads();
+
+    // 4. Online softmax across all 4 warps (each warp handles 4 query rows, 32 lanes = 32 keys)
+    #pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const int r = wid * 4 + u;
+      const int qi = q_block + r;
+      if (qi >= q_len) {
+        smem_p[r][lane] = __float2half_rn(0.0f);
+        if (lane == 0) smem_rescale[r] = 1.0f;
+        continue;
+      }
+      const int q_pos = (kv_len - q_len) + qi;
+      const int q_j_end = causal ? q_pos : (kv_len - 1);
+      const int q_j_start = (sliding_window > 0 && q_j_end - sliding_window + 1 > 0)
+                                ? (q_j_end - sliding_window + 1)
+                                : 0;
+      const int j = j_base + lane;
+      float s = -FLT_MAX;
+      if (lane < tile_len && j >= q_j_start && j <= q_j_end) {
+        s = smem_s[r][lane] * scale;
+        if (rel_logits) {
+          const int rel_dist = q_pos - j;
+          if (rel_dist >= 0 && rel_dist < rel_max) {
+            s += rel_logits[(static_cast<size_t>(h) * q_len + qi) * rel_max + rel_dist];
+          }
+        }
+      }
+      float tmax = s;
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, tmax, off);
+        if (ov > tmax) tmax = ov;
+      }
+      const float old_max = smem_max[r];
+      const float old_sum = smem_sum[r];
+      if (tmax == -FLT_MAX) {
+        smem_p[r][lane] = __float2half_rn(0.0f);
+        if (lane == 0) smem_rescale[r] = 1.0f;
+      } else {
+        const float new_max = (tmax > old_max) ? tmax : old_max;
+        const float rescale = (old_sum > 0.0f) ? __expf(old_max - new_max) : 0.0f;
+        const float p = (s > -FLT_MAX * 0.5f) ? __expf(s - new_max) : 0.0f;
+        float tsum = p;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          tsum += __shfl_xor_sync(0xFFFFFFFFu, tsum, off);
+        }
+        smem_p[r][lane] = __float2half_rn(p);
+        if (lane == 0) {
+          smem_max[r] = new_max;
+          smem_sum[r] = old_sum * rescale + tsum;
+          smem_rescale[r] = rescale;
+        }
+      }
+    }
+    __syncthreads();
+
+    // 5. Tensor Core PV: O[16, 128] = rescale * O[16, 128] + P[16, 32] x V[32, 128]
+    // Each of the 4 warps computes 2 of the 8 output 16x16 tiles along head_dim=128
+    #pragma unroll
+    for (int t = 0; t < 2; ++t) {
+      const int d = (wid * 2 + t) * 16;
+      wmma::fragment<wmma::accumulator, 16, 16, 16, float> pv_frag;
+      wmma::fill_fragment(pv_frag, 0.0f);
+      #pragma unroll
+      for (int k_off = 0; k_off < kBc; k_off += 16) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> p_frag;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> v_frag;
+        wmma::load_matrix_sync(p_frag, &smem_p[0][k_off], kBc);
+        wmma::load_matrix_sync(v_frag, &smem_v[k_off][d], kStride);
+        wmma::mma_sync(pv_frag, p_frag, v_frag, pv_frag);
+      }
+      wmma::store_matrix_sync(&smem_pv[wid][0][0], pv_frag, 16, wmma::mem_row_major);
+      __syncwarp();
+      #pragma unroll
+      for (int idx = lane; idx < 256; idx += 32) {
+        const int r = idx >> 4;
+        const int c = idx & 15;
+        smem_o[r][d + c] = smem_o[r][d + c] * smem_rescale[r] + smem_pv[wid][r][c];
+      }
+    }
+    __syncthreads();
+  }
+
+  // 6. Normalize and write O[16, 128] to global memory
+  {
+    const int r = tid >> 3;    // [0..15]
+    const int seg = tid & 7;   // [0..7]
+    const int qi = q_block + r;
+    if (qi < q_len) {
+      __half* o_vec = out + (static_cast<size_t>(qi) * num_q_heads + h) * kD;
+      const float inv_sum = (smem_sum[r] > 0.0f) ? (1.0f / smem_sum[r]) : 0.0f;
+      for (int d = seg; d < kD; d += 8) {
+        o_vec[d] = __float2half_rn(smem_o[r][d] * inv_sum);
+      }
+    }
+  }
+#endif
+}
+
 __device__ __forceinline__ float unpack_nbits(const uint8_t* packed, int idx, int bits) {
   int bit_pos = idx * bits;
   int byte_idx = bit_pos >> 3;
@@ -797,6 +1030,20 @@ void launch_rel_sink_attn_paged(const void* q,
                                 bool is_bf16, cudaStream_t stream, int sliding_window,
                                 bool causal) {
   if (q_len <= 0 || kv_len <= 0 || page_tokens <= 0) return;
+  // Turing+ FP16 Tensor Core (WMMA) FlashAttention-2 prefill for head_dim == 128
+  if (!is_bf16 && q_len >= 16 && head_dim == 128) {
+    dim3 grid((q_len + 15) / 16, num_q_heads);
+    rel_sink_attn_paged_prefill_wmma_f16_kernel<<<grid, 128, 0, stream>>>(
+        static_cast<const __half*>(q),
+        reinterpret_cast<const __half* const*>(k_pages),
+        reinterpret_cast<const __half* const*>(v_pages),
+        page_tokens,
+        static_cast<const float*>(rel_logits),
+        static_cast<const float*>(sink),
+        static_cast<__half*>(out),
+        num_q_heads, num_kv_heads, q_len, kv_len, rel_max, scale, sliding_window, causal);
+    return;
+  }
   // Split-Q shared-memory tiled FlashAttention-2 prefill (16 queries/block sharing 32-key tiles)
   if (q_len >= 16 && head_dim <= 128) {
     dim3 grid((q_len + 15) / 16, num_q_heads);

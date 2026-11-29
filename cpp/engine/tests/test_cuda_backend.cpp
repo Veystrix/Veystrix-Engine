@@ -824,13 +824,16 @@ void test_generic_model_e2e_gpu() {
   }
 
   GenericModelCuda model;
+  std::cout << "[INFO] e2e: open...\n";
   model.open(dir.string(), "{\"kv\":\"bf16\",\"digests\":true}");
 
   auto s1 = model.create_session();
   uint32_t prompt[3] = {1, 2, 3};
+  std::cout << "[INFO] e2e: prefill...\n";
   model.prefill(*s1, prompt, 3, false);
   assert(s1->tokens == 3);
 
+  std::cout << "[INFO] e2e: step...\n";
   uint32_t t0 = model.step(*s1, "{\"temperature\":0.0}");
   std::string digest0 = s1->last_logit_digest;
   assert(t0 < static_cast<uint32_t>(V));
@@ -849,6 +852,7 @@ void test_generic_model_e2e_gpu() {
   assert(s2->last_logit_digest == digest0);
 
   // VXKV2 snapshot save/restore + truncate check
+  std::cout << "[INFO] e2e: snapshot...\n";
   const fs::path snap_dir = dir / "snap";
   model.save_snapshot(*s1, snap_dir.string());
   auto s3 = model.create_session();
@@ -866,6 +870,7 @@ void test_generic_model_e2e_gpu() {
 }  // namespace
 
 int main() {
+  std::cout << std::unitbuf;
   test_vram_slab_dry_run();
   test_expert_cache_cpu_q4();
 
@@ -880,7 +885,7 @@ int main() {
   test_layer_graph_capture_gpu(ctx);
   ctx.shutdown();
 
-  test_capi_dlopen();
   test_generic_model_e2e_gpu();
+  test_capi_dlopen();
   return 0;
 }

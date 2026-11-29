@@ -1,6 +1,7 @@
 #include "cuda/cuda_context.hpp"
 #include "cuda/dspark_cuda.hpp"
 #include "cuda/expert_cache.hpp"
+#include "cuda/generic_model_cuda.hpp"
 #include "cuda/kernels/kernels.hpp"
 #include "cuda/kv_store_cuda.hpp"
 #include "cuda/layer_graph.hpp"
@@ -17,8 +18,11 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
+#include <sstream>
 #include <vector>
 
 using namespace veystrix::engine::cuda;
@@ -699,6 +703,166 @@ void test_capi_dlopen() {
   std::cout << "[PASS] test_capi_dlopen (ABI v2 + fake lifecycle)\n";
 }
 
+void test_generic_model_e2e_gpu() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "vx_cuda_e2e_test";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+
+  // Build a real 2-layer safetensors checkpoint: layer 0 = dense SwiGLU, layer 1 = 4-expert Q4 MoE.
+  // On 2x T4 Kaggle, layer 0 runs on cuda:0 and layer 1 runs on cuda:1 (multi-GPU layer split).
+  const int V = 32, H = 64, I = 64, E = 4;
+  struct Entry {
+    std::string name, dtype;
+    std::vector<int64_t> shape;
+    std::vector<uint8_t> bytes;
+  };
+  std::vector<Entry> entries;
+
+  auto add_bf16 = [&](const std::string& name, std::vector<int64_t> shape, float scale, int seed) {
+    int64_t n = 1;
+    for (auto d : shape) n *= d;
+    std::vector<float> fv(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) fv[static_cast<size_t>(i)] = scale * std::sin(0.11f * (i + seed));
+    auto bv = f32_to_bf16(fv);
+    std::vector<uint8_t> raw(bv.size() * 2);
+    std::memcpy(raw.data(), bv.data(), raw.size());
+    entries.push_back({name, "BF16", std::move(shape), std::move(raw)});
+  };
+  auto add_ones_bf16 = [&](const std::string& name, int64_t n) {
+    std::vector<float> fv(static_cast<size_t>(n), 1.0f);
+    auto bv = f32_to_bf16(fv);
+    std::vector<uint8_t> raw(bv.size() * 2);
+    std::memcpy(raw.data(), bv.data(), raw.size());
+    entries.push_back({name, "BF16", {n}, std::move(raw)});
+  };
+  auto add_q4 = [&](const std::string& pfx, int out_f, int in_f, int seed) {
+    int words = in_f / 8;
+    std::vector<uint32_t> w(static_cast<size_t>(out_f * words));
+    for (size_t i = 0; i < w.size(); ++i) w[i] = 0x12345678u ^ static_cast<uint32_t>((i + seed) * 2654435761u);
+    std::vector<uint8_t> wb(w.size() * 4);
+    std::memcpy(wb.data(), w.data(), wb.size());
+    entries.push_back({pfx + ".weight", "U32", {out_f, words}, std::move(wb)});
+    add_bf16(pfx + ".scales", {out_f, in_f / 64}, 0.02f, seed + 17);
+    add_bf16(pfx + ".biases", {out_f, in_f / 64}, -0.05f, seed + 31);
+  };
+
+  add_bf16("model.embed_tokens.weight", {V, H}, 0.3f, 1);
+  add_ones_bf16("model.norm.weight", H);
+  add_bf16("lm_head.weight", {V, H}, 0.25f, 3);
+
+  for (int l = 0; l < 2; ++l) {
+    std::string lp = "model.layers." + std::to_string(l) + ".";
+    add_ones_bf16(lp + "input_layernorm.weight", H);
+    add_ones_bf16(lp + "post_attention_layernorm.weight", H);
+    add_bf16(lp + "self_attn.q_proj.weight", {H, H}, 0.1f, l * 100 + 1);
+    add_bf16(lp + "self_attn.k_proj.weight", {H, H}, 0.1f, l * 100 + 2);
+    add_bf16(lp + "self_attn.v_proj.weight", {H, H}, 0.1f, l * 100 + 3);
+    add_bf16(lp + "self_attn.o_proj.weight", {H, H}, 0.1f, l * 100 + 4);
+    if (l == 0) {
+      add_bf16(lp + "mlp.gate_proj.weight", {I, H}, 0.1f, 10);
+      add_bf16(lp + "mlp.up_proj.weight", {I, H}, 0.1f, 11);
+      add_bf16(lp + "mlp.down_proj.weight", {H, I}, 0.1f, 12);
+    } else {
+      add_bf16(lp + "mlp.gate.weight", {E, H}, 0.2f, 20);
+      for (int e = 0; e < E; ++e) {
+        std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
+        add_q4(ep + "gate_proj", I, H, 100 + e * 10 + 1);
+        add_q4(ep + "up_proj", I, H, 100 + e * 10 + 2);
+        add_q4(ep + "down_proj", H, I, 100 + e * 10 + 3);
+      }
+    }
+  }
+
+  std::ostringstream hdr;
+  hdr << "{";
+  size_t off = 0;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (i > 0) hdr << ",";
+    hdr << "\"" << entries[i].name << "\":{\"dtype\":\"" << entries[i].dtype << "\",\"shape\":[";
+    for (size_t d = 0; d < entries[i].shape.size(); ++d) {
+      if (d > 0) hdr << ",";
+      hdr << entries[i].shape[d];
+    }
+    size_t end = off + entries[i].bytes.size();
+    hdr << "],\"data_offsets\":[" << off << "," << end << "]}";
+    off = end;
+  }
+  hdr << "}";
+  std::string hdr_str = hdr.str();
+  uint64_t hdr_len = static_cast<uint64_t>(hdr_str.size());
+  {
+    std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+    sf.write(reinterpret_cast<const char*>(&hdr_len), 8);
+    sf.write(hdr_str.data(), static_cast<std::streamsize>(hdr_str.size()));
+    for (const auto& e : entries) {
+      sf.write(reinterpret_cast<const char*>(e.bytes.data()), static_cast<std::streamsize>(e.bytes.size()));
+    }
+  }
+
+  {
+    std::ofstream rf(dir / "veystrix_recipe.json");
+    rf << "{\n"
+       << "  \"format\": \"veystrix-recipe/1\",\n"
+       << "  \"model_type\": \"synthetic_moe\",\n"
+       << "  \"hidden_size\": 64,\n"
+       << "  \"vocab_size\": 32,\n"
+       << "  \"rms_norm_eps\": 1e-6,\n"
+       << "  \"embed\": \"model.embed_tokens\",\n"
+       << "  \"final_norm\": \"model.norm\",\n"
+       << "  \"head\": \"lm_head\",\n"
+       << "  \"tie_word_embeddings\": false,\n"
+       << "  \"quantization\": {\"group_size\": 64, \"bits\": 4, \"mode\": \"affine\"},\n"
+       << "  \"layer_norms\": {\"input\": \"model.layers.{layer}.input_layernorm\", \"post\": \"model.layers.{layer}.post_attention_layernorm\"},\n"
+       << "  \"blocks\": {\n"
+       << "    \"attn\": {\"type\": \"attn.gated_gqa\", \"tensors\": \"model.layers.{layer}.self_attn.\", \"num_q_heads\": 2, \"num_kv_heads\": 2, \"head_dim\": 32, \"rotary_dim\": 32},\n"
+       << "    \"dense\": {\"type\": \"mlp.swiglu\", \"tensors\": \"model.layers.{layer}.mlp.\"},\n"
+       << "    \"moe\": {\"type\": \"moe.softmax_topk\", \"tensors\": \"model.layers.{layer}.mlp.\", \"num_experts\": 4, \"top_k\": 2, \"intermediate_size\": 64}\n"
+       << "  },\n"
+       << "  \"layers\": {\"count\": 2, \"pattern\": [{\"mixer\": \"attn\", \"mlp\": \"dense\"}, {\"mixer\": \"attn\", \"mlp\": \"moe\"}]}\n"
+       << "}\n";
+  }
+
+  GenericModelCuda model;
+  model.open(dir.string(), "{\"kv\":\"bf16\",\"digests\":true}");
+
+  auto s1 = model.create_session();
+  uint32_t prompt[3] = {1, 2, 3};
+  model.prefill(*s1, prompt, 3, false);
+  assert(s1->tokens == 3);
+
+  uint32_t t0 = model.step(*s1, "{\"temperature\":0.0}");
+  std::string digest0 = s1->last_logit_digest;
+  assert(t0 < static_cast<uint32_t>(V));
+  assert(digest0.size() == 64);
+
+  uint32_t t1 = model.step(*s1, "{\"temperature\":0.0}");
+  uint32_t t2 = model.step(*s1, "{\"temperature\":0.0}");
+  assert(t1 < static_cast<uint32_t>(V) && t2 < static_cast<uint32_t>(V));
+  assert(s1->tokens == 5);
+
+  // Determinism check on a fresh session
+  auto s2 = model.create_session();
+  model.prefill(*s2, prompt, 3, false);
+  uint32_t t0_check = model.step(*s2, "{\"temperature\":0.0}");
+  assert(t0_check == t0);
+  assert(s2->last_logit_digest == digest0);
+
+  // VXKV2 snapshot save/restore + truncate check
+  const fs::path snap_dir = dir / "snap";
+  model.save_snapshot(*s1, snap_dir.string());
+  auto s3 = model.create_session();
+  model.restore_snapshot(*s3, snap_dir.string());
+  assert(s3->tokens == s1->tokens);
+  assert(model.truncate(*s3, 3));
+  assert(s3->tokens == 3);
+
+  model.close();
+  fs::remove_all(dir);
+  std::cout << "[PASS] test_generic_model_e2e_gpu (2-layer dense+Q4-MoE, tokens="
+            << t0 << "," << t1 << "," << t2 << ", digest=" << digest0.substr(0, 12) << "...)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -717,5 +881,6 @@ int main() {
   ctx.shutdown();
 
   test_capi_dlopen();
+  test_generic_model_e2e_gpu();
   return 0;
 }

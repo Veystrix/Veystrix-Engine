@@ -22,6 +22,7 @@ namespace veystrix::engine::cuda {
 
 struct CudaSessionState {
   int64_t tokens = 0;
+  uint32_t last_token = 0;
   uint64_t rng_seed = 0;
   std::atomic<bool> cancelled{false};
   std::vector<std::unique_ptr<KVStoreCuda>> kv_layers;
@@ -38,10 +39,14 @@ struct CudaLayerDesc {
   TensorView input_norm;
   TensorView post_attn_norm;
   QLinearView q_proj, k_proj, v_proj, o_proj;
-  QLinearView gate_proj, up_proj, down_proj;  // dense MLP or shared expert
+  QLinearView gate_proj, up_proj, down_proj;  // dense MLP
+  bool has_shared_expert = false;
+  QLinearView shared_gate, shared_up, shared_down;
   QLinearView router;
   MoEConfig moe_cfg;
   AttnParams attn_params;
+  int rotary_dim = 0;
+  float rope_theta = 10000.0f;
 };
 
 // Recipe-driven CUDA Generic Model implementing IBackendOps.
@@ -94,7 +99,9 @@ class GenericModelCuda final : public IBackendOps {
  private:
   void forward_tokens(CudaSessionState& st, const uint32_t* tokens, int n);
   void forward_layer(int layer_idx, CudaSessionState& st, void* d_hidden,
-                     int seq_len, bool is_bf16, cudaStream_t stream);
+                     int seq_len, int pos_offset, bool is_bf16, cudaStream_t stream);
+  void copy_between_devices(int src_dev, const void* src_ptr, int dst_dev, void* dst_ptr,
+                            size_t bytes);
 
   CudaContext ctx_;
   std::vector<std::unique_ptr<VramSlab>> slabs_;

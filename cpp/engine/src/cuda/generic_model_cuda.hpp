@@ -24,7 +24,7 @@ struct CudaSessionState {
   int64_t tokens = 0;
   uint64_t rng_seed = 0;
   std::atomic<bool> cancelled{false};
-  std::vector<KVStoreCuda> kv_layers;
+  std::vector<std::unique_ptr<KVStoreCuda>> kv_layers;
   DSparkStateCuda dspark;
   std::string last_logit_digest;
   std::vector<float> last_logits_f32;

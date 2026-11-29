@@ -146,15 +146,16 @@ void GenericModelCuda::close() {
 
 std::unique_ptr<CudaSessionState> GenericModelCuda::create_session() {
   auto st = std::make_unique<CudaSessionState>();
-  st->kv_layers.resize(static_cast<size_t>(num_layers_));
+  st->kv_layers.reserve(static_cast<size_t>(num_layers_));
   KVPolicyCuda pol = KVPolicyCuda::from_mode(kv_mode_);
   for (int l = 0; l < num_layers_; ++l) {
     const auto& ld = layers_[static_cast<size_t>(l)];
     int n_kvh = std::max(1, ld.attn_params.num_kv_heads);
     int hd = std::max(1, ld.attn_params.head_dim);
-    st->kv_layers[static_cast<size_t>(l)].init(
-        &ctx_, slabs_[static_cast<size_t>(ld.device_idx)].get(),
-        ld.device_idx, n_kvh, hd, pol);
+    auto kv = std::make_unique<KVStoreCuda>();
+    kv->init(&ctx_, slabs_[static_cast<size_t>(ld.device_idx)].get(),
+             ld.device_idx, n_kvh, hd, pol);
+    st->kv_layers.push_back(std::move(kv));
   }
   dspark_.reset(st->dspark);
   return st;
@@ -303,7 +304,7 @@ void GenericModelCuda::forward_tokens(CudaSessionState& st, const uint32_t* toke
 
 void GenericModelCuda::prefill(CudaSessionState& st, const uint32_t* tokens, int n, bool append) {
   if (!append) {
-    for (auto& kv : st.kv_layers) kv.reset();
+    for (auto& kv : st.kv_layers) kv->reset();
     dspark_.reset(st.dspark);
     st.tokens = 0;
   }
@@ -351,7 +352,7 @@ void GenericModelCuda::save_snapshot(const CudaSessionState& st, const std::stri
   std::vector<generic::HostTensor> tensors;
   for (size_t l = 0; l < st.kv_layers.size(); ++l) {
     const auto& dev = ctx_.device(layers_[l].device_idx);
-    auto lt = st.kv_layers[l].save("l" + std::to_string(l), dev.d2h_stream);
+    auto lt = st.kv_layers[l]->save("l" + std::to_string(l), dev.d2h_stream);
     tensors.insert(tensors.end(), std::make_move_iterator(lt.begin()), std::make_move_iterator(lt.end()));
   }
   auto dt = dspark_.save(st.dspark);
@@ -370,7 +371,7 @@ void GenericModelCuda::restore_snapshot(CudaSessionState& st, const std::string&
   st.tokens = tok;
   for (size_t l = 0; l < st.kv_layers.size(); ++l) {
     const auto& dev = ctx_.device(layers_[l].device_idx);
-    st.kv_layers[l].load("l" + std::to_string(l), tensors, tok, dev.h2d_stream);
+    st.kv_layers[l]->load("l" + std::to_string(l), tensors, tok, dev.h2d_stream);
   }
   dspark_.load(st.dspark, tensors);
 }
@@ -378,7 +379,7 @@ void GenericModelCuda::restore_snapshot(CudaSessionState& st, const std::string&
 bool GenericModelCuda::truncate(CudaSessionState& st, uint32_t target_tokens) {
   if (static_cast<int64_t>(target_tokens) > st.tokens) return false;
   for (auto& kv : st.kv_layers) {
-    if (!kv.truncate(target_tokens)) return false;
+    if (!kv->truncate(target_tokens)) return false;
   }
   dspark_.truncate(st.dspark, target_tokens);
   st.tokens = target_tokens;

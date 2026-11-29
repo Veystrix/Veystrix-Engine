@@ -73,12 +73,14 @@ __global__ void q4_gemv_kernel(const uint32_t* __restrict__ w_packed,
   }
 }
 
+// Branchless IEEE-754 FP4 E2M1 -> FP32 decode (zero LUT / zero local-mem spills on sm_75+).
 __device__ __forceinline__ float decode_fp4_e2m1(uint8_t code) {
-  static constexpr float kLut[16] = {
-      0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
-  };
-  return kLut[code & 0xFu];
+  const uint32_t c = code & 0xFu;
+  const uint32_t e = (c >> 1) & 3u;
+  const uint32_t m = c & 1u;
+  const float mag = (e == 0u) ? (m ? 0.5f : 0.0f)
+                              : __uint_as_float(((e + 126u) << 23) | (m << 22));
+  return (c & 8u) ? -mag : mag;
 }
 
 // Fast bit-exact FP8 E4M3FN -> FP32 (no ldexpf software call).
@@ -645,7 +647,7 @@ __global__ void fused_moe_w13_swiglu_nvfp4_kernel(
     const int* __restrict__ topk_ids,
     const T* __restrict__ x, T* __restrict__ act_out,
     int hidden_size, int inter_size,
-    float gate_softcap, float up_softcap, float w13_scale,
+    float gate_softcap, float up_softcap,
     int ep_world, int ep_rank) {
   const int k = blockIdx.y;
   const int i = blockIdx.x * blockDim.y + threadIdx.y;
@@ -707,8 +709,8 @@ __global__ void fused_moe_w13_swiglu_nvfp4_kernel(
     acc_u += __shfl_down_sync(0xFFFFFFFFu, acc_u, off);
   }
   if (lane == 0) {
-    const float gv = acc_g * w13_scale;
-    const float uv = acc_u * w13_scale;
+    const float gv = acc_g * ep.w13_scale;
+    const float uv = acc_u * ep.w13_scale;
     const float sig = 1.0f / (1.0f + expf(-gv));
     const float g_cap = (gate_softcap > 0.0f) ? (gate_softcap * tanhf(gv / gate_softcap)) : gv;
     const float u_cap = (up_softcap > 0.0f) ? (up_softcap * tanhf(uv / up_softcap)) : uv;
@@ -723,7 +725,7 @@ __global__ void fused_moe_w13_swiglu_q4_kernel(
     const int* __restrict__ topk_ids,
     const T* __restrict__ x, T* __restrict__ act_out,
     int hidden_size, int inter_size, int group_size,
-    float gate_softcap, float up_softcap, float w13_scale,
+    float gate_softcap, float up_softcap,
     int ep_world, int ep_rank) {
   const int k = blockIdx.y;
   const int i = blockIdx.x * blockDim.y + threadIdx.y;
@@ -784,8 +786,8 @@ __global__ void fused_moe_w13_swiglu_q4_kernel(
     acc_u += __shfl_down_sync(0xFFFFFFFFu, acc_u, off);
   }
   if (lane == 0) {
-    const float gv = acc_g * w13_scale;
-    const float uv = acc_u * w13_scale;
+    const float gv = acc_g * ep.w13_scale;
+    const float uv = acc_u * ep.w13_scale;
     const float sig = 1.0f / (1.0f + expf(-gv));
     const float g_cap = (gate_softcap > 0.0f) ? (gate_softcap * tanhf(gv / gate_softcap)) : gv;
     const float u_cap = (up_softcap > 0.0f) ? (up_softcap * tanhf(uv / up_softcap)) : uv;
@@ -799,7 +801,7 @@ __global__ void fused_moe_w2_accum_nvfp4_kernel(
     const ResidentExpertPtrs* __restrict__ experts, int num_experts,
     const int* __restrict__ topk_ids, const float* __restrict__ topk_wts, int top_k,
     const T* __restrict__ act_in, T* __restrict__ out_16, float* __restrict__ out_f32,
-    int hidden_size, int inter_size, float w2_scale,
+    int hidden_size, int inter_size,
     int ep_world, int ep_rank) {
   const int row = blockIdx.x * blockDim.y + threadIdx.y;
   if (row >= hidden_size) return;
@@ -841,7 +843,7 @@ __global__ void fused_moe_w2_accum_nvfp4_kernel(
       }
       acc += gdot * sc;
     }
-    total_acc += acc * (topk_wts[k] * w2_scale);
+    total_acc += acc * (topk_wts[k] * ep.w2_scale);
   }
 
   #pragma unroll
@@ -863,7 +865,7 @@ __global__ void fused_moe_w2_accum_q4_kernel(
     const ResidentExpertPtrs* __restrict__ experts, int num_experts,
     const int* __restrict__ topk_ids, const float* __restrict__ topk_wts, int top_k,
     const T* __restrict__ act_in, T* __restrict__ out_16, float* __restrict__ out_f32,
-    int hidden_size, int inter_size, int group_size, float w2_scale,
+    int hidden_size, int inter_size, int group_size,
     int ep_world, int ep_rank) {
   const int row = blockIdx.x * blockDim.y + threadIdx.y;
   if (row >= hidden_size) return;
@@ -903,7 +905,7 @@ __global__ void fused_moe_w2_accum_q4_kernel(
       }
       acc += dq * sc + sum_a * bz;
     }
-    total_acc += acc * (topk_wts[k] * w2_scale);
+    total_acc += acc * (topk_wts[k] * ep.w2_scale);
   }
 
   #pragma unroll
@@ -928,7 +930,6 @@ void launch_fused_moe_1tok(const ResidentExpertPtrs* d_experts, int num_experts,
                            int hidden_size, int inter_size,
                            bool is_nvfp4, int group_size,
                            float gate_softcap, float up_softcap,
-                           float w13_global_scale, float w2_global_scale,
                            int ep_world, int ep_rank,
                            bool is_bf16, cudaStream_t stream) {
   if (top_k <= 0 || hidden_size <= 0 || inter_size <= 0) return;
@@ -941,40 +942,40 @@ void launch_fused_moe_1tok(const ResidentExpertPtrs* d_experts, int num_experts,
       fused_moe_w13_swiglu_nvfp4_kernel<__nv_bfloat16><<<grid_w13, block, 0, stream>>>(
           d_experts, num_experts, d_topk_ids,
           static_cast<const __nv_bfloat16*>(d_x), static_cast<__nv_bfloat16*>(d_act_scratch),
-          hidden_size, inter_size, gate_softcap, up_softcap, w13_global_scale, ep_world, ep_rank);
+          hidden_size, inter_size, gate_softcap, up_softcap, ep_world, ep_rank);
       fused_moe_w2_accum_nvfp4_kernel<__nv_bfloat16><<<grid_w2, block, 0, stream>>>(
           d_experts, num_experts, d_topk_ids, d_topk_wts, top_k,
           static_cast<const __nv_bfloat16*>(d_act_scratch), static_cast<__nv_bfloat16*>(out_16), out_f32,
-          hidden_size, inter_size, w2_global_scale, ep_world, ep_rank);
+          hidden_size, inter_size, ep_world, ep_rank);
     } else {
       fused_moe_w13_swiglu_nvfp4_kernel<__half><<<grid_w13, block, 0, stream>>>(
           d_experts, num_experts, d_topk_ids,
           static_cast<const __half*>(d_x), static_cast<__half*>(d_act_scratch),
-          hidden_size, inter_size, gate_softcap, up_softcap, w13_global_scale, ep_world, ep_rank);
+          hidden_size, inter_size, gate_softcap, up_softcap, ep_world, ep_rank);
       fused_moe_w2_accum_nvfp4_kernel<__half><<<grid_w2, block, 0, stream>>>(
           d_experts, num_experts, d_topk_ids, d_topk_wts, top_k,
           static_cast<const __half*>(d_act_scratch), static_cast<__half*>(out_16), out_f32,
-          hidden_size, inter_size, w2_global_scale, ep_world, ep_rank);
+          hidden_size, inter_size, ep_world, ep_rank);
     }
   } else {
     if (is_bf16) {
       fused_moe_w13_swiglu_q4_kernel<__nv_bfloat16><<<grid_w13, block, 0, stream>>>(
           d_experts, num_experts, d_topk_ids,
           static_cast<const __nv_bfloat16*>(d_x), static_cast<__nv_bfloat16*>(d_act_scratch),
-          hidden_size, inter_size, group_size, gate_softcap, up_softcap, w13_global_scale, ep_world, ep_rank);
+          hidden_size, inter_size, group_size, gate_softcap, up_softcap, ep_world, ep_rank);
       fused_moe_w2_accum_q4_kernel<__nv_bfloat16><<<grid_w2, block, 0, stream>>>(
           d_experts, num_experts, d_topk_ids, d_topk_wts, top_k,
           static_cast<const __nv_bfloat16*>(d_act_scratch), static_cast<__nv_bfloat16*>(out_16), out_f32,
-          hidden_size, inter_size, group_size, w2_global_scale, ep_world, ep_rank);
+          hidden_size, inter_size, group_size, ep_world, ep_rank);
     } else {
       fused_moe_w13_swiglu_q4_kernel<__half><<<grid_w13, block, 0, stream>>>(
           d_experts, num_experts, d_topk_ids,
           static_cast<const __half*>(d_x), static_cast<__half*>(d_act_scratch),
-          hidden_size, inter_size, group_size, gate_softcap, up_softcap, w13_global_scale, ep_world, ep_rank);
+          hidden_size, inter_size, group_size, gate_softcap, up_softcap, ep_world, ep_rank);
       fused_moe_w2_accum_q4_kernel<__half><<<grid_w2, block, 0, stream>>>(
           d_experts, num_experts, d_topk_ids, d_topk_wts, top_k,
           static_cast<const __half*>(d_act_scratch), static_cast<__half*>(out_16), out_f32,
-          hidden_size, inter_size, group_size, w2_global_scale, ep_world, ep_rank);
+          hidden_size, inter_size, group_size, ep_world, ep_rank);
     }
   }
 }

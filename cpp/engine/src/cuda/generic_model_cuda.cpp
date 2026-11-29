@@ -1028,6 +1028,8 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
       dst.down_w = base + r.slot->down_w_off;
       dst.down_s = base + r.slot->down_s_off;
       dst.down_b = r.slot->has_down_b ? (base + r.slot->down_b_off) : nullptr;
+      dst.w13_scale = hw->w13_global_scale;
+      dst.w2_scale = hw->w2_global_scale;
     }
 
     if (all_ok && meta_set) {
@@ -1653,7 +1655,6 @@ void GenericModelCuda::moe_hybrid_forward(int layer_idx, const TensorView& x,
               E, d_ids, d_wts, K, x.data, d_act, out.data, nullptr,
               H, I, ld.fused_moe_nvfp4, ld.fused_moe_group_size,
               ld.moe_gate_softcap, ld.moe_up_softcap,
-              ld.fused_moe_w13_scale, ld.fused_moe_w2_scale,
               /*ep_world=*/1, /*ep_rank=*/0, is_bf16, dev.compute_stream);
           return;
         }
@@ -1693,7 +1694,6 @@ void GenericModelCuda::moe_hybrid_forward(int layer_idx, const TensorView& x,
               E, d_ids_g, d_wts_g, K, d_xg, d_act_g, nullptr, d_og,
               H, I, ld.fused_moe_nvfp4, ld.fused_moe_group_size,
               ld.moe_gate_softcap, ld.moe_up_softcap,
-              ld.fused_moe_w13_scale, ld.fused_moe_w2_scale,
               /*ep_world=*/ngpu, /*ep_rank=*/g, g_bf16, dev_g.compute_stream);
         }
 
@@ -2272,21 +2272,11 @@ void GenericModelCuda::forward_inkling_mixer(int layer_idx, int visit_idx, CudaS
                                   ld.attn_params.scale, is_bf16, stream,
                                   ld.attn_params.sliding_window);
   } else {
-    const size_t npg = kv.pages().size();
-    std::vector<const void*> h_k_ptrs(npg), h_v_ptrs(npg);
-    for (size_t p = 0; p < npg; ++p) {
-      h_k_ptrs[p] = kv.pages()[p].d_k;
-      h_v_ptrs[p] = kv.pages()[p].d_v;
-    }
-    const size_t ptr_bytes = npg * sizeof(const void*);
-    void* d_kp_tbl = scr.ensure(scr.d_kv_k_ptrs, scr.kv_k_ptrs_bytes, ptr_bytes);
-    void* d_vp_tbl = scr.ensure(scr.d_kv_v_ptrs, scr.kv_v_ptrs_bytes, ptr_bytes);
-    VX_CUDA_CHECK(cudaMemcpyAsync(d_kp_tbl, h_k_ptrs.data(), ptr_bytes, cudaMemcpyHostToDevice, stream));
-    VX_CUDA_CHECK(cudaMemcpyAsync(d_vp_tbl, h_v_ptrs.data(), ptr_bytes, cudaMemcpyHostToDevice, stream));
+    const void* const* d_kp_tbl = nullptr;
+    const void* const* d_vp_tbl = nullptr;
+    kv.get_device_page_ptrs(stream, &d_kp_tbl, &d_vp_tbl);
     kernels::launch_rel_sink_attn_paged(
-        d_q,
-        static_cast<const void* const*>(d_kp_tbl),
-        static_cast<const void* const*>(d_vp_tbl),
+        d_q, d_kp_tbl, d_vp_tbl,
         kv.policy().page_tokens,
         ld.rel_proj_f32.data ? d_rel_logits_f32 : nullptr,
         d_sink_f32, d_attn,

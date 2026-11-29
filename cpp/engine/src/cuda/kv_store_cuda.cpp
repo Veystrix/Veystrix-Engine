@@ -71,10 +71,58 @@ void KVStoreCuda::free_page(KVPageCuda& p) {
   p.d_k = p.d_v = p.d_k_scales = p.d_k_zeros = p.d_v_scales = p.d_v_zeros = nullptr;
 }
 
+void KVStoreCuda::free_ptr_tables() {
+  if (slab_) {
+    if (d_k_ptrs_) slab_->free(SlabRegion::KvPool, d_k_ptrs_, ptrs_cap_);
+    if (d_v_ptrs_) slab_->free(SlabRegion::KvPool, d_v_ptrs_, ptrs_cap_);
+  }
+  d_k_ptrs_ = nullptr;
+  d_v_ptrs_ = nullptr;
+  ptrs_cap_ = 0;
+  ptrs_dirty_ = true;
+}
+
 void KVStoreCuda::reset() {
   for (auto& p : pages_) free_page(p);
   pages_.clear();
+  free_ptr_tables();
   n_ = 0;
+}
+
+void KVStoreCuda::get_device_page_ptrs(cudaStream_t stream,
+                                       const void* const** out_k,
+                                       const void* const** out_v) {
+  const size_t npg = pages_.size();
+  if (npg == 0) {
+    *out_k = nullptr;
+    *out_v = nullptr;
+    return;
+  }
+  const size_t need = npg * sizeof(const void*);
+  if (ptrs_dirty_ || !d_k_ptrs_ || !d_v_ptrs_ || ptrs_cap_ < need) {
+    if (ptrs_cap_ < need || !d_k_ptrs_ || !d_v_ptrs_) {
+      free_ptr_tables();
+      const size_t alloc_sz = std::max<size_t>(need, 64 * sizeof(const void*));
+      d_k_ptrs_ = slab_->alloc(SlabRegion::KvPool, alloc_sz);
+      d_v_ptrs_ = slab_->alloc(SlabRegion::KvPool, alloc_sz);
+      if (!d_k_ptrs_ || !d_v_ptrs_) {
+        free_ptr_tables();
+        throw std::runtime_error("KVStoreCuda: VRAM slab exhausted allocating page pointer table");
+      }
+      ptrs_cap_ = alloc_sz;
+    }
+    std::vector<const void*> hk(npg), hv(npg);
+    for (size_t i = 0; i < npg; ++i) {
+      hk[i] = pages_[i].d_k;
+      hv[i] = pages_[i].d_v;
+    }
+    VX_CUDA_CHECK(cudaMemcpyAsync(d_k_ptrs_, hk.data(), need, cudaMemcpyHostToDevice, stream));
+    VX_CUDA_CHECK(cudaMemcpyAsync(d_v_ptrs_, hv.data(), need, cudaMemcpyHostToDevice, stream));
+    VX_CUDA_CHECK(cudaStreamSynchronize(stream));
+    ptrs_dirty_ = false;
+  }
+  *out_k = static_cast<const void* const*>(d_k_ptrs_);
+  *out_v = static_cast<const void* const*>(d_v_ptrs_);
 }
 
 KVPageCuda& KVStoreCuda::ensure_tail_page(int bits_k, int bits_v) {
@@ -116,6 +164,7 @@ KVPageCuda& KVStoreCuda::ensure_tail_page(int bits_k, int bits_v) {
     page.k_max.assign(sum_elems, -std::numeric_limits<float>::infinity());
   }
   pages_.push_back(std::move(page));
+  ptrs_dirty_ = true;
   return pages_.back();
 }
 
@@ -206,6 +255,7 @@ bool KVStoreCuda::truncate(int64_t new_n) {
   while (!pages_.empty() && pages_.back().start_pos >= new_n) {
     free_page(pages_.back());
     pages_.pop_back();
+    ptrs_dirty_ = true;
   }
   if (!pages_.empty()) {
     pages_.back().len = static_cast<int>(new_n - pages_.back().start_pos);

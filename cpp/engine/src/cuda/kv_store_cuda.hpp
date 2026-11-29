@@ -82,9 +82,13 @@ class KVStoreCuda {
 
   const std::vector<KVPageCuda>& pages() const { return pages_; }
 
+  // Cached device-side page pointer tables (updated only when page count changes).
+  void get_device_page_ptrs(cudaStream_t stream, const void* const** out_k, const void* const** out_v);
+
  private:
   KVPageCuda& ensure_tail_page(int bits_k, int bits_v);
   void free_page(KVPageCuda& p);
+  void free_ptr_tables();
 
   CudaContext* ctx_ = nullptr;
   VramSlab* slab_ = nullptr;
@@ -94,6 +98,10 @@ class KVStoreCuda {
   KVPolicyCuda policy_;
   int64_t n_ = 0;
   std::vector<KVPageCuda> pages_;
+  void* d_k_ptrs_ = nullptr;
+  void* d_v_ptrs_ = nullptr;
+  size_t ptrs_cap_ = 0;
+  bool ptrs_dirty_ = true;
 };
 
 }  // namespace veystrix::engine::cuda

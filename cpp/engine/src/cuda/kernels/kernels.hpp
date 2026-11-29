@@ -179,6 +179,8 @@ struct ResidentExpertPtrs {
   const void* down_w = nullptr;
   const void* down_s = nullptr;
   const void* down_b = nullptr;
+  float w13_scale = 1.0f;
+  float w2_scale = 1.0f;
 };
 
 // Zero-sync GPU-side fused MoE 1-token decode for fused_w13 (NVFP4 g=16 or Affine Q4)
@@ -190,7 +192,6 @@ void launch_fused_moe_1tok(const ResidentExpertPtrs* d_experts, int num_experts,
                            int hidden_size, int inter_size,
                            bool is_nvfp4, int group_size,
                            float gate_softcap, float up_softcap,
-                           float w13_global_scale, float w2_global_scale,
                            int ep_world, int ep_rank,
                            bool is_bf16, cudaStream_t stream);
 

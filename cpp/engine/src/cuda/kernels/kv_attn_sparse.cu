@@ -22,9 +22,9 @@ template <> __device__ __forceinline__ __nv_bfloat16 from_f32<__nv_bfloat16>(flo
 // Inkling 2 Mini relative-position bias + zero-value sink attention:
 //   score(i, j, h) = q_i . k_j * scale + rel_logits[h, i, i - j] for 0 <= i - j < rel_max
 //   sink contributes exp(sink[h, i]) to softmax denominator with zero value.
-// Single-pass Flash-style online softmax with Q and output accumulators held in registers
-// (1 warp = 32 lanes; supports head_dim <= 256 in registers, with safe fallback above 256).
-template <typename T>
+// Multi-warp FlashDecoding online softmax with Q and output accumulators held in registers
+// (kNumWarps warps split kv_len and merge in shared memory; supports head_dim <= 256, with safe fallback above 256).
+template <typename T, int kNumWarps>
 __global__ void rel_sink_attn_kernel(const T* __restrict__ q,
                                      const T* __restrict__ k_cache,
                                      const T* __restrict__ v_cache,
@@ -51,7 +51,8 @@ __global__ void rel_sink_attn_kernel(const T* __restrict__ q,
   T* o_vec = out + (static_cast<size_t>(qi) * num_q_heads + h) * head_dim;
   const float* rel_row =
       rel_logits ? (rel_logits + (static_cast<size_t>(h) * q_len + qi) * rel_max) : nullptr;
-  const int lane = threadIdx.x;  // [0..31]
+  const int lane = threadIdx.x & 31;
+  const int wid = threadIdx.x >> 5;
 
   // Fast single-pass register path for head_dim <= 256 (covers 64, 128, 256).
   if (head_dim <= 256) {
@@ -66,10 +67,10 @@ __global__ void rel_sink_attn_kernel(const T* __restrict__ q,
       acc[r] = 0.0f;
     }
 
-    float max_score = sink ? sink[static_cast<size_t>(h) * q_len + qi] : -FLT_MAX;
-    float sum_exp = sink ? 1.0f : 0.0f;
+    float max_score = (wid == 0 && sink) ? sink[static_cast<size_t>(h) * q_len + qi] : -FLT_MAX;
+    float sum_exp = (wid == 0 && sink) ? 1.0f : 0.0f;
 
-    for (int j = j_start; j <= j_end; ++j) {
+    for (int j = j_start + wid; j <= j_end; j += kNumWarps) {
       const size_t kv_off = (static_cast<size_t>(j) * num_kv_heads + kvh) * head_dim;
       const T* k_vec = k_cache + kv_off;
       const T* v_vec = v_cache + kv_off;
@@ -123,20 +124,77 @@ __global__ void rel_sink_attn_kernel(const T* __restrict__ q,
       }
     }
 
-    const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
-    #pragma unroll
-    for (int r = 0; r < kMaxRegs; ++r) {
-      if (r < n_regs) {
-        int d = lane + r * 32;
-        if (d < head_dim) {
-          o_vec[d] = from_f32<T>(acc[r] * inv_sum);
+    if constexpr (kNumWarps == 1) {
+      const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+      #pragma unroll
+      for (int r = 0; r < kMaxRegs; ++r) {
+        if (r < n_regs) {
+          int d = lane + r * 32;
+          if (d < head_dim) {
+            o_vec[d] = from_f32<T>(acc[r] * inv_sum);
+          }
+        }
+      }
+    } else {
+      __shared__ float smem_max[kNumWarps];
+      __shared__ float smem_sum[kNumWarps];
+      __shared__ float smem_acc[kNumWarps][256];
+      if (lane == 0) {
+        smem_max[wid] = max_score;
+        smem_sum[wid] = sum_exp;
+      }
+      #pragma unroll
+      for (int r = 0; r < kMaxRegs; ++r) {
+        if (r < n_regs) {
+          int d = lane + r * 32;
+          if (d < head_dim) {
+            smem_acc[wid][d] = acc[r];
+          }
+        }
+      }
+      __syncthreads();
+
+      if (wid == 0) {
+        float g_max = -FLT_MAX;
+        #pragma unroll
+        for (int w = 0; w < kNumWarps; ++w) {
+          if (smem_sum[w] > 0.0f && smem_max[w] > g_max) {
+            g_max = smem_max[w];
+          }
+        }
+        float w_scale[kNumWarps];
+        float g_sum = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kNumWarps; ++w) {
+          if (smem_sum[w] > 0.0f) {
+            float sc = expf(smem_max[w] - g_max);
+            w_scale[w] = sc;
+            g_sum += smem_sum[w] * sc;
+          } else {
+            w_scale[w] = 0.0f;
+          }
+        }
+        const float inv_sum = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
+        #pragma unroll
+        for (int r = 0; r < kMaxRegs; ++r) {
+          if (r < n_regs) {
+            int d = lane + r * 32;
+            if (d < head_dim) {
+              float total = 0.0f;
+              #pragma unroll
+              for (int w = 0; w < kNumWarps; ++w) {
+                total += smem_acc[w][d] * w_scale[w];
+              }
+              o_vec[d] = from_f32<T>(total * inv_sum);
+            }
+          }
         }
       }
     }
     return;
   }
 
-  // Generic fallback for head_dim > 256.
+  // Generic fallback for head_dim > 256 (always launched with kNumWarps == 1).
   float max_score = sink ? sink[static_cast<size_t>(h) * q_len + qi] : -FLT_MAX;
   float sum_exp = sink ? 1.0f : 0.0f;
   for (int j = j_start; j <= j_end; ++j) {
@@ -182,7 +240,7 @@ __global__ void rel_sink_attn_kernel(const T* __restrict__ q,
 
 // Paged variant of rel_sink_attn_kernel: reads directly from KVStoreCuda page
 // pointers (each page holds `page_tokens` contiguous tokens) without k_cat/v_cat copies.
-template <typename T>
+template <typename T, int kNumWarps>
 __global__ void rel_sink_attn_paged_kernel(const T* __restrict__ q,
                                            const T* const* __restrict__ k_pages,
                                            const T* const* __restrict__ v_pages,
@@ -210,7 +268,8 @@ __global__ void rel_sink_attn_paged_kernel(const T* __restrict__ q,
   T* o_vec = out + (static_cast<size_t>(qi) * num_q_heads + h) * head_dim;
   const float* rel_row =
       rel_logits ? (rel_logits + (static_cast<size_t>(h) * q_len + qi) * rel_max) : nullptr;
-  const int lane = threadIdx.x;
+  const int lane = threadIdx.x & 31;
+  const int wid = threadIdx.x >> 5;
 
   if (head_dim <= 256) {
     constexpr int kMaxRegs = 8;
@@ -224,10 +283,10 @@ __global__ void rel_sink_attn_paged_kernel(const T* __restrict__ q,
       acc[r] = 0.0f;
     }
 
-    float max_score = sink ? sink[static_cast<size_t>(h) * q_len + qi] : -FLT_MAX;
-    float sum_exp = sink ? 1.0f : 0.0f;
+    float max_score = (wid == 0 && sink) ? sink[static_cast<size_t>(h) * q_len + qi] : -FLT_MAX;
+    float sum_exp = (wid == 0 && sink) ? 1.0f : 0.0f;
 
-    for (int j = j_start; j <= j_end; ++j) {
+    for (int j = j_start + wid; j <= j_end; j += kNumWarps) {
       const int pg = j / page_tokens;
       const int off_in_pg = j - pg * page_tokens;
       const size_t kv_off = (static_cast<size_t>(off_in_pg) * num_kv_heads + kvh) * head_dim;
@@ -283,20 +342,77 @@ __global__ void rel_sink_attn_paged_kernel(const T* __restrict__ q,
       }
     }
 
-    const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
-    #pragma unroll
-    for (int r = 0; r < kMaxRegs; ++r) {
-      if (r < n_regs) {
-        int d = lane + r * 32;
-        if (d < head_dim) {
-          o_vec[d] = from_f32<T>(acc[r] * inv_sum);
+    if constexpr (kNumWarps == 1) {
+      const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+      #pragma unroll
+      for (int r = 0; r < kMaxRegs; ++r) {
+        if (r < n_regs) {
+          int d = lane + r * 32;
+          if (d < head_dim) {
+            o_vec[d] = from_f32<T>(acc[r] * inv_sum);
+          }
+        }
+      }
+    } else {
+      __shared__ float smem_max[kNumWarps];
+      __shared__ float smem_sum[kNumWarps];
+      __shared__ float smem_acc[kNumWarps][256];
+      if (lane == 0) {
+        smem_max[wid] = max_score;
+        smem_sum[wid] = sum_exp;
+      }
+      #pragma unroll
+      for (int r = 0; r < kMaxRegs; ++r) {
+        if (r < n_regs) {
+          int d = lane + r * 32;
+          if (d < head_dim) {
+            smem_acc[wid][d] = acc[r];
+          }
+        }
+      }
+      __syncthreads();
+
+      if (wid == 0) {
+        float g_max = -FLT_MAX;
+        #pragma unroll
+        for (int w = 0; w < kNumWarps; ++w) {
+          if (smem_sum[w] > 0.0f && smem_max[w] > g_max) {
+            g_max = smem_max[w];
+          }
+        }
+        float w_scale[kNumWarps];
+        float g_sum = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kNumWarps; ++w) {
+          if (smem_sum[w] > 0.0f) {
+            float sc = expf(smem_max[w] - g_max);
+            w_scale[w] = sc;
+            g_sum += smem_sum[w] * sc;
+          } else {
+            w_scale[w] = 0.0f;
+          }
+        }
+        const float inv_sum = (g_sum > 0.0f) ? (1.0f / g_sum) : 0.0f;
+        #pragma unroll
+        for (int r = 0; r < kMaxRegs; ++r) {
+          if (r < n_regs) {
+            int d = lane + r * 32;
+            if (d < head_dim) {
+              float total = 0.0f;
+              #pragma unroll
+              for (int w = 0; w < kNumWarps; ++w) {
+                total += smem_acc[w][d] * w_scale[w];
+              }
+              o_vec[d] = from_f32<T>(total * inv_sum);
+            }
+          }
         }
       }
     }
     return;
   }
 
-  // Generic fallback for head_dim > 256.
+  // Generic fallback for head_dim > 256 (always launched with kNumWarps == 1).
   float max_score = sink ? sink[static_cast<size_t>(h) * q_len + qi] : -FLT_MAX;
   float sum_exp = sink ? 1.0f : 0.0f;
   for (int j = j_start; j <= j_end; ++j) {
@@ -433,27 +549,52 @@ void launch_rel_sink_attn(const void* q, const void* k_cache, const void* v_cach
                           bool causal) {
   if (q_len <= 0 || kv_len <= 0) return;
   dim3 grid(q_len, num_q_heads);
-  int threads = 32;
-  if (is_bf16) {
-    rel_sink_attn_kernel<<<grid, threads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(q),
-        static_cast<const __nv_bfloat16*>(k_cache),
-        static_cast<const __nv_bfloat16*>(v_cache),
-        static_cast<const float*>(rel_logits),
-        static_cast<const float*>(sink),
-        static_cast<__nv_bfloat16*>(out),
-        num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale, sliding_window,
-        causal);
+  const bool use_multiwarp = (head_dim <= 256 && kv_len > 32);
+  if (use_multiwarp) {
+    constexpr int kW = 8;
+    if (is_bf16) {
+      rel_sink_attn_kernel<__nv_bfloat16, kW><<<grid, kW * 32, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(q),
+          static_cast<const __nv_bfloat16*>(k_cache),
+          static_cast<const __nv_bfloat16*>(v_cache),
+          static_cast<const float*>(rel_logits),
+          static_cast<const float*>(sink),
+          static_cast<__nv_bfloat16*>(out),
+          num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale, sliding_window,
+          causal);
+    } else {
+      rel_sink_attn_kernel<__half, kW><<<grid, kW * 32, 0, stream>>>(
+          static_cast<const __half*>(q),
+          static_cast<const __half*>(k_cache),
+          static_cast<const __half*>(v_cache),
+          static_cast<const float*>(rel_logits),
+          static_cast<const float*>(sink),
+          static_cast<__half*>(out),
+          num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale, sliding_window,
+          causal);
+    }
   } else {
-    rel_sink_attn_kernel<<<grid, threads, 0, stream>>>(
-        static_cast<const __half*>(q),
-        static_cast<const __half*>(k_cache),
-        static_cast<const __half*>(v_cache),
-        static_cast<const float*>(rel_logits),
-        static_cast<const float*>(sink),
-        static_cast<__half*>(out),
-        num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale, sliding_window,
-        causal);
+    if (is_bf16) {
+      rel_sink_attn_kernel<__nv_bfloat16, 1><<<grid, 32, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(q),
+          static_cast<const __nv_bfloat16*>(k_cache),
+          static_cast<const __nv_bfloat16*>(v_cache),
+          static_cast<const float*>(rel_logits),
+          static_cast<const float*>(sink),
+          static_cast<__nv_bfloat16*>(out),
+          num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale, sliding_window,
+          causal);
+    } else {
+      rel_sink_attn_kernel<__half, 1><<<grid, 32, 0, stream>>>(
+          static_cast<const __half*>(q),
+          static_cast<const __half*>(k_cache),
+          static_cast<const __half*>(v_cache),
+          static_cast<const float*>(rel_logits),
+          static_cast<const float*>(sink),
+          static_cast<__half*>(out),
+          num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale, sliding_window,
+          causal);
+    }
   }
 }
 
@@ -467,29 +608,56 @@ void launch_rel_sink_attn_paged(const void* q,
                                 bool causal) {
   if (q_len <= 0 || kv_len <= 0 || page_tokens <= 0) return;
   dim3 grid(q_len, num_q_heads);
-  int threads = 32;
-  if (is_bf16) {
-    rel_sink_attn_paged_kernel<<<grid, threads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(q),
-        reinterpret_cast<const __nv_bfloat16* const*>(k_pages),
-        reinterpret_cast<const __nv_bfloat16* const*>(v_pages),
-        page_tokens,
-        static_cast<const float*>(rel_logits),
-        static_cast<const float*>(sink),
-        static_cast<__nv_bfloat16*>(out),
-        num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale, sliding_window,
-        causal);
+  const bool use_multiwarp = (head_dim <= 256 && kv_len > 32);
+  if (use_multiwarp) {
+    constexpr int kW = 8;
+    if (is_bf16) {
+      rel_sink_attn_paged_kernel<__nv_bfloat16, kW><<<grid, kW * 32, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(q),
+          reinterpret_cast<const __nv_bfloat16* const*>(k_pages),
+          reinterpret_cast<const __nv_bfloat16* const*>(v_pages),
+          page_tokens,
+          static_cast<const float*>(rel_logits),
+          static_cast<const float*>(sink),
+          static_cast<__nv_bfloat16*>(out),
+          num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale, sliding_window,
+          causal);
+    } else {
+      rel_sink_attn_paged_kernel<__half, kW><<<grid, kW * 32, 0, stream>>>(
+          static_cast<const __half*>(q),
+          reinterpret_cast<const __half* const*>(k_pages),
+          reinterpret_cast<const __half* const*>(v_pages),
+          page_tokens,
+          static_cast<const float*>(rel_logits),
+          static_cast<const float*>(sink),
+          static_cast<__half*>(out),
+          num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale, sliding_window,
+          causal);
+    }
   } else {
-    rel_sink_attn_paged_kernel<<<grid, threads, 0, stream>>>(
-        static_cast<const __half*>(q),
-        reinterpret_cast<const __half* const*>(k_pages),
-        reinterpret_cast<const __half* const*>(v_pages),
-        page_tokens,
-        static_cast<const float*>(rel_logits),
-        static_cast<const float*>(sink),
-        static_cast<__half*>(out),
-        num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale, sliding_window,
-        causal);
+    if (is_bf16) {
+      rel_sink_attn_paged_kernel<__nv_bfloat16, 1><<<grid, 32, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(q),
+          reinterpret_cast<const __nv_bfloat16* const*>(k_pages),
+          reinterpret_cast<const __nv_bfloat16* const*>(v_pages),
+          page_tokens,
+          static_cast<const float*>(rel_logits),
+          static_cast<const float*>(sink),
+          static_cast<__nv_bfloat16*>(out),
+          num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale, sliding_window,
+          causal);
+    } else {
+      rel_sink_attn_paged_kernel<__half, 1><<<grid, 32, 0, stream>>>(
+          static_cast<const __half*>(q),
+          reinterpret_cast<const __half* const*>(k_pages),
+          reinterpret_cast<const __half* const*>(v_pages),
+          page_tokens,
+          static_cast<const float*>(rel_logits),
+          static_cast<const float*>(sink),
+          static_cast<__half*>(out),
+          num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale, sliding_window,
+          causal);
+    }
   }
 }
 

@@ -19,6 +19,7 @@ __device__ __forceinline__ T from_f32(float v);
 template <> __device__ __forceinline__ __half from_f32<__half>(float v) { return __float2half_rn(v); }
 template <> __device__ __forceinline__ __nv_bfloat16 from_f32<__nv_bfloat16>(float v) { return __float2bfloat16_rn(v); }
 
+// Warp-per-token top-k softmax router (32 threads/token).
 template <typename T>
 __global__ void topk_softmax_kernel(const T* __restrict__ logits,
                                     int* __restrict__ topk_ids,
@@ -26,20 +27,99 @@ __global__ void topk_softmax_kernel(const T* __restrict__ logits,
                                     int num_tokens, int num_experts, int top_k,
                                     bool norm_topk, float scale) {
   const int tok = blockIdx.x;
-  if (tok >= num_tokens || threadIdx.x != 0) return;
-
+  if (tok >= num_tokens) return;
+  const int lane = threadIdx.x;
   const T* row = logits + static_cast<size_t>(tok) * num_experts;
+
+  constexpr int kMaxPerLane = 16;  // up to 512 experts in registers
+  if (num_experts <= kMaxPerLane * 32) {
+    float vals[kMaxPerLane];
+    int eids[kMaxPerLane];
+    int n_local = 0;
+    float local_max = -FLT_MAX;
+    for (int e = lane; e < num_experts; e += 32) {
+      float v = to_f32(row[e]);
+      vals[n_local] = v;
+      eids[n_local] = e;
+      if (v > local_max) local_max = v;
+      ++n_local;
+    }
+
+    float max_val = local_max;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      float other = __shfl_xor_sync(0xFFFFFFFFu, max_val, off);
+      if (other > max_val) max_val = other;
+    }
+
+    float local_sum = 0.0f;
+    for (int i = 0; i < n_local; ++i) {
+      local_sum += expf(vals[i] - max_val);
+    }
+    float sum_exp = local_sum;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      sum_exp += __shfl_xor_sync(0xFFFFFFFFu, sum_exp, off);
+    }
+
+    float selected_sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+      float best_v = -FLT_MAX;
+      int best_e = num_experts;
+      for (int i = 0; i < n_local; ++i) {
+        if (vals[i] > best_v || (vals[i] == best_v && eids[i] < best_e)) {
+          best_v = vals[i];
+          best_e = eids[i];
+        }
+      }
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+        int oe = __shfl_xor_sync(0xFFFFFFFFu, best_e, off);
+        if (ov > best_v || (ov == best_v && oe < best_e)) {
+          best_v = ov;
+          best_e = oe;
+        }
+      }
+      for (int i = 0; i < n_local; ++i) {
+        if (eids[i] == best_e) {
+          vals[i] = -FLT_MAX;
+        }
+      }
+      if (lane == 0) {
+        float prob = expf(best_v - max_val) / sum_exp;
+        topk_ids[tok * top_k + k] = best_e;
+        topk_weights[tok * top_k + k] = prob;
+        selected_sum += prob;
+      }
+    }
+
+    if (lane == 0) {
+      if (norm_topk && selected_sum > 0.0f) {
+        const float inv = scale / selected_sum;
+        for (int k = 0; k < top_k; ++k) {
+          topk_weights[tok * top_k + k] *= inv;
+        }
+      } else {
+        for (int k = 0; k < top_k; ++k) {
+          topk_weights[tok * top_k + k] *= scale;
+        }
+      }
+    }
+    return;
+  }
+
+  // Fallback for num_experts > 512.
+  if (lane != 0) return;
   float max_val = -FLT_MAX;
   for (int e = 0; e < num_experts; ++e) {
     float v = to_f32(row[e]);
     if (v > max_val) max_val = v;
   }
-
   float sum_exp = 0.0f;
   for (int e = 0; e < num_experts; ++e) {
     sum_exp += expf(to_f32(row[e]) - max_val);
   }
-
   float selected_sum = 0.0f;
   for (int k = 0; k < top_k; ++k) {
     int best_e = -1;
@@ -65,7 +145,6 @@ __global__ void topk_softmax_kernel(const T* __restrict__ logits,
     topk_weights[tok * top_k + k] = prob;
     selected_sum += prob;
   }
-
   if (norm_topk && selected_sum > 0.0f) {
     for (int k = 0; k < top_k; ++k) {
       topk_weights[tok * top_k + k] = (topk_weights[tok * top_k + k] / selected_sum) * scale;
@@ -77,7 +156,7 @@ __global__ void topk_softmax_kernel(const T* __restrict__ logits,
   }
 }
 
-// Inkling 2 Mini sigmoid router:
+// Inkling 2 Mini sigmoid router (warp-per-token = 32 threads/token):
 //   probs[e] = sigmoid(logits[e])
 //   choice[e] = probs[e] + (bias ? bias[e] : 0)
 //   top-k selected by choice[e], weights = probs[selected] / (sum(probs[selected]) + 1e-20) * route_scale
@@ -89,9 +168,71 @@ __global__ void topk_sigmoid_kernel(const T* __restrict__ logits,
                                     int num_tokens, int num_experts, int top_k,
                                     float route_scale) {
   const int tok = blockIdx.x;
-  if (tok >= num_tokens || threadIdx.x != 0) return;
-
+  if (tok >= num_tokens) return;
+  const int lane = threadIdx.x;
   const T* row = logits + static_cast<size_t>(tok) * num_experts;
+
+  constexpr int kMaxPerLane = 16;  // up to 512 experts in registers
+  if (num_experts <= kMaxPerLane * 32) {
+    float probs[kMaxPerLane];
+    float choices[kMaxPerLane];
+    int eids[kMaxPerLane];
+    int n_local = 0;
+    for (int e = lane; e < num_experts; e += 32) {
+      float prob = 1.0f / (1.0f + expf(-to_f32(row[e])));
+      probs[n_local] = prob;
+      choices[n_local] = bias_f32 ? (prob + bias_f32[e]) : prob;
+      eids[n_local] = e;
+      ++n_local;
+    }
+
+    float selected_sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+      float best_choice = -FLT_MAX;
+      float best_prob = 0.0f;
+      int best_e = num_experts;
+      for (int i = 0; i < n_local; ++i) {
+        if (choices[i] > best_choice ||
+            (choices[i] == best_choice && eids[i] < best_e)) {
+          best_choice = choices[i];
+          best_prob = probs[i];
+          best_e = eids[i];
+        }
+      }
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        float oc = __shfl_xor_sync(0xFFFFFFFFu, best_choice, off);
+        float op = __shfl_xor_sync(0xFFFFFFFFu, best_prob, off);
+        int oe = __shfl_xor_sync(0xFFFFFFFFu, best_e, off);
+        if (oc > best_choice || (oc == best_choice && oe < best_e)) {
+          best_choice = oc;
+          best_prob = op;
+          best_e = oe;
+        }
+      }
+      for (int i = 0; i < n_local; ++i) {
+        if (eids[i] == best_e) {
+          choices[i] = -FLT_MAX;
+        }
+      }
+      if (lane == 0) {
+        topk_ids[tok * top_k + k] = best_e;
+        topk_weights[tok * top_k + k] = best_prob;
+        selected_sum += best_prob;
+      }
+    }
+
+    if (lane == 0) {
+      const float inv = route_scale / (selected_sum + 1e-20f);
+      for (int k = 0; k < top_k; ++k) {
+        topk_weights[tok * top_k + k] *= inv;
+      }
+    }
+    return;
+  }
+
+  // Fallback for num_experts > 512.
+  if (lane != 0) return;
   float selected_sum = 0.0f;
   for (int k = 0; k < top_k; ++k) {
     int best_e = -1;
@@ -225,11 +366,11 @@ void launch_topk_softmax(const void* router_logits, int* topk_ids, float* topk_w
                          cudaStream_t stream) {
   if (num_tokens <= 0 || num_experts <= 0) return;
   if (is_bf16) {
-    topk_softmax_kernel<<<num_tokens, 1, 0, stream>>>(
+    topk_softmax_kernel<<<num_tokens, 32, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(router_logits),
         topk_ids, topk_weights, num_tokens, num_experts, top_k, norm_topk, scale);
   } else {
-    topk_softmax_kernel<<<num_tokens, 1, 0, stream>>>(
+    topk_softmax_kernel<<<num_tokens, 32, 0, stream>>>(
         static_cast<const __half*>(router_logits),
         topk_ids, topk_weights, num_tokens, num_experts, top_k, norm_topk, scale);
   }
@@ -242,11 +383,11 @@ void launch_topk_sigmoid(const void* router_logits, const float* router_bias_f32
                          cudaStream_t stream) {
   if (num_tokens <= 0 || num_experts <= 0) return;
   if (is_bf16) {
-    topk_sigmoid_kernel<<<num_tokens, 1, 0, stream>>>(
+    topk_sigmoid_kernel<<<num_tokens, 32, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(router_logits), router_bias_f32,
         topk_ids, topk_weights, num_tokens, num_experts, top_k, route_scale);
   } else {
-    topk_sigmoid_kernel<<<num_tokens, 1, 0, stream>>>(
+    topk_sigmoid_kernel<<<num_tokens, 32, 0, stream>>>(
         static_cast<const __half*>(router_logits), router_bias_f32,
         topk_ids, topk_weights, num_tokens, num_experts, top_k, route_scale);
   }

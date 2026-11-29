@@ -63,6 +63,15 @@ void launch_rel_sink_attn(const void* q, const void* k_cache, const void* v_cach
                           bool is_bf16, cudaStream_t stream, int sliding_window = 0,
                           bool causal = true);
 
+void launch_rel_sink_attn_paged(const void* q,
+                                const void* const* k_pages, const void* const* v_pages,
+                                int page_tokens,
+                                const void* rel_logits, const void* sink, void* out,
+                                int num_q_heads, int num_kv_heads, int head_dim,
+                                int q_len, int kv_len, int rel_max, float scale,
+                                bool is_bf16, cudaStream_t stream, int sliding_window = 0,
+                                bool causal = true);
+
 void launch_quant_kv_attn_decode(const void* q, const void* k_packed, const void* k_scales,
                                   const void* k_zeros, const void* v_packed, const void* v_scales,
                                   const void* v_zeros, void* out,

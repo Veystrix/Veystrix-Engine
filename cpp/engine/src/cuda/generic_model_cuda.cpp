@@ -244,6 +244,49 @@ void GenericModelCuda::DeviceScratch::free_all() {
   rel(d_moe_cpu_f32, moe_cpu_f32_bytes);
   rel(d_moe_ep_x, moe_ep_x_bytes);
   rel(d_moe_ep_f32, moe_ep_f32_bytes);
+  rel(d_kv_k_ptrs, kv_k_ptrs_bytes);
+  rel(d_kv_v_ptrs, kv_v_ptrs_bytes);
+  rel(d_lm_msg, lm_msg_bytes);
+  rel(d_lm_mrms, lm_mrms_bytes);
+  rel(d_lm_xrms, lm_xrms_bytes);
+  rel(d_lm_h0, lm_h0_bytes);
+  rel(d_lm_h1, lm_h1_bytes);
+  rel(d_lm_gf, lm_gf_bytes);
+  rel(d_mx_q, mx_q_bytes);
+  rel(d_mx_k, mx_k_bytes);
+  rel(d_mx_v, mx_v_bytes);
+  rel(d_mx_r, mx_r_bytes);
+  rel(d_mx_gate, mx_gate_bytes);
+  rel(d_mx_sink, mx_sink_bytes);
+  rel(d_mx_k_conv, mx_k_conv_bytes);
+  rel(d_mx_v_conv, mx_v_conv_bytes);
+  rel(d_mx_pq, mx_pq_bytes);
+  rel(d_mx_pk, mx_pk_bytes);
+  rel(d_mx_pv, mx_pv_bytes);
+  rel(d_mx_kdyn, mx_kdyn_bytes);
+  rel(d_mx_vdyn, mx_vdyn_bytes);
+  rel(d_mx_rel_logits, mx_rel_logits_bytes);
+  rel(d_mx_sink_f32, mx_sink_f32_bytes);
+  rel(d_mx_attn, mx_attn_bytes);
+  rel(d_tok_emb, tok_emb_bytes);
+  rel(d_tok_banks, tok_banks_bytes);
+  rel(d_tok_partial, tok_partial_bytes);
+  rel(d_tok_prelude_banks, tok_prelude_banks_bytes);
+  rel(d_tok_prev_sn, tok_prev_sn_bytes);
+  rel(d_tok_pnorm, tok_pnorm_bytes);
+  rel(d_tok_xq, tok_xq_bytes);
+  rel(d_tok_xk, tok_xk_bytes);
+  rel(d_tok_xv, tok_xv_bytes);
+  rel(d_tok_attn_out, tok_attn_out_bytes);
+  rel(d_tok_tmp_q, tok_tmp_q_bytes);
+  rel(d_tok_tmp_k, tok_tmp_k_bytes);
+  rel(d_tok_tmp_v, tok_tmp_v_bytes);
+  rel(d_tok_sc_out, tok_sc_out_bytes);
+  rel(d_tok_mlp_in, tok_mlp_in_bytes);
+  rel(d_tok_mlp_out, tok_mlp_out_bytes);
+  rel(d_tok_rlog, tok_rlog_bytes);
+  rel(d_tok_final_all, tok_final_all_bytes);
+  rel(d_tok_last_banks, tok_last_banks_bytes);
 }
 
 VisitConvStateCuda::~VisitConvStateCuda() {
@@ -337,11 +380,14 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
   expert_caches_.resize(static_cast<size_t>(ngpu));
   graph_runners_.resize(static_cast<size_t>(ngpu));
   dev_scratch_.resize(static_cast<size_t>(ngpu));
+  p2p_events_.assign(static_cast<size_t>(ngpu), nullptr);
   d_hidden_bufs_.assign(static_cast<size_t>(ngpu), nullptr);
   d_scratch_bufs_.assign(static_cast<size_t>(ngpu), nullptr);
   d_logits_bufs_.assign(static_cast<size_t>(ngpu), nullptr);
 
   for (int i = 0; i < ngpu; ++i) {
+    VX_CUDA_CHECK(cudaSetDevice(ctx_.device(i).caps.device_id));
+    VX_CUDA_CHECK(cudaEventCreateWithFlags(&p2p_events_[static_cast<size_t>(i)], cudaEventDisableTiming));
     slabs_[static_cast<size_t>(i)] = std::make_unique<VramSlab>();
     slabs_[static_cast<size_t>(i)]->init(ctx_.device(i).caps.device_id);
     expert_caches_[static_cast<size_t>(i)] = std::make_unique<ExpertCache>();
@@ -821,10 +867,21 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
 }
 
 void GenericModelCuda::close() {
+  for (size_t i = 0; i < p2p_events_.size(); ++i) {
+    if (p2p_events_[i]) {
+      if (ctx_.is_initialized() && static_cast<int>(i) < ctx_.num_devices()) {
+        cudaSetDevice(ctx_.device(static_cast<int>(i)).caps.device_id);
+      }
+      cudaEventDestroy(p2p_events_[i]);
+      p2p_events_[i] = nullptr;
+    }
+  }
+  p2p_events_.clear();
   for (auto& ds : dev_scratch_) {
     ds.free_all();
   }
   dev_scratch_.clear();
+  dspark_.shutdown();
   for (auto& gr : graph_runners_) {
     if (gr) gr->shutdown();
   }
@@ -1453,21 +1510,34 @@ void GenericModelCuda::copy_between_devices(int src_dev, const void* src_ptr,
   if (src_dev == dst_dev || bytes == 0) return;
   const int src_id = ctx_.device(src_dev).caps.device_id;
   const int dst_id = ctx_.device(dst_dev).caps.device_id;
-  VX_CUDA_CHECK(cudaSetDevice(src_id));
-  VX_CUDA_CHECK(cudaStreamSynchronize(ctx_.device(src_dev).compute_stream));
+  cudaStream_t src_stream = ctx_.device(src_dev).compute_stream;
+  cudaStream_t dst_stream = ctx_.device(dst_dev).compute_stream;
+
+  // Order dst_stream after src_stream using a CUDA event (no host stall)
+  if (static_cast<size_t>(src_dev) < p2p_events_.size() && p2p_events_[static_cast<size_t>(src_dev)]) {
+    VX_CUDA_CHECK(cudaSetDevice(src_id));
+    VX_CUDA_CHECK(cudaEventRecord(p2p_events_[static_cast<size_t>(src_dev)], src_stream));
+    VX_CUDA_CHECK(cudaSetDevice(dst_id));
+    VX_CUDA_CHECK(cudaStreamWaitEvent(dst_stream, p2p_events_[static_cast<size_t>(src_dev)], 0));
+  } else {
+    VX_CUDA_CHECK(cudaSetDevice(src_id));
+    VX_CUDA_CHECK(cudaStreamSynchronize(src_stream));
+  }
 
   // Direct GPU-to-GPU P2P transfer when peer access is available (zero host round-trip)
-  cudaError_t err = cudaMemcpyPeerAsync(dst_ptr, dst_id, src_ptr, src_id, bytes,
-                                        ctx_.device(dst_dev).compute_stream);
+  cudaError_t err = cudaMemcpyPeerAsync(dst_ptr, dst_id, src_ptr, src_id, bytes, dst_stream);
   if (err == cudaSuccess) {
     return;
   }
   cudaGetLastError();  // Clear non-P2P error and fall back to host staging
 
+  VX_CUDA_CHECK(cudaSetDevice(src_id));
+  VX_CUDA_CHECK(cudaStreamSynchronize(src_stream));
   std::vector<uint8_t> tmp(bytes);
   VX_CUDA_CHECK(cudaMemcpy(tmp.data(), src_ptr, bytes, cudaMemcpyDeviceToHost));
   VX_CUDA_CHECK(cudaSetDevice(dst_id));
-  VX_CUDA_CHECK(cudaMemcpy(dst_ptr, tmp.data(), bytes, cudaMemcpyHostToDevice));
+  VX_CUDA_CHECK(cudaMemcpyAsync(dst_ptr, tmp.data(), bytes, cudaMemcpyHostToDevice, dst_stream));
+  VX_CUDA_CHECK(cudaStreamSynchronize(dst_stream));
 }
 
 void GenericModelCuda::embed_single_token_normed(int32_t token_id, void* d_out_1xH,
@@ -1534,38 +1604,38 @@ void GenericModelCuda::apply_loop_msg_cuda(const void* d_x, const void* d_prev_s
                                            const LoopGateCuda& lg, int target_idx, void* d_out,
                                            int seq_len, int dev_idx, bool is_bf16,
                                            cudaStream_t stream) {
-  const int dev_id = ctx_.device(dev_idx).caps.device_id;
   const int H = hidden_size_;
   const int R = loop_gate_rank_;
   const DType dt = is_bf16 ? DType::BF16 : DType::F16;
   const size_t sh_bytes = static_cast<size_t>(seq_len * H) * 2;
   const size_t sr_bytes = static_cast<size_t>(seq_len * R) * 2;
 
-  ScopedDeviceBuf d_msg(dev_id, sh_bytes);
-  ScopedDeviceBuf d_mrms(dev_id, sh_bytes);
-  ScopedDeviceBuf d_xrms(dev_id, sh_bytes);
-  ScopedDeviceBuf d_h0(dev_id, sr_bytes);
-  ScopedDeviceBuf d_h1(dev_id, sr_bytes);
-  ScopedDeviceBuf d_gf(dev_id, sh_bytes * 2);
+  auto& scr = dev_scratch_[static_cast<size_t>(dev_idx)];
+  void* d_msg = scr.ensure(scr.d_lm_msg, scr.lm_msg_bytes, sh_bytes);
+  void* d_mrms = scr.ensure(scr.d_lm_mrms, scr.lm_mrms_bytes, sh_bytes);
+  void* d_xrms = scr.ensure(scr.d_lm_xrms, scr.lm_xrms_bytes, sh_bytes);
+  void* d_h0 = scr.ensure(scr.d_lm_h0, scr.lm_h0_bytes, sr_bytes);
+  void* d_h1 = scr.ensure(scr.d_lm_h1, scr.lm_h1_bytes, sr_bytes);
+  void* d_gf = scr.ensure(scr.d_lm_gf, scr.lm_gf_bytes, sh_bytes * 2);
 
   const float* mq = static_cast<const float*>(lg.msg_query_f32.data) +
                     static_cast<size_t>(target_idx) * H;
-  kernels::launch_attn_res_mix(d_prev_sn, num_prev, nullptr, mq, d_msg.ptr,
+  kernels::launch_attn_res_mix(d_prev_sn, num_prev, nullptr, mq, d_msg,
                                seq_len, H, is_bf16, stream);
-  kernels::launch_rms_norm_no_gamma(d_msg.ptr, d_mrms.ptr, seq_len, H, rms_eps_, is_bf16, stream);
-  kernels::launch_rms_norm_no_gamma(d_x, d_xrms.ptr, seq_len, H, rms_eps_, is_bf16, stream);
+  kernels::launch_rms_norm_no_gamma(d_msg, d_mrms, seq_len, H, rms_eps_, is_bf16, stream);
+  kernels::launch_rms_norm_no_gamma(d_x, d_xrms, seq_len, H, rms_eps_, is_bf16, stream);
 
-  TensorView tv_xrms{d_xrms.ptr, dt, {seq_len, H}, dev_idx};
-  TensorView tv_mrms{d_mrms.ptr, dt, {seq_len, H}, dev_idx};
-  TensorView tv_h0{d_h0.ptr, dt, {seq_len, R}, dev_idx};
-  TensorView tv_h1{d_h1.ptr, dt, {seq_len, R}, dev_idx};
-  TensorView tv_gf{d_gf.ptr, dt, {seq_len, 2 * H}, dev_idx};
+  TensorView tv_xrms{d_xrms, dt, {seq_len, H}, dev_idx};
+  TensorView tv_mrms{d_mrms, dt, {seq_len, H}, dev_idx};
+  TensorView tv_h0{d_h0, dt, {seq_len, R}, dev_idx};
+  TensorView tv_h1{d_h1, dt, {seq_len, R}, dev_idx};
+  TensorView tv_gf{d_gf, dt, {seq_len, 2 * H}, dev_idx};
 
   qlinear(tv_xrms, lg.w0[target_idx], tv_h0);
   qlinear(tv_mrms, lg.w1[target_idx], tv_h1);
-  kernels::launch_add_residual(d_h0.ptr, d_h1.ptr, seq_len * R, is_bf16, stream);
+  kernels::launch_add_residual(d_h0, d_h1, seq_len * R, is_bf16, stream);
   qlinear(tv_h0, lg.wgf[target_idx], tv_gf);
-  kernels::launch_loop_gate_blend(d_x, d_msg.ptr, d_gf.ptr, d_out, seq_len, H, is_bf16, stream);
+  kernels::launch_loop_gate_blend(d_x, d_msg, d_gf, d_out, seq_len, H, is_bf16, stream);
 }
 
 void GenericModelCuda::forward_inkling_mixer(int layer_idx, int visit_idx, CudaSessionState& st,
@@ -1586,14 +1656,15 @@ void GenericModelCuda::forward_inkling_mixer(int layer_idx, int visit_idx, CudaS
   const int dr = nqh * ld.d_rel;
   const int dg = dq;
 
-  ScopedDeviceBuf d_q(dev_id, static_cast<size_t>(seq_len * dq) * 2);
-  ScopedDeviceBuf d_k(dev_id, static_cast<size_t>(seq_len * dk) * 2);
-  ScopedDeviceBuf d_v(dev_id, static_cast<size_t>(seq_len * dk) * 2);
-  ScopedDeviceBuf d_r(dev_id, static_cast<size_t>(seq_len * dr) * 2);
-  ScopedDeviceBuf d_gate(dev_id, static_cast<size_t>(seq_len * dg) * 2);
-  ScopedDeviceBuf d_sink(dev_id, static_cast<size_t>(seq_len * nqh) * 2);
-  ScopedDeviceBuf d_k_conv_out(dev_id, static_cast<size_t>(seq_len * dk) * 2);
-  ScopedDeviceBuf d_v_conv_out(dev_id, static_cast<size_t>(seq_len * dk) * 2);
+  auto& scr = dev_scratch_[static_cast<size_t>(dev_idx)];
+  void* d_q = scr.ensure(scr.d_mx_q, scr.mx_q_bytes, static_cast<size_t>(seq_len * dq) * 2);
+  void* d_k = scr.ensure(scr.d_mx_k, scr.mx_k_bytes, static_cast<size_t>(seq_len * dk) * 2);
+  void* d_v = scr.ensure(scr.d_mx_v, scr.mx_v_bytes, static_cast<size_t>(seq_len * dk) * 2);
+  void* d_r = scr.ensure(scr.d_mx_r, scr.mx_r_bytes, static_cast<size_t>(seq_len * dr) * 2);
+  void* d_gate = scr.ensure(scr.d_mx_gate, scr.mx_gate_bytes, static_cast<size_t>(seq_len * dg) * 2);
+  void* d_sink = scr.ensure(scr.d_mx_sink, scr.mx_sink_bytes, static_cast<size_t>(seq_len * nqh) * 2);
+  void* d_k_conv_out = scr.ensure(scr.d_mx_k_conv, scr.mx_k_conv_bytes, static_cast<size_t>(seq_len * dk) * 2);
+  void* d_v_conv_out = scr.ensure(scr.d_mx_v_conv, scr.mx_v_conv_bytes, static_cast<size_t>(seq_len * dk) * 2);
 
   auto& vc = *st.visit_convs[static_cast<size_t>(visit_idx)];
   const size_t dk_row_bytes = static_cast<size_t>(dk) * 2;
@@ -1604,98 +1675,97 @@ void GenericModelCuda::forward_inkling_mixer(int layer_idx, int visit_idx, CudaS
 
   if (ld.mixer_type == "attn.inkling2_local") {
     const int total_cols = static_cast<int>(ld.in_proj.out_features);
-    ScopedDeviceBuf d_pq(dev_id, static_cast<size_t>(seq_len * total_cols) * 2);
+    void* d_pq = scr.ensure(scr.d_mx_pq, scr.mx_pq_bytes, static_cast<size_t>(seq_len * total_cols) * 2);
     TensorView tv_xq{const_cast<void*>(d_xq), dt, {seq_len, H}, dev_idx};
-    TensorView tv_pq{d_pq.ptr, dt, {seq_len, total_cols}, dev_idx};
+    TensorView tv_pq{d_pq, dt, {seq_len, total_cols}, dev_idx};
     qlinear(tv_xq, ld.in_proj, tv_pq);
-    kernels::launch_extract_slice_2d(d_pq.ptr, d_q.ptr, seq_len, total_cols, 0, dq, is_bf16, stream);
-    kernels::launch_extract_slice_2d(d_pq.ptr, d_r.ptr, seq_len, total_cols, dq + 2 * dk, dr, is_bf16, stream);
-    kernels::launch_extract_slice_2d(d_pq.ptr, d_gate.ptr, seq_len, total_cols, dq + 2 * dk + dr, dg, is_bf16, stream);
-    kernels::launch_extract_slice_2d(d_pq.ptr, d_sink.ptr, seq_len, total_cols, dq + 2 * dk + dr + dg, nqh, is_bf16, stream);
+    kernels::launch_extract_slice_2d(d_pq, d_q, seq_len, total_cols, 0, dq, is_bf16, stream);
+    kernels::launch_extract_slice_2d(d_pq, d_r, seq_len, total_cols, dq + 2 * dk, dr, is_bf16, stream);
+    kernels::launch_extract_slice_2d(d_pq, d_gate, seq_len, total_cols, dq + 2 * dk + dr, dg, is_bf16, stream);
+    kernels::launch_extract_slice_2d(d_pq, d_sink, seq_len, total_cols, dq + 2 * dk + dr + dg, nqh, is_bf16, stream);
 
     if (d_xk == d_xq && d_xv == d_xq) {
-      kernels::launch_extract_slice_2d(d_pq.ptr, d_k.ptr, seq_len, total_cols, dq, dk, is_bf16, stream);
-      kernels::launch_extract_slice_2d(d_pq.ptr, d_v.ptr, seq_len, total_cols, dq + dk, dk, is_bf16, stream);
+      kernels::launch_extract_slice_2d(d_pq, d_k, seq_len, total_cols, dq, dk, is_bf16, stream);
+      kernels::launch_extract_slice_2d(d_pq, d_v, seq_len, total_cols, dq + dk, dk, is_bf16, stream);
     } else {
-      ScopedDeviceBuf d_pk(dev_id, static_cast<size_t>(seq_len * total_cols) * 2);
-      ScopedDeviceBuf d_pv(dev_id, static_cast<size_t>(seq_len * total_cols) * 2);
+      void* d_pk = scr.ensure(scr.d_mx_pk, scr.mx_pk_bytes, static_cast<size_t>(seq_len * total_cols) * 2);
+      void* d_pv = scr.ensure(scr.d_mx_pv, scr.mx_pv_bytes, static_cast<size_t>(seq_len * total_cols) * 2);
       TensorView tv_xk{const_cast<void*>(d_xk), dt, {seq_len, H}, dev_idx};
       TensorView tv_xv{const_cast<void*>(d_xv), dt, {seq_len, H}, dev_idx};
-      TensorView tv_pk{d_pk.ptr, dt, {seq_len, total_cols}, dev_idx};
-      TensorView tv_pv{d_pv.ptr, dt, {seq_len, total_cols}, dev_idx};
+      TensorView tv_pk{d_pk, dt, {seq_len, total_cols}, dev_idx};
+      TensorView tv_pv{d_pv, dt, {seq_len, total_cols}, dev_idx};
       qlinear(tv_xk, ld.in_proj, tv_pk);
       qlinear(tv_xv, ld.in_proj, tv_pv);
-      kernels::launch_extract_slice_2d(d_pk.ptr, d_k.ptr, seq_len, total_cols, dq, dk, is_bf16, stream);
-      kernels::launch_extract_slice_2d(d_pv.ptr, d_v.ptr, seq_len, total_cols, dq + dk, dk, is_bf16, stream);
+      kernels::launch_extract_slice_2d(d_pk, d_k, seq_len, total_cols, dq, dk, is_bf16, stream);
+      kernels::launch_extract_slice_2d(d_pv, d_v, seq_len, total_cols, dq + dk, dk, is_bf16, stream);
     }
 
     if (ld.k_conv.data && vc.d_k_conv) {
-      if (conv_rec) record_conv_history(conv_rec->k_hist, vc.d_k_conv, d_k.ptr, seq_len, dk_row_bytes, stream);
-      kernels::launch_short_conv4(d_k.ptr, ld.k_conv.data, nullptr, vc.d_k_conv,
-                                  d_k_conv_out.ptr, seq_len, dk, is_bf16, stream);
-      VX_CUDA_CHECK(cudaMemcpyAsync(d_k.ptr, d_k_conv_out.ptr, static_cast<size_t>(seq_len * dk) * 2,
+      if (conv_rec) record_conv_history(conv_rec->k_hist, vc.d_k_conv, d_k, seq_len, dk_row_bytes, stream);
+      kernels::launch_short_conv4(d_k, ld.k_conv.data, nullptr, vc.d_k_conv,
+                                  d_k_conv_out, seq_len, dk, is_bf16, stream);
+      VX_CUDA_CHECK(cudaMemcpyAsync(d_k, d_k_conv_out, static_cast<size_t>(seq_len * dk) * 2,
                                     cudaMemcpyDeviceToDevice, stream));
     }
     if (ld.v_conv.data && vc.d_v_conv) {
-      if (conv_rec) record_conv_history(conv_rec->v_hist, vc.d_v_conv, d_v.ptr, seq_len, dk_row_bytes, stream);
-      kernels::launch_short_conv4(d_v.ptr, ld.v_conv.data, nullptr, vc.d_v_conv,
-                                  d_v_conv_out.ptr, seq_len, dk, is_bf16, stream);
-      VX_CUDA_CHECK(cudaMemcpyAsync(d_v.ptr, d_v_conv_out.ptr, static_cast<size_t>(seq_len * dk) * 2,
+      if (conv_rec) record_conv_history(conv_rec->v_hist, vc.d_v_conv, d_v, seq_len, dk_row_bytes, stream);
+      kernels::launch_short_conv4(d_v, ld.v_conv.data, nullptr, vc.d_v_conv,
+                                  d_v_conv_out, seq_len, dk, is_bf16, stream);
+      VX_CUDA_CHECK(cudaMemcpyAsync(d_v, d_v_conv_out, static_cast<size_t>(seq_len * dk) * 2,
                                     cudaMemcpyDeviceToDevice, stream));
     }
   } else {
     const int q_cols = static_cast<int>(ld.q_proj.out_features);
     const int k_cols = static_cast<int>(ld.k_proj.out_features);
     const int v_cols = static_cast<int>(ld.v_proj.out_features);
-    ScopedDeviceBuf d_qp(dev_id, static_cast<size_t>(seq_len * q_cols) * 2);
-    ScopedDeviceBuf d_kp(dev_id, static_cast<size_t>(seq_len * k_cols) * 2);
-    ScopedDeviceBuf d_vp(dev_id, static_cast<size_t>(seq_len * v_cols) * 2);
+    void* d_qp = scr.ensure(scr.d_mx_pq, scr.mx_pq_bytes, static_cast<size_t>(seq_len * q_cols) * 2);
+    void* d_kp = scr.ensure(scr.d_mx_pk, scr.mx_pk_bytes, static_cast<size_t>(seq_len * k_cols) * 2);
+    void* d_vp = scr.ensure(scr.d_mx_pv, scr.mx_pv_bytes, static_cast<size_t>(seq_len * v_cols) * 2);
 
     TensorView tv_xq{const_cast<void*>(d_xq), dt, {seq_len, H}, dev_idx};
     TensorView tv_xk{const_cast<void*>(d_xk), dt, {seq_len, H}, dev_idx};
     TensorView tv_xv{const_cast<void*>(d_xv), dt, {seq_len, H}, dev_idx};
-    TensorView tv_qp{d_qp.ptr, dt, {seq_len, q_cols}, dev_idx};
-    TensorView tv_kp{d_kp.ptr, dt, {seq_len, k_cols}, dev_idx};
-    TensorView tv_vp{d_vp.ptr, dt, {seq_len, v_cols}, dev_idx};
+    TensorView tv_qp{d_qp, dt, {seq_len, q_cols}, dev_idx};
+    TensorView tv_kp{d_kp, dt, {seq_len, k_cols}, dev_idx};
+    TensorView tv_vp{d_vp, dt, {seq_len, v_cols}, dev_idx};
     qlinear(tv_xq, ld.q_proj, tv_qp);
     qlinear(tv_xk, ld.k_proj, tv_kp);
     qlinear(tv_xv, ld.v_proj, tv_vp);
 
-    kernels::launch_extract_slice_2d(d_qp.ptr, d_q.ptr, seq_len, q_cols, 0, dq, is_bf16, stream);
-    kernels::launch_extract_slice_2d(d_qp.ptr, d_r.ptr, seq_len, q_cols, dq, dr, is_bf16, stream);
-    kernels::launch_extract_slice_2d(d_qp.ptr, d_gate.ptr, seq_len, q_cols, dq + dr, dg, is_bf16, stream);
-    kernels::launch_extract_slice_2d(d_qp.ptr, d_sink.ptr, seq_len, q_cols, dq + dr + dg, nqh, is_bf16, stream);
-    kernels::launch_extract_slice_2d(d_kp.ptr, d_k.ptr, seq_len, k_cols, 0, dk, is_bf16, stream);
-    kernels::launch_extract_slice_2d(d_vp.ptr, d_v.ptr, seq_len, v_cols, 0, dk, is_bf16, stream);
+    kernels::launch_extract_slice_2d(d_qp, d_q, seq_len, q_cols, 0, dq, is_bf16, stream);
+    kernels::launch_extract_slice_2d(d_qp, d_r, seq_len, q_cols, dq, dr, is_bf16, stream);
+    kernels::launch_extract_slice_2d(d_qp, d_gate, seq_len, q_cols, dq + dr, dg, is_bf16, stream);
+    kernels::launch_extract_slice_2d(d_qp, d_sink, seq_len, q_cols, dq + dr + dg, nqh, is_bf16, stream);
+    kernels::launch_extract_slice_2d(d_kp, d_k, seq_len, k_cols, 0, dk, is_bf16, stream);
+    kernels::launch_extract_slice_2d(d_vp, d_v, seq_len, v_cols, 0, dk, is_bf16, stream);
 
-    std::unique_ptr<ScopedDeviceBuf> d_kdyn, d_vdyn;
     const void* kdyn_ptr = nullptr;
     const void* vdyn_ptr = nullptr;
     if (k_cols > dk) {
-      d_kdyn = std::make_unique<ScopedDeviceBuf>(dev_id, static_cast<size_t>(seq_len * (k_cols - dk)) * 2);
-      kernels::launch_extract_slice_2d(d_kp.ptr, d_kdyn->ptr, seq_len, k_cols, dk, k_cols - dk, is_bf16, stream);
-      kdyn_ptr = d_kdyn->ptr;
+      void* d_kdyn = scr.ensure(scr.d_mx_kdyn, scr.mx_kdyn_bytes, static_cast<size_t>(seq_len * (k_cols - dk)) * 2);
+      kernels::launch_extract_slice_2d(d_kp, d_kdyn, seq_len, k_cols, dk, k_cols - dk, is_bf16, stream);
+      kdyn_ptr = d_kdyn;
     }
     if (v_cols > dk) {
-      d_vdyn = std::make_unique<ScopedDeviceBuf>(dev_id, static_cast<size_t>(seq_len * (v_cols - dk)) * 2);
-      kernels::launch_extract_slice_2d(d_vp.ptr, d_vdyn->ptr, seq_len, v_cols, dk, v_cols - dk, is_bf16, stream);
-      vdyn_ptr = d_vdyn->ptr;
+      void* d_vdyn = scr.ensure(scr.d_mx_vdyn, scr.mx_vdyn_bytes, static_cast<size_t>(seq_len * (v_cols - dk)) * 2);
+      kernels::launch_extract_slice_2d(d_vp, d_vdyn, seq_len, v_cols, dk, v_cols - dk, is_bf16, stream);
+      vdyn_ptr = d_vdyn;
     }
 
     if (ld.k_static_f32.data && vc.d_k_conv) {
-      if (conv_rec) record_conv_history(conv_rec->k_hist, vc.d_k_conv, d_k.ptr, seq_len, dk_row_bytes, stream);
+      if (conv_rec) record_conv_history(conv_rec->k_hist, vc.d_k_conv, d_k, seq_len, dk_row_bytes, stream);
       kernels::launch_dynamic_short_conv4(
-          d_k.ptr, static_cast<const float*>(ld.k_static_f32.data), kdyn_ptr,
-          vc.d_k_conv, d_k_conv_out.ptr, seq_len, nkvh, hd, is_bf16, stream);
-      VX_CUDA_CHECK(cudaMemcpyAsync(d_k.ptr, d_k_conv_out.ptr, static_cast<size_t>(seq_len * dk) * 2,
+          d_k, static_cast<const float*>(ld.k_static_f32.data), kdyn_ptr,
+          vc.d_k_conv, d_k_conv_out, seq_len, nkvh, hd, is_bf16, stream);
+      VX_CUDA_CHECK(cudaMemcpyAsync(d_k, d_k_conv_out, static_cast<size_t>(seq_len * dk) * 2,
                                     cudaMemcpyDeviceToDevice, stream));
     }
     if (ld.v_static_f32.data && vc.d_v_conv) {
-      if (conv_rec) record_conv_history(conv_rec->v_hist, vc.d_v_conv, d_v.ptr, seq_len, dk_row_bytes, stream);
+      if (conv_rec) record_conv_history(conv_rec->v_hist, vc.d_v_conv, d_v, seq_len, dk_row_bytes, stream);
       kernels::launch_dynamic_short_conv4(
-          d_v.ptr, static_cast<const float*>(ld.v_static_f32.data), vdyn_ptr,
-          vc.d_v_conv, d_v_conv_out.ptr, seq_len, nkvh, hd, is_bf16, stream);
-      VX_CUDA_CHECK(cudaMemcpyAsync(d_v.ptr, d_v_conv_out.ptr, static_cast<size_t>(seq_len * dk) * 2,
+          d_v, static_cast<const float*>(ld.v_static_f32.data), vdyn_ptr,
+          vc.d_v_conv, d_v_conv_out, seq_len, nkvh, hd, is_bf16, stream);
+      VX_CUDA_CHECK(cudaMemcpyAsync(d_v, d_v_conv_out, static_cast<size_t>(seq_len * dk) * 2,
                                     cudaMemcpyDeviceToDevice, stream));
     }
   }
@@ -1713,67 +1783,74 @@ void GenericModelCuda::forward_inkling_mixer(int layer_idx, int visit_idx, CudaS
       (ld.q_scale_f32.shape.size() >= 2) ? static_cast<int>(ld.q_scale_f32.shape[0]) : 1;
   const int r_scale_heads =
       (ld.r_scale_f32.shape.size() >= 2) ? static_cast<int>(ld.r_scale_f32.shape[0]) : 1;
-  kernels::launch_scale_l2_clip(d_q.ptr, static_cast<const float*>(ld.q_scale_f32.data), d_q.ptr,
+  kernels::launch_scale_l2_clip(d_q, static_cast<const float*>(ld.q_scale_f32.data), d_q,
                                 seq_len * nqh, hd, ld.qk_l2_clip, rms_eps_, log_mult, is_bf16, stream,
                                 q_scale_heads);
-  kernels::launch_scale_l2_clip(d_k.ptr, nullptr, d_k.ptr,
+  kernels::launch_scale_l2_clip(d_k, nullptr, d_k,
                                 seq_len * nkvh, hd, ld.qk_l2_clip, rms_eps_, 1.0f, is_bf16, stream);
   if (ld.use_value_norm_no_gamma) {
-    kernels::launch_rms_norm_no_gamma(d_v.ptr, d_v.ptr, seq_len * nkvh, hd, rms_eps_, is_bf16, stream);
+    kernels::launch_rms_norm_no_gamma(d_v, d_v, seq_len * nkvh, hd, rms_eps_, is_bf16, stream);
   }
-  kernels::launch_scale_l2_clip(d_r.ptr, static_cast<const float*>(ld.r_scale_f32.data), d_r.ptr,
+  kernels::launch_scale_l2_clip(d_r, static_cast<const float*>(ld.r_scale_f32.data), d_r,
                                 seq_len * nqh, ld.d_rel, ld.rel_l2_clip, rms_eps_, 1.0f, is_bf16, stream,
                                 r_scale_heads);
 
-  kv.append_kv(d_k.ptr, d_v.ptr, seq_len, is_bf16, stream);
+  kv.append_kv(d_k, d_v, seq_len, is_bf16, stream);
   const int kv_len = static_cast<int>(kv.offset());
 
-  const void* k_ptr = nullptr;
-  const void* v_ptr = nullptr;
-  std::unique_ptr<ScopedDeviceBuf> k_cat, v_cat;
-  if (kv.pages().size() == 1) {
-    k_ptr = kv.pages()[0].d_k;
-    v_ptr = kv.pages()[0].d_v;
-  } else {
-    const size_t tok_bytes = static_cast<size_t>(dk) * 2;
-    k_cat = std::make_unique<ScopedDeviceBuf>(dev_id, static_cast<size_t>(kv_len) * tok_bytes);
-    v_cat = std::make_unique<ScopedDeviceBuf>(dev_id, static_cast<size_t>(kv_len) * tok_bytes);
-    size_t off = 0;
-    for (const auto& pg : kv.pages()) {
-      size_t nb = static_cast<size_t>(pg.len) * tok_bytes;
-      VX_CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(k_cat->ptr) + off, pg.d_k, nb,
-                                    cudaMemcpyDeviceToDevice, stream));
-      VX_CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(v_cat->ptr) + off, pg.d_v, nb,
-                                    cudaMemcpyDeviceToDevice, stream));
-      off += nb;
-    }
-    k_ptr = k_cat->ptr;
-    v_ptr = v_cat->ptr;
-  }
-
   const int eff_e = std::min(ld.rel_extent, kv_len);
-  ScopedDeviceBuf d_rel_logits_f32(dev_id, static_cast<size_t>(nqh * seq_len * std::max(1, eff_e)) * sizeof(float));
-  ScopedDeviceBuf d_sink_f32(dev_id, static_cast<size_t>(nqh * seq_len) * sizeof(float));
-  ScopedDeviceBuf d_attn(dev_id, static_cast<size_t>(seq_len * dq) * 2);
+  void* d_rel_logits_f32 = scr.ensure(
+      scr.d_mx_rel_logits, scr.mx_rel_logits_bytes,
+      static_cast<size_t>(nqh * seq_len * std::max(1, eff_e)) * sizeof(float));
+  void* d_sink_f32 = scr.ensure(
+      scr.d_mx_sink_f32, scr.mx_sink_f32_bytes,
+      static_cast<size_t>(nqh * seq_len) * sizeof(float));
+  void* d_attn = scr.ensure(
+      scr.d_mx_attn, scr.mx_attn_bytes,
+      static_cast<size_t>(seq_len * dq) * 2);
 
   if (ld.rel_proj_f32.data && eff_e > 0) {
-    kernels::launch_rel_proj_matmul(d_r.ptr, static_cast<const float*>(ld.rel_proj_f32.data),
-                                    static_cast<float*>(d_rel_logits_f32.ptr),
+    kernels::launch_rel_proj_matmul(d_r, static_cast<const float*>(ld.rel_proj_f32.data),
+                                    static_cast<float*>(d_rel_logits_f32),
                                     seq_len, nqh, ld.d_rel, eff_e, ld.rel_extent, is_bf16, stream);
   }
-  kernels::launch_transpose_sink_to_f32(d_sink.ptr, static_cast<float*>(d_sink_f32.ptr),
+  kernels::launch_transpose_sink_to_f32(d_sink, static_cast<float*>(d_sink_f32),
                                         seq_len, nqh, is_bf16, stream);
 
-  kernels::launch_rel_sink_attn(d_q.ptr, k_ptr, v_ptr,
-                                ld.rel_proj_f32.data ? d_rel_logits_f32.ptr : nullptr,
-                                d_sink_f32.ptr, d_attn.ptr,
-                                nqh, nkvh, hd, seq_len, kv_len, eff_e,
-                                ld.attn_params.scale, is_bf16, stream,
-                                ld.attn_params.sliding_window);
+  if (kv.pages().size() == 1) {
+    kernels::launch_rel_sink_attn(d_q, kv.pages()[0].d_k, kv.pages()[0].d_v,
+                                  ld.rel_proj_f32.data ? d_rel_logits_f32 : nullptr,
+                                  d_sink_f32, d_attn,
+                                  nqh, nkvh, hd, seq_len, kv_len, eff_e,
+                                  ld.attn_params.scale, is_bf16, stream,
+                                  ld.attn_params.sliding_window);
+  } else {
+    const size_t npg = kv.pages().size();
+    std::vector<const void*> h_k_ptrs(npg), h_v_ptrs(npg);
+    for (size_t p = 0; p < npg; ++p) {
+      h_k_ptrs[p] = kv.pages()[p].d_k;
+      h_v_ptrs[p] = kv.pages()[p].d_v;
+    }
+    const size_t ptr_bytes = npg * sizeof(const void*);
+    void* d_kp_tbl = scr.ensure(scr.d_kv_k_ptrs, scr.kv_k_ptrs_bytes, ptr_bytes);
+    void* d_vp_tbl = scr.ensure(scr.d_kv_v_ptrs, scr.kv_v_ptrs_bytes, ptr_bytes);
+    VX_CUDA_CHECK(cudaMemcpyAsync(d_kp_tbl, h_k_ptrs.data(), ptr_bytes, cudaMemcpyHostToDevice, stream));
+    VX_CUDA_CHECK(cudaMemcpyAsync(d_vp_tbl, h_v_ptrs.data(), ptr_bytes, cudaMemcpyHostToDevice, stream));
+    kernels::launch_rel_sink_attn_paged(
+        d_q,
+        static_cast<const void* const*>(d_kp_tbl),
+        static_cast<const void* const*>(d_vp_tbl),
+        kv.policy().page_tokens,
+        ld.rel_proj_f32.data ? d_rel_logits_f32 : nullptr,
+        d_sink_f32, d_attn,
+        nqh, nkvh, hd, seq_len, kv_len, eff_e,
+        ld.attn_params.scale, is_bf16, stream,
+        ld.attn_params.sliding_window);
+  }
 
-  kernels::launch_gate_mul_sigmoid(d_attn.ptr, d_gate.ptr, d_attn.ptr, seq_len * dq, is_bf16, stream);
+  kernels::launch_gate_mul_sigmoid(d_attn, d_gate, d_attn, seq_len * dq, is_bf16, stream);
 
-  TensorView tv_attn{d_attn.ptr, dt, {seq_len, dq}, dev_idx};
+  TensorView tv_attn{d_attn, dt, {seq_len, dq}, dev_idx};
   TensorView tv_out{d_out, dt, {seq_len, H}, dev_idx};
   qlinear(tv_attn, ld.o_proj, tv_out);
 }
@@ -1813,12 +1890,13 @@ void GenericModelCuda::forward_inkling_tokens(
   int cur_dev_id = ctx_.device(0).caps.device_id;
   VX_CUDA_CHECK(cudaSetDevice(cur_dev_id));
   auto cur_stream = [&]() { return ctx_.device(cur_dev).compute_stream; };
+  auto cur_scr = [&]() -> DeviceScratch& { return dev_scratch_[static_cast<size_t>(cur_dev)]; };
 
-  auto emb_buf = std::make_unique<ScopedDeviceBuf>(cur_dev_id, sh_bytes);
+  void* emb_ptr = cur_scr().ensure(cur_scr().d_tok_emb, cur_scr().tok_emb_bytes, sh_bytes);
   if (embed_q_.weight.data && vocab_size_ > 0) {
     for (int t = 0; t < n; ++t) {
       int tid = static_cast<int>(tokens[t]) % vocab_size_;
-      uint8_t* dst = static_cast<uint8_t*>(emb_buf->ptr) + static_cast<size_t>(t) * one_h;
+      uint8_t* dst = static_cast<uint8_t*>(emb_ptr) + static_cast<size_t>(t) * one_h;
       kernels::launch_quant_embed_lookup(embed_q_.weight.data, embed_q_.scales.data,
                                          embed_q_.biases.data, tid, dst, H,
                                          embed_q_.q.bits, embed_q_.q.group_size,
@@ -1829,52 +1907,57 @@ void GenericModelCuda::forward_inkling_tokens(
       int tid = static_cast<int>(tokens[t]) % vocab_size_;
       const uint8_t* src = static_cast<const uint8_t*>(embed_tokens_.data) +
                            static_cast<size_t>(tid) * one_h;
-      uint8_t* dst = static_cast<uint8_t*>(emb_buf->ptr) + static_cast<size_t>(t) * one_h;
+      uint8_t* dst = static_cast<uint8_t*>(emb_ptr) + static_cast<size_t>(t) * one_h;
       VX_CUDA_CHECK(cudaMemcpyAsync(dst, src, one_h, cudaMemcpyDeviceToDevice, cur_stream()));
     }
   } else {
-    VX_CUDA_CHECK(cudaMemsetAsync(emb_buf->ptr, 0, sh_bytes, cur_stream()));
+    VX_CUDA_CHECK(cudaMemsetAsync(emb_ptr, 0, sh_bytes, cur_stream()));
   }
   if (embed_norm_.data) {
-    TensorView tv_e{emb_buf->ptr, dt, {n, H}, 0};
+    TensorView tv_e{emb_ptr, dt, {n, H}, 0};
     rms_norm(tv_e, embed_norm_, rms_eps_, tv_e);
   }
 
-  auto banks_buf = std::make_unique<ScopedDeviceBuf>(cur_dev_id, static_cast<size_t>(max_banks) * sh_bytes);
+  void* banks_ptr = cur_scr().ensure(cur_scr().d_tok_banks, cur_scr().tok_banks_bytes,
+                                     static_cast<size_t>(max_banks) * sh_bytes);
   int num_banks = 1;
-  kernels::launch_rms_norm_no_gamma(emb_buf->ptr, banks_buf->ptr, n, H, rms_eps_, is_bf16, cur_stream());
+  kernels::launch_rms_norm_no_gamma(emb_ptr, banks_ptr, n, H, rms_eps_, is_bf16, cur_stream());
 
-  auto partial_buf = std::make_unique<ScopedDeviceBuf>(cur_dev_id, sh_bytes);
+  void* partial_ptr = cur_scr().ensure(cur_scr().d_tok_partial, cur_scr().tok_partial_bytes, sh_bytes);
   bool has_partial = false;
 
-  std::unique_ptr<ScopedDeviceBuf> prelude_banks_buf;
+  void* prelude_banks_ptr = nullptr;
   int prelude_num_banks = 0;
-  std::unique_ptr<ScopedDeviceBuf> prev_sn_buf;
+  void* prev_sn_ptr = nullptr;
   int prev_sn_count = 0;
 
   auto migrate_state_to = [&](int next_dev) {
     if (next_dev == cur_dev) return;
     int next_id = ctx_.device(next_dev).caps.device_id;
-    auto nb = std::make_unique<ScopedDeviceBuf>(next_id, static_cast<size_t>(max_banks) * sh_bytes);
-    copy_between_devices(cur_dev, banks_buf->ptr, next_dev, nb->ptr,
+    auto& nscr = dev_scratch_[static_cast<size_t>(next_dev)];
+    void* nb = nscr.ensure(nscr.d_tok_banks, nscr.tok_banks_bytes,
+                           static_cast<size_t>(max_banks) * sh_bytes);
+    copy_between_devices(cur_dev, banks_ptr, next_dev, nb,
                          static_cast<size_t>(num_banks) * sh_bytes);
-    banks_buf = std::move(nb);
+    banks_ptr = nb;
 
-    auto np = std::make_unique<ScopedDeviceBuf>(next_id, sh_bytes);
-    if (has_partial) copy_between_devices(cur_dev, partial_buf->ptr, next_dev, np->ptr, sh_bytes);
-    partial_buf = std::move(np);
+    void* np = nscr.ensure(nscr.d_tok_partial, nscr.tok_partial_bytes, sh_bytes);
+    if (has_partial) copy_between_devices(cur_dev, partial_ptr, next_dev, np, sh_bytes);
+    partial_ptr = np;
 
-    if (prelude_banks_buf && prelude_num_banks > 0) {
-      auto npre = std::make_unique<ScopedDeviceBuf>(next_id, static_cast<size_t>(prelude_num_banks) * sh_bytes);
-      copy_between_devices(cur_dev, prelude_banks_buf->ptr, next_dev, npre->ptr,
+    if (prelude_banks_ptr && prelude_num_banks > 0) {
+      void* npre = nscr.ensure(nscr.d_tok_prelude_banks, nscr.tok_prelude_banks_bytes,
+                               static_cast<size_t>(prelude_num_banks) * sh_bytes);
+      copy_between_devices(cur_dev, prelude_banks_ptr, next_dev, npre,
                            static_cast<size_t>(prelude_num_banks) * sh_bytes);
-      prelude_banks_buf = std::move(npre);
+      prelude_banks_ptr = npre;
     }
-    if (prev_sn_buf && prev_sn_count > 0) {
-      auto nprev = std::make_unique<ScopedDeviceBuf>(next_id, static_cast<size_t>(prev_sn_count) * sh_bytes);
-      copy_between_devices(cur_dev, prev_sn_buf->ptr, next_dev, nprev->ptr,
+    if (prev_sn_ptr && prev_sn_count > 0) {
+      void* nprev = nscr.ensure(nscr.d_tok_prev_sn, nscr.tok_prev_sn_bytes,
+                                static_cast<size_t>(prev_sn_count) * sh_bytes);
+      copy_between_devices(cur_dev, prev_sn_ptr, next_dev, nprev,
                            static_cast<size_t>(prev_sn_count) * sh_bytes);
-      prev_sn_buf = std::move(nprev);
+      prev_sn_ptr = nprev;
     }
     cur_dev = next_dev;
     cur_dev_id = next_id;
@@ -1902,21 +1985,23 @@ void GenericModelCuda::forward_inkling_tokens(
     const auto& ld = layers_[static_cast<size_t>(l)];
     migrate_state_to(ld.device_idx);
     cudaStream_t stream = cur_stream();
+    auto& scr = cur_scr();
 
-    if (looped_ && l == loop_core_start_ && pass > 0 && prelude_banks_buf) {
+    if (looped_ && l == loop_core_start_ && pass > 0 && prelude_banks_ptr) {
       if (num_banks > prelude_num_banks) {
         prev_sn_count = num_banks - prelude_num_banks;
-        prev_sn_buf = std::make_unique<ScopedDeviceBuf>(cur_dev_id, static_cast<size_t>(prev_sn_count) * sh_bytes);
-        const uint8_t* src = static_cast<const uint8_t*>(banks_buf->ptr) +
+        prev_sn_ptr = scr.ensure(scr.d_tok_prev_sn, scr.tok_prev_sn_bytes,
+                                 static_cast<size_t>(prev_sn_count) * sh_bytes);
+        const uint8_t* src = static_cast<const uint8_t*>(banks_ptr) +
                              static_cast<size_t>(prelude_num_banks) * sh_bytes;
-        VX_CUDA_CHECK(cudaMemcpyAsync(prev_sn_buf->ptr, src,
+        VX_CUDA_CHECK(cudaMemcpyAsync(prev_sn_ptr, src,
                                       static_cast<size_t>(prev_sn_count) * sh_bytes,
                                       cudaMemcpyDeviceToDevice, stream));
       } else {
-        prev_sn_buf.reset();
+        prev_sn_ptr = nullptr;
         prev_sn_count = 0;
       }
-      VX_CUDA_CHECK(cudaMemcpyAsync(banks_buf->ptr, prelude_banks_buf->ptr,
+      VX_CUDA_CHECK(cudaMemcpyAsync(banks_ptr, prelude_banks_ptr,
                                     static_cast<size_t>(prelude_num_banks) * sh_bytes,
                                     cudaMemcpyDeviceToDevice, stream));
       num_banks = prelude_num_banks;
@@ -1926,27 +2011,27 @@ void GenericModelCuda::forward_inkling_tokens(
     // Capture target feature at visit v (before executing visit v) if in target_layer_ids
     if (active_feats) {
       const void* feat_src = has_partial
-                                 ? partial_buf->ptr
-                                 : (static_cast<const uint8_t*>(banks_buf->ptr) +
+                                 ? partial_ptr
+                                 : (static_cast<const uint8_t*>(banks_ptr) +
                                     static_cast<size_t>(num_banks - 1) * sh_bytes);
       capture_feature_at(static_cast<int>(v), feat_src);
     }
 
-    ScopedDeviceBuf d_pnorm(cur_dev_id, sh_bytes);
+    void* d_pnorm = scr.ensure(scr.d_tok_pnorm, scr.tok_pnorm_bytes, sh_bytes);
     const void* pnorm_ptr = nullptr;
     if (has_partial) {
-      kernels::launch_rms_norm_no_gamma(partial_buf->ptr, d_pnorm.ptr, n, H, rms_eps_, is_bf16, stream);
-      pnorm_ptr = d_pnorm.ptr;
+      kernels::launch_rms_norm_no_gamma(partial_ptr, d_pnorm, n, H, rms_eps_, is_bf16, stream);
+      pnorm_ptr = d_pnorm;
     }
 
-    const bool has_msg = (pass > 0 && ld.loop_gate.present && prev_sn_buf && prev_sn_count > 0);
+    const bool has_msg = (pass > 0 && ld.loop_gate.present && prev_sn_ptr && prev_sn_count > 0);
     const bool three_q = (ld.attn_res_q_f32.data && ld.attn_res_q_f32.shape.size() == 2 &&
                           ld.attn_res_q_f32.shape[0] == 3);
 
-    ScopedDeviceBuf d_xq(cur_dev_id, sh_bytes);
-    ScopedDeviceBuf d_xk(cur_dev_id, sh_bytes);
-    ScopedDeviceBuf d_xv(cur_dev_id, sh_bytes);
-    ScopedDeviceBuf d_attn_out(cur_dev_id, sh_bytes);
+    void* d_xq = scr.ensure(scr.d_tok_xq, scr.tok_xq_bytes, sh_bytes);
+    void* d_xk = scr.ensure(scr.d_tok_xk, scr.tok_xk_bytes, sh_bytes);
+    void* d_xv = scr.ensure(scr.d_tok_xv, scr.tok_xv_bytes, sh_bytes);
+    void* d_attn_out = scr.ensure(scr.d_tok_attn_out, scr.tok_attn_out_bytes, sh_bytes);
     VisitConvVerifyRec* vrec = conv_verify_rec ? &(*conv_verify_rec)[v] : nullptr;
     if (vrec) {
       vrec->device_id = cur_dev_id;
@@ -1965,134 +2050,138 @@ void GenericModelCuda::forward_inkling_tokens(
 
     if (three_q) {
       const float* q3 = static_cast<const float*>(ld.attn_res_q_f32.data);
-      kernels::launch_attn_res_mix(banks_buf->ptr, num_banks, pnorm_ptr, q3 + 0 * H, d_xq.ptr, n, H, is_bf16, stream);
-      kernels::launch_attn_res_mix(banks_buf->ptr, num_banks, pnorm_ptr, q3 + 1 * H, d_xk.ptr, n, H, is_bf16, stream);
-      kernels::launch_attn_res_mix(banks_buf->ptr, num_banks, pnorm_ptr, q3 + 2 * H, d_xv.ptr, n, H, is_bf16, stream);
+      kernels::launch_attn_res_mix(banks_ptr, num_banks, pnorm_ptr, q3 + 0 * H, d_xq, n, H, is_bf16, stream);
+      kernels::launch_attn_res_mix(banks_ptr, num_banks, pnorm_ptr, q3 + 1 * H, d_xk, n, H, is_bf16, stream);
+      kernels::launch_attn_res_mix(banks_ptr, num_banks, pnorm_ptr, q3 + 2 * H, d_xv, n, H, is_bf16, stream);
       if (has_msg) {
-        ScopedDeviceBuf tmp_q(cur_dev_id, sh_bytes), tmp_k(cur_dev_id, sh_bytes), tmp_v(cur_dev_id, sh_bytes);
-        apply_loop_msg_cuda(d_xq.ptr, prev_sn_buf->ptr, prev_sn_count, ld.loop_gate, 0, tmp_q.ptr, n, cur_dev, is_bf16, stream);
-        apply_loop_msg_cuda(d_xk.ptr, prev_sn_buf->ptr, prev_sn_count, ld.loop_gate, 1, tmp_k.ptr, n, cur_dev, is_bf16, stream);
-        apply_loop_msg_cuda(d_xv.ptr, prev_sn_buf->ptr, prev_sn_count, ld.loop_gate, 2, tmp_v.ptr, n, cur_dev, is_bf16, stream);
-        VX_CUDA_CHECK(cudaMemcpyAsync(d_xq.ptr, tmp_q.ptr, sh_bytes, cudaMemcpyDeviceToDevice, stream));
-        VX_CUDA_CHECK(cudaMemcpyAsync(d_xk.ptr, tmp_k.ptr, sh_bytes, cudaMemcpyDeviceToDevice, stream));
-        VX_CUDA_CHECK(cudaMemcpyAsync(d_xv.ptr, tmp_v.ptr, sh_bytes, cudaMemcpyDeviceToDevice, stream));
+        void* tmp_q = scr.ensure(scr.d_tok_tmp_q, scr.tok_tmp_q_bytes, sh_bytes);
+        void* tmp_k = scr.ensure(scr.d_tok_tmp_k, scr.tok_tmp_k_bytes, sh_bytes);
+        void* tmp_v = scr.ensure(scr.d_tok_tmp_v, scr.tok_tmp_v_bytes, sh_bytes);
+        apply_loop_msg_cuda(d_xq, prev_sn_ptr, prev_sn_count, ld.loop_gate, 0, tmp_q, n, cur_dev, is_bf16, stream);
+        apply_loop_msg_cuda(d_xk, prev_sn_ptr, prev_sn_count, ld.loop_gate, 1, tmp_k, n, cur_dev, is_bf16, stream);
+        apply_loop_msg_cuda(d_xv, prev_sn_ptr, prev_sn_count, ld.loop_gate, 2, tmp_v, n, cur_dev, is_bf16, stream);
+        VX_CUDA_CHECK(cudaMemcpyAsync(d_xq, tmp_q, sh_bytes, cudaMemcpyDeviceToDevice, stream));
+        VX_CUDA_CHECK(cudaMemcpyAsync(d_xk, tmp_k, sh_bytes, cudaMemcpyDeviceToDevice, stream));
+        VX_CUDA_CHECK(cudaMemcpyAsync(d_xv, tmp_v, sh_bytes, cudaMemcpyDeviceToDevice, stream));
       }
-      norm_with(d_xq.ptr, ld.q_in_norm);
-      norm_with(d_xk.ptr, ld.k_in_norm);
-      norm_with(d_xv.ptr, ld.v_in_norm);
-      forward_inkling_mixer(l, static_cast<int>(v), st, d_xq.ptr, d_xk.ptr, d_xv.ptr,
-                            d_attn_out.ptr, n, is_bf16, stream, vrec);
+      norm_with(d_xq, ld.q_in_norm);
+      norm_with(d_xk, ld.k_in_norm);
+      norm_with(d_xv, ld.v_in_norm);
+      forward_inkling_mixer(l, static_cast<int>(v), st, d_xq, d_xk, d_xv,
+                            d_attn_out, n, is_bf16, stream, vrec);
     } else {
       if (ld.attn_res_q_f32.data) {
-        kernels::launch_attn_res_mix(banks_buf->ptr, num_banks, pnorm_ptr,
+        kernels::launch_attn_res_mix(banks_ptr, num_banks, pnorm_ptr,
                                      static_cast<const float*>(ld.attn_res_q_f32.data),
-                                     d_xq.ptr, n, H, is_bf16, stream);
+                                     d_xq, n, H, is_bf16, stream);
       } else if (has_partial) {
-        VX_CUDA_CHECK(cudaMemcpyAsync(d_xq.ptr, partial_buf->ptr, sh_bytes, cudaMemcpyDeviceToDevice, stream));
+        VX_CUDA_CHECK(cudaMemcpyAsync(d_xq, partial_ptr, sh_bytes, cudaMemcpyDeviceToDevice, stream));
       } else {
-        const uint8_t* last_b = static_cast<const uint8_t*>(banks_buf->ptr) +
+        const uint8_t* last_b = static_cast<const uint8_t*>(banks_ptr) +
                                 static_cast<size_t>(num_banks - 1) * sh_bytes;
-        VX_CUDA_CHECK(cudaMemcpyAsync(d_xq.ptr, last_b, sh_bytes, cudaMemcpyDeviceToDevice, stream));
+        VX_CUDA_CHECK(cudaMemcpyAsync(d_xq, last_b, sh_bytes, cudaMemcpyDeviceToDevice, stream));
       }
 
       if (has_msg) {
-        ScopedDeviceBuf tmp_q(cur_dev_id, sh_bytes);
-        apply_loop_msg_cuda(d_xq.ptr, prev_sn_buf->ptr, prev_sn_count, ld.loop_gate, 0, tmp_q.ptr, n, cur_dev, is_bf16, stream);
-        apply_loop_msg_cuda(d_xq.ptr, prev_sn_buf->ptr, prev_sn_count, ld.loop_gate, 1, d_xk.ptr, n, cur_dev, is_bf16, stream);
-        apply_loop_msg_cuda(d_xq.ptr, prev_sn_buf->ptr, prev_sn_count, ld.loop_gate, 2, d_xv.ptr, n, cur_dev, is_bf16, stream);
-        VX_CUDA_CHECK(cudaMemcpyAsync(d_xq.ptr, tmp_q.ptr, sh_bytes, cudaMemcpyDeviceToDevice, stream));
-        norm_with(d_xq.ptr, ld.q_in_norm);
-        norm_with(d_xk.ptr, ld.k_in_norm);
-        norm_with(d_xv.ptr, ld.v_in_norm);
-        forward_inkling_mixer(l, static_cast<int>(v), st, d_xq.ptr, d_xk.ptr, d_xv.ptr,
-                              d_attn_out.ptr, n, is_bf16, stream, vrec);
+        void* tmp_q = scr.ensure(scr.d_tok_tmp_q, scr.tok_tmp_q_bytes, sh_bytes);
+        apply_loop_msg_cuda(d_xq, prev_sn_ptr, prev_sn_count, ld.loop_gate, 0, tmp_q, n, cur_dev, is_bf16, stream);
+        apply_loop_msg_cuda(d_xq, prev_sn_ptr, prev_sn_count, ld.loop_gate, 1, d_xk, n, cur_dev, is_bf16, stream);
+        apply_loop_msg_cuda(d_xq, prev_sn_ptr, prev_sn_count, ld.loop_gate, 2, d_xv, n, cur_dev, is_bf16, stream);
+        VX_CUDA_CHECK(cudaMemcpyAsync(d_xq, tmp_q, sh_bytes, cudaMemcpyDeviceToDevice, stream));
+        norm_with(d_xq, ld.q_in_norm);
+        norm_with(d_xk, ld.k_in_norm);
+        norm_with(d_xv, ld.v_in_norm);
+        forward_inkling_mixer(l, static_cast<int>(v), st, d_xq, d_xk, d_xv,
+                              d_attn_out, n, is_bf16, stream, vrec);
       } else if (ld.q_in_norm.data && ld.k_in_norm.data && ld.v_in_norm.data) {
-        VX_CUDA_CHECK(cudaMemcpyAsync(d_xk.ptr, d_xq.ptr, sh_bytes, cudaMemcpyDeviceToDevice, stream));
-        VX_CUDA_CHECK(cudaMemcpyAsync(d_xv.ptr, d_xq.ptr, sh_bytes, cudaMemcpyDeviceToDevice, stream));
-        norm_with(d_xq.ptr, ld.q_in_norm);
-        norm_with(d_xk.ptr, ld.k_in_norm);
-        norm_with(d_xv.ptr, ld.v_in_norm);
-        forward_inkling_mixer(l, static_cast<int>(v), st, d_xq.ptr, d_xk.ptr, d_xv.ptr,
-                              d_attn_out.ptr, n, is_bf16, stream, vrec);
+        VX_CUDA_CHECK(cudaMemcpyAsync(d_xk, d_xq, sh_bytes, cudaMemcpyDeviceToDevice, stream));
+        VX_CUDA_CHECK(cudaMemcpyAsync(d_xv, d_xq, sh_bytes, cudaMemcpyDeviceToDevice, stream));
+        norm_with(d_xq, ld.q_in_norm);
+        norm_with(d_xk, ld.k_in_norm);
+        norm_with(d_xv, ld.v_in_norm);
+        forward_inkling_mixer(l, static_cast<int>(v), st, d_xq, d_xk, d_xv,
+                              d_attn_out, n, is_bf16, stream, vrec);
       } else {
-        norm_with(d_xq.ptr, ld.input_norm);
-        forward_inkling_mixer(l, static_cast<int>(v), st, d_xq.ptr, d_xq.ptr, d_xq.ptr,
-                              d_attn_out.ptr, n, is_bf16, stream, vrec);
+        norm_with(d_xq, ld.input_norm);
+        forward_inkling_mixer(l, static_cast<int>(v), st, d_xq, d_xq, d_xq,
+                              d_attn_out, n, is_bf16, stream, vrec);
       }
     }
 
     if (ld.attn_sconv.data && st.visit_convs[v]->d_attn_sconv) {
-      if (vrec) record_conv_history(vrec->attn_s_hist, st.visit_convs[v]->d_attn_sconv, d_attn_out.ptr, n, one_h, stream);
-      ScopedDeviceBuf d_sc_out(cur_dev_id, sh_bytes);
-      kernels::launch_short_conv4(d_attn_out.ptr, ld.attn_sconv.data, nullptr,
-                                  st.visit_convs[v]->d_attn_sconv, d_sc_out.ptr,
+      if (vrec) record_conv_history(vrec->attn_s_hist, st.visit_convs[v]->d_attn_sconv, d_attn_out, n, one_h, stream);
+      void* d_sc_out = scr.ensure(scr.d_tok_sc_out, scr.tok_sc_out_bytes, sh_bytes);
+      kernels::launch_short_conv4(d_attn_out, ld.attn_sconv.data, nullptr,
+                                  st.visit_convs[v]->d_attn_sconv, d_sc_out,
                                   n, H, is_bf16, stream);
-      VX_CUDA_CHECK(cudaMemcpyAsync(d_attn_out.ptr, d_sc_out.ptr, sh_bytes, cudaMemcpyDeviceToDevice, stream));
+      VX_CUDA_CHECK(cudaMemcpyAsync(d_attn_out, d_sc_out, sh_bytes, cudaMemcpyDeviceToDevice, stream));
     }
 
     if (has_partial) {
-      kernels::launch_add_residual(partial_buf->ptr, d_attn_out.ptr, n * H, is_bf16, stream);
+      kernels::launch_add_residual(partial_ptr, d_attn_out, n * H, is_bf16, stream);
     } else {
-      VX_CUDA_CHECK(cudaMemcpyAsync(partial_buf->ptr, d_attn_out.ptr, sh_bytes, cudaMemcpyDeviceToDevice, stream));
+      VX_CUDA_CHECK(cudaMemcpyAsync(partial_ptr, d_attn_out, sh_bytes, cudaMemcpyDeviceToDevice, stream));
       has_partial = true;
     }
 
-    ScopedDeviceBuf d_mlp_in(cur_dev_id, sh_bytes);
+    void* d_mlp_in = scr.ensure(scr.d_tok_mlp_in, scr.tok_mlp_in_bytes, sh_bytes);
     if (ld.mlp_res_q_f32.data) {
-      kernels::launch_rms_norm_no_gamma(partial_buf->ptr, d_pnorm.ptr, n, H, rms_eps_, is_bf16, stream);
-      kernels::launch_attn_res_mix(banks_buf->ptr, num_banks, d_pnorm.ptr,
+      kernels::launch_rms_norm_no_gamma(partial_ptr, d_pnorm, n, H, rms_eps_, is_bf16, stream);
+      kernels::launch_attn_res_mix(banks_ptr, num_banks, d_pnorm,
                                    static_cast<const float*>(ld.mlp_res_q_f32.data),
-                                   d_mlp_in.ptr, n, H, is_bf16, stream);
+                                   d_mlp_in, n, H, is_bf16, stream);
     } else {
-      VX_CUDA_CHECK(cudaMemcpyAsync(d_mlp_in.ptr, partial_buf->ptr, sh_bytes, cudaMemcpyDeviceToDevice, stream));
+      VX_CUDA_CHECK(cudaMemcpyAsync(d_mlp_in, partial_ptr, sh_bytes, cudaMemcpyDeviceToDevice, stream));
     }
     if (has_msg) {
-      ScopedDeviceBuf tmp_m(cur_dev_id, sh_bytes);
-      apply_loop_msg_cuda(d_mlp_in.ptr, prev_sn_buf->ptr, prev_sn_count, ld.loop_gate, 3,
-                          tmp_m.ptr, n, cur_dev, is_bf16, stream);
-      VX_CUDA_CHECK(cudaMemcpyAsync(d_mlp_in.ptr, tmp_m.ptr, sh_bytes, cudaMemcpyDeviceToDevice, stream));
+      void* tmp_m = scr.ensure(scr.d_tok_tmp_q, scr.tok_tmp_q_bytes, sh_bytes);
+      apply_loop_msg_cuda(d_mlp_in, prev_sn_ptr, prev_sn_count, ld.loop_gate, 3,
+                          tmp_m, n, cur_dev, is_bf16, stream);
+      VX_CUDA_CHECK(cudaMemcpyAsync(d_mlp_in, tmp_m, sh_bytes, cudaMemcpyDeviceToDevice, stream));
     }
     if (ld.post_attn_norm.data) {
-      TensorView tv_m{d_mlp_in.ptr, dt, {n, H}, cur_dev};
+      TensorView tv_m{d_mlp_in, dt, {n, H}, cur_dev};
       rms_norm(tv_m, ld.post_attn_norm, rms_eps_, tv_m);
     }
 
-    ScopedDeviceBuf d_mlp_out(cur_dev_id, sh_bytes);
+    void* d_mlp_out = scr.ensure(scr.d_tok_mlp_out, scr.tok_mlp_out_bytes, sh_bytes);
     if ((ld.mlp_type == "moe.inkling2_sigmoid" || ld.mlp_type == "moe.softmax_topk") &&
         ld.router.weight.data && ld.moe_cfg.num_experts > 0) {
-      ScopedDeviceBuf d_rlog(cur_dev_id, static_cast<size_t>(n * ld.moe_cfg.num_experts) * 2);
-      TensorView tv_min{d_mlp_in.ptr, dt, {n, H}, cur_dev};
-      TensorView tv_rlog{d_rlog.ptr, dt, {n, ld.moe_cfg.num_experts}, cur_dev};
-      TensorView tv_mout{d_mlp_out.ptr, dt, {n, H}, cur_dev};
+      void* d_rlog = scr.ensure(scr.d_tok_rlog, scr.tok_rlog_bytes,
+                                static_cast<size_t>(n * ld.moe_cfg.num_experts) * 2);
+      TensorView tv_min{d_mlp_in, dt, {n, H}, cur_dev};
+      TensorView tv_rlog{d_rlog, dt, {n, ld.moe_cfg.num_experts}, cur_dev};
+      TensorView tv_mout{d_mlp_out, dt, {n, H}, cur_dev};
       qlinear(tv_min, ld.router, tv_rlog);
       moe_hybrid_forward(l, tv_min, tv_rlog, ld.moe_cfg, tv_mout);
     } else {
-      VX_CUDA_CHECK(cudaMemsetAsync(d_mlp_out.ptr, 0, sh_bytes, stream));
+      VX_CUDA_CHECK(cudaMemsetAsync(d_mlp_out, 0, sh_bytes, stream));
     }
 
     if (ld.mlp_sconv.data && st.visit_convs[v]->d_mlp_sconv) {
-      if (vrec) record_conv_history(vrec->mlp_s_hist, st.visit_convs[v]->d_mlp_sconv, d_mlp_out.ptr, n, one_h, stream);
-      ScopedDeviceBuf d_sc_out(cur_dev_id, sh_bytes);
-      kernels::launch_short_conv4(d_mlp_out.ptr, ld.mlp_sconv.data, nullptr,
-                                  st.visit_convs[v]->d_mlp_sconv, d_sc_out.ptr,
+      if (vrec) record_conv_history(vrec->mlp_s_hist, st.visit_convs[v]->d_mlp_sconv, d_mlp_out, n, one_h, stream);
+      void* d_sc_out = scr.ensure(scr.d_tok_sc_out, scr.tok_sc_out_bytes, sh_bytes);
+      kernels::launch_short_conv4(d_mlp_out, ld.mlp_sconv.data, nullptr,
+                                  st.visit_convs[v]->d_mlp_sconv, d_sc_out,
                                   n, H, is_bf16, stream);
-      VX_CUDA_CHECK(cudaMemcpyAsync(d_mlp_out.ptr, d_sc_out.ptr, sh_bytes, cudaMemcpyDeviceToDevice, stream));
+      VX_CUDA_CHECK(cudaMemcpyAsync(d_mlp_out, d_sc_out, sh_bytes, cudaMemcpyDeviceToDevice, stream));
     }
 
-    kernels::launch_add_residual(partial_buf->ptr, d_mlp_out.ptr, n * H, is_bf16, stream);
+    kernels::launch_add_residual(partial_ptr, d_mlp_out, n * H, is_bf16, stream);
 
     const bool at_block_end = (res_block_size_ > 0 && ((l + 1) % res_block_size_ == 0));
     if (at_block_end && num_banks < max_banks) {
-      uint8_t* dst = static_cast<uint8_t*>(banks_buf->ptr) + static_cast<size_t>(num_banks) * sh_bytes;
-      kernels::launch_rms_norm_no_gamma(partial_buf->ptr, dst, n, H, rms_eps_, is_bf16, stream);
+      uint8_t* dst = static_cast<uint8_t*>(banks_ptr) + static_cast<size_t>(num_banks) * sh_bytes;
+      kernels::launch_rms_norm_no_gamma(partial_ptr, dst, n, H, rms_eps_, is_bf16, stream);
       ++num_banks;
       has_partial = false;
     }
 
     if (looped_ && l == loop_core_start_ - 1 && pass == 0) {
       prelude_num_banks = num_banks;
-      prelude_banks_buf = std::make_unique<ScopedDeviceBuf>(cur_dev_id, static_cast<size_t>(num_banks) * sh_bytes);
-      VX_CUDA_CHECK(cudaMemcpyAsync(prelude_banks_buf->ptr, banks_buf->ptr,
+      prelude_banks_ptr = scr.ensure(scr.d_tok_prelude_banks, scr.tok_prelude_banks_bytes,
+                                     static_cast<size_t>(num_banks) * sh_bytes);
+      VX_CUDA_CHECK(cudaMemcpyAsync(prelude_banks_ptr, banks_ptr,
                                     static_cast<size_t>(num_banks) * sh_bytes,
                                     cudaMemcpyDeviceToDevice, stream));
     }
@@ -2103,72 +2192,74 @@ void GenericModelCuda::forward_inkling_tokens(
   // Final mix + final_norm + lm_head on device 0
   migrate_state_to(0);
   cudaStream_t s0 = ctx_.device(0).compute_stream;
+  auto& scr0 = dev_scratch_[0];
 
   const bool need_all_final = return_all_logits || (active_feats != nullptr);
   if (need_all_final && n > 1) {
-    ScopedDeviceBuf d_final_all(ctx_.device(0).caps.device_id, sh_bytes);
-    ScopedDeviceBuf d_all_pnorm(ctx_.device(0).caps.device_id, sh_bytes);
+    void* d_final_all = scr0.ensure(scr0.d_tok_final_all, scr0.tok_final_all_bytes, sh_bytes);
+    void* d_all_pnorm = scr0.ensure(scr0.d_tok_pnorm, scr0.tok_pnorm_bytes, sh_bytes);
     const void* all_pnorm_ptr = nullptr;
     if (has_partial) {
-      kernels::launch_rms_norm_no_gamma(partial_buf->ptr, d_all_pnorm.ptr, n, H, rms_eps_, is_bf16, s0);
-      all_pnorm_ptr = d_all_pnorm.ptr;
+      kernels::launch_rms_norm_no_gamma(partial_ptr, d_all_pnorm, n, H, rms_eps_, is_bf16, s0);
+      all_pnorm_ptr = d_all_pnorm;
     }
     if (final_res_query_f32_.data) {
-      kernels::launch_attn_res_mix(banks_buf->ptr, num_banks, all_pnorm_ptr,
+      kernels::launch_attn_res_mix(banks_ptr, num_banks, all_pnorm_ptr,
                                    static_cast<const float*>(final_res_query_f32_.data),
-                                   d_final_all.ptr, n, H, is_bf16, s0);
+                                   d_final_all, n, H, is_bf16, s0);
     } else if (has_partial) {
-      VX_CUDA_CHECK(cudaMemcpyAsync(d_final_all.ptr, partial_buf->ptr, sh_bytes, cudaMemcpyDeviceToDevice, s0));
+      VX_CUDA_CHECK(cudaMemcpyAsync(d_final_all, partial_ptr, sh_bytes, cudaMemcpyDeviceToDevice, s0));
     } else {
-      const uint8_t* bsrc = static_cast<const uint8_t*>(banks_buf->ptr) +
+      const uint8_t* bsrc = static_cast<const uint8_t*>(banks_ptr) +
                             static_cast<size_t>(num_banks - 1) * sh_bytes;
-      VX_CUDA_CHECK(cudaMemcpyAsync(d_final_all.ptr, bsrc, sh_bytes, cudaMemcpyDeviceToDevice, s0));
+      VX_CUDA_CHECK(cudaMemcpyAsync(d_final_all, bsrc, sh_bytes, cudaMemcpyDeviceToDevice, s0));
     }
     if (final_norm_.data) {
-      TensorView tv_all{d_final_all.ptr, dt, {n, H}, 0};
+      TensorView tv_all{d_final_all, dt, {n, H}, 0};
       rms_norm(tv_all, final_norm_, rms_eps_, tv_all);
     }
     if (active_feats) {
-      capture_feature_at(static_cast<int>(visit_layer_.size()), d_final_all.ptr);
+      capture_feature_at(static_cast<int>(visit_layer_.size()), d_final_all);
     }
     if (return_all_logits && all_logits_out) {
       all_logits_out->resize(static_cast<size_t>(n));
       for (int t = 0; t < n; ++t) {
-        const uint8_t* h_t = static_cast<const uint8_t*>(d_final_all.ptr) + static_cast<size_t>(t) * one_h;
+        const uint8_t* h_t = static_cast<const uint8_t*>(d_final_all) + static_cast<size_t>(t) * one_h;
         lm_head_single_logits(h_t, (*all_logits_out)[static_cast<size_t>(t)], is_bf16, s0);
       }
       st.last_logits_f32 = all_logits_out->back();
     } else {
-      const uint8_t* h_last = static_cast<const uint8_t*>(d_final_all.ptr) + static_cast<size_t>(n - 1) * one_h;
+      const uint8_t* h_last = static_cast<const uint8_t*>(d_final_all) + static_cast<size_t>(n - 1) * one_h;
       lm_head_single_logits(h_last, st.last_logits_f32, is_bf16, s0);
     }
   } else {
     // Fast 1-token (or last-token-only) path with CUDA Graph capture for final_norm + lm_head + softcap
-    ScopedDeviceBuf d_last_banks(ctx_.device(0).caps.device_id, static_cast<size_t>(num_banks) * one_h);
+    void* d_last_banks = scr0.ensure(scr0.d_tok_last_banks, scr0.tok_last_banks_bytes,
+                                     static_cast<size_t>(num_banks) * one_h);
     for (int b = 0; b < num_banks; ++b) {
-      const uint8_t* src = static_cast<const uint8_t*>(banks_buf->ptr) +
+      const uint8_t* src = static_cast<const uint8_t*>(banks_ptr) +
                            static_cast<size_t>(b) * sh_bytes + static_cast<size_t>(n - 1) * one_h;
-      uint8_t* dst = static_cast<uint8_t*>(d_last_banks.ptr) + static_cast<size_t>(b) * one_h;
+      uint8_t* dst = static_cast<uint8_t*>(d_last_banks) + static_cast<size_t>(b) * one_h;
       VX_CUDA_CHECK(cudaMemcpyAsync(dst, src, one_h, cudaMemcpyDeviceToDevice, s0));
     }
 
-    ScopedDeviceBuf d_last_pnorm(ctx_.device(0).caps.device_id, one_h);
+    void* d_last_pnorm = scr0.ensure(scr0.d_tok_pnorm, scr0.tok_pnorm_bytes, one_h);
     const void* last_pnorm_ptr = nullptr;
     if (has_partial) {
-      const uint8_t* psrc = static_cast<const uint8_t*>(partial_buf->ptr) + static_cast<size_t>(n - 1) * one_h;
-      kernels::launch_rms_norm_no_gamma(psrc, d_last_pnorm.ptr, 1, H, rms_eps_, is_bf16, s0);
-      last_pnorm_ptr = d_last_pnorm.ptr;
+      const uint8_t* psrc = static_cast<const uint8_t*>(partial_ptr) + static_cast<size_t>(n - 1) * one_h;
+      kernels::launch_rms_norm_no_gamma(psrc, d_last_pnorm, 1, H, rms_eps_, is_bf16, s0);
+      last_pnorm_ptr = d_last_pnorm;
     }
 
     if (final_res_query_f32_.data) {
-      kernels::launch_attn_res_mix(d_last_banks.ptr, num_banks, last_pnorm_ptr,
+      kernels::launch_attn_res_mix(d_last_banks, num_banks, last_pnorm_ptr,
                                    static_cast<const float*>(final_res_query_f32_.data),
                                    d_hidden_bufs_[0], 1, H, is_bf16, s0);
     } else if (has_partial) {
-      const uint8_t* psrc = static_cast<const uint8_t*>(partial_buf->ptr) + static_cast<size_t>(n - 1) * one_h;
+      const uint8_t* psrc = static_cast<const uint8_t*>(partial_ptr) + static_cast<size_t>(n - 1) * one_h;
       VX_CUDA_CHECK(cudaMemcpyAsync(d_hidden_bufs_[0], psrc, one_h, cudaMemcpyDeviceToDevice, s0));
     } else {
-      const uint8_t* bsrc = static_cast<const uint8_t*>(d_last_banks.ptr) +
+      const uint8_t* bsrc = static_cast<const uint8_t*>(d_last_banks) +
                             static_cast<size_t>(num_banks - 1) * one_h;
       VX_CUDA_CHECK(cudaMemcpyAsync(d_hidden_bufs_[0], bsrc, one_h, cudaMemcpyDeviceToDevice, s0));
     }
@@ -2285,33 +2376,35 @@ void GenericModelCuda::forward_layer(int layer_idx, CudaSessionState& st, void* 
     kv.append_kv(d_k.ptr, d_v.ptr, seq_len, is_bf16, stream);
     const int kv_len = static_cast<int>(kv.offset());
 
-    const void* k_ptr = nullptr;
-    const void* v_ptr = nullptr;
-    std::unique_ptr<ScopedDeviceBuf> k_cat, v_cat;
     if (kv.pages().size() == 1) {
-      k_ptr = kv.pages()[0].d_k;
-      v_ptr = kv.pages()[0].d_v;
+      kernels::launch_rel_sink_attn(d_q.ptr, kv.pages()[0].d_k, kv.pages()[0].d_v,
+                                    nullptr, nullptr, d_attn.ptr,
+                                    nqh, nkvh, hd, seq_len, kv_len, 0,
+                                    ld.attn_params.scale, is_bf16, stream,
+                                    ld.attn_params.sliding_window);
     } else {
-      const size_t tok_bytes = static_cast<size_t>(nkvh * hd) * 2;
-      k_cat = std::make_unique<ScopedDeviceBuf>(dev_id, static_cast<size_t>(kv_len) * tok_bytes);
-      v_cat = std::make_unique<ScopedDeviceBuf>(dev_id, static_cast<size_t>(kv_len) * tok_bytes);
-      size_t off = 0;
-      for (const auto& pg : kv.pages()) {
-        size_t nb = static_cast<size_t>(pg.len) * tok_bytes;
-        VX_CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(k_cat->ptr) + off, pg.d_k, nb,
-                                      cudaMemcpyDeviceToDevice, stream));
-        VX_CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(v_cat->ptr) + off, pg.d_v, nb,
-                                      cudaMemcpyDeviceToDevice, stream));
-        off += nb;
+      auto& scr = dev_scratch_[static_cast<size_t>(dev_idx)];
+      const size_t npg = kv.pages().size();
+      std::vector<const void*> h_k_ptrs(npg), h_v_ptrs(npg);
+      for (size_t p = 0; p < npg; ++p) {
+        h_k_ptrs[p] = kv.pages()[p].d_k;
+        h_v_ptrs[p] = kv.pages()[p].d_v;
       }
-      k_ptr = k_cat->ptr;
-      v_ptr = v_cat->ptr;
+      const size_t ptr_bytes = npg * sizeof(const void*);
+      void* d_kp_tbl = scr.ensure(scr.d_kv_k_ptrs, scr.kv_k_ptrs_bytes, ptr_bytes);
+      void* d_vp_tbl = scr.ensure(scr.d_kv_v_ptrs, scr.kv_v_ptrs_bytes, ptr_bytes);
+      VX_CUDA_CHECK(cudaMemcpyAsync(d_kp_tbl, h_k_ptrs.data(), ptr_bytes, cudaMemcpyHostToDevice, stream));
+      VX_CUDA_CHECK(cudaMemcpyAsync(d_vp_tbl, h_v_ptrs.data(), ptr_bytes, cudaMemcpyHostToDevice, stream));
+      kernels::launch_rel_sink_attn_paged(
+          d_q.ptr,
+          static_cast<const void* const*>(d_kp_tbl),
+          static_cast<const void* const*>(d_vp_tbl),
+          kv.policy().page_tokens,
+          nullptr, nullptr, d_attn.ptr,
+          nqh, nkvh, hd, seq_len, kv_len, 0,
+          ld.attn_params.scale, is_bf16, stream,
+          ld.attn_params.sliding_window);
     }
-
-    kernels::launch_rel_sink_attn(d_q.ptr, k_ptr, v_ptr, nullptr, nullptr, d_attn.ptr,
-                                  nqh, nkvh, hd, seq_len, kv_len, 0,
-                                  ld.attn_params.scale, is_bf16, stream,
-                                  ld.attn_params.sliding_window);
 
     TensorView tv_attn{d_attn.ptr, dt, {seq_len, nqh * hd}, dev_idx};
     TensorView tv_oproj{d_oproj.ptr, dt, {seq_len, H}, dev_idx};

@@ -251,6 +251,53 @@ class GenericModelCuda final : public IBackendOps {
     void* d_moe_cpu_f32 = nullptr; size_t moe_cpu_f32_bytes = 0;
     void* d_moe_ep_x = nullptr;    size_t moe_ep_x_bytes = 0;
     void* d_moe_ep_f32 = nullptr;  size_t moe_ep_f32_bytes = 0;
+    // Paged KV pointer tables
+    void* d_kv_k_ptrs = nullptr;   size_t kv_k_ptrs_bytes = 0;
+    void* d_kv_v_ptrs = nullptr;   size_t kv_v_ptrs_bytes = 0;
+    // apply_loop_msg_cuda reusable scratch
+    void* d_lm_msg = nullptr;      size_t lm_msg_bytes = 0;
+    void* d_lm_mrms = nullptr;     size_t lm_mrms_bytes = 0;
+    void* d_lm_xrms = nullptr;     size_t lm_xrms_bytes = 0;
+    void* d_lm_h0 = nullptr;       size_t lm_h0_bytes = 0;
+    void* d_lm_h1 = nullptr;       size_t lm_h1_bytes = 0;
+    void* d_lm_gf = nullptr;       size_t lm_gf_bytes = 0;
+    // forward_inkling_mixer reusable scratch
+    void* d_mx_q = nullptr;        size_t mx_q_bytes = 0;
+    void* d_mx_k = nullptr;        size_t mx_k_bytes = 0;
+    void* d_mx_v = nullptr;        size_t mx_v_bytes = 0;
+    void* d_mx_r = nullptr;        size_t mx_r_bytes = 0;
+    void* d_mx_gate = nullptr;     size_t mx_gate_bytes = 0;
+    void* d_mx_sink = nullptr;     size_t mx_sink_bytes = 0;
+    void* d_mx_k_conv = nullptr;   size_t mx_k_conv_bytes = 0;
+    void* d_mx_v_conv = nullptr;   size_t mx_v_conv_bytes = 0;
+    void* d_mx_pq = nullptr;       size_t mx_pq_bytes = 0;
+    void* d_mx_pk = nullptr;       size_t mx_pk_bytes = 0;
+    void* d_mx_pv = nullptr;       size_t mx_pv_bytes = 0;
+    void* d_mx_kdyn = nullptr;     size_t mx_kdyn_bytes = 0;
+    void* d_mx_vdyn = nullptr;     size_t mx_vdyn_bytes = 0;
+    void* d_mx_rel_logits = nullptr; size_t mx_rel_logits_bytes = 0;
+    void* d_mx_sink_f32 = nullptr; size_t mx_sink_f32_bytes = 0;
+    void* d_mx_attn = nullptr;     size_t mx_attn_bytes = 0;
+    // forward_inkling_tokens reusable scratch
+    void* d_tok_emb = nullptr;           size_t tok_emb_bytes = 0;
+    void* d_tok_banks = nullptr;         size_t tok_banks_bytes = 0;
+    void* d_tok_partial = nullptr;       size_t tok_partial_bytes = 0;
+    void* d_tok_prelude_banks = nullptr; size_t tok_prelude_banks_bytes = 0;
+    void* d_tok_prev_sn = nullptr;       size_t tok_prev_sn_bytes = 0;
+    void* d_tok_pnorm = nullptr;         size_t tok_pnorm_bytes = 0;
+    void* d_tok_xq = nullptr;            size_t tok_xq_bytes = 0;
+    void* d_tok_xk = nullptr;            size_t tok_xk_bytes = 0;
+    void* d_tok_xv = nullptr;            size_t tok_xv_bytes = 0;
+    void* d_tok_attn_out = nullptr;      size_t tok_attn_out_bytes = 0;
+    void* d_tok_tmp_q = nullptr;         size_t tok_tmp_q_bytes = 0;
+    void* d_tok_tmp_k = nullptr;         size_t tok_tmp_k_bytes = 0;
+    void* d_tok_tmp_v = nullptr;         size_t tok_tmp_v_bytes = 0;
+    void* d_tok_sc_out = nullptr;        size_t tok_sc_out_bytes = 0;
+    void* d_tok_mlp_in = nullptr;        size_t tok_mlp_in_bytes = 0;
+    void* d_tok_mlp_out = nullptr;       size_t tok_mlp_out_bytes = 0;
+    void* d_tok_rlog = nullptr;          size_t tok_rlog_bytes = 0;
+    void* d_tok_final_all = nullptr;     size_t tok_final_all_bytes = 0;
+    void* d_tok_last_banks = nullptr;    size_t tok_last_banks_bytes = 0;
 
     void* ensure(void*& ptr, size_t& cap, size_t need);
     void free_all();
@@ -270,6 +317,7 @@ class GenericModelCuda final : public IBackendOps {
   bool verbose_ = false;
   bool no_cpu_experts_ = false;
   std::vector<DeviceScratch> dev_scratch_;
+  std::vector<cudaEvent_t> p2p_events_;
   std::vector<void*> d_hidden_bufs_;
   std::vector<void*> d_scratch_bufs_;
   std::vector<void*> d_logits_bufs_;

@@ -58,8 +58,9 @@ struct DSparkStateCuda {
 class DSparkCuda {
  public:
   DSparkCuda() = default;
-  ~DSparkCuda() = default;
+  ~DSparkCuda();
 
+  void shutdown();
   bool init_from_recipe(const generic::Json& recipe, CudaContext* ctx, VramSlab* slab,
                         const generic::StIndex* st_index = nullptr);
   bool is_enabled() const { return enabled_; }
@@ -130,11 +131,45 @@ class DSparkCuda {
                            int alpha_row, const TensorView& norm_w,
                            void* d_out, bool is_bf16, cudaStream_t stream) const;
 
+  struct DSparkScratch {
+    int device_id = 0;
+    VramSlab* slab = nullptr;
+    void* d_acc = nullptr;      size_t acc_bytes = 0;
+    void* d_ctx = nullptr;      size_t ctx_bytes = 0;
+    void* d_k = nullptr;        size_t k_bytes = 0;
+    void* d_v = nullptr;        size_t v_bytes = 0;
+    void* d_tmp_k = nullptr;    size_t tmp_k_bytes = 0;
+    void* d_tmp_v = nullptr;    size_t tmp_v_bytes = 0;
+    void* d_x = nullptr;        size_t x_bytes = 0;
+    void* d_h = nullptr;        size_t h_bytes = 0;
+    void* d_q = nullptr;        size_t q_bytes = 0;
+    void* d_attn = nullptr;     size_t attn_bytes = 0;
+    void* d_o = nullptr;        size_t o_bytes = 0;
+    void* d_gate = nullptr;     size_t gate_bytes = 0;
+    void* d_up = nullptr;       size_t up_bytes = 0;
+    void* d_act = nullptr;      size_t act_bytes = 0;
+    void* d_k_cat = nullptr;    size_t k_cat_bytes = 0;
+    void* d_v_cat = nullptr;    size_t v_cat_bytes = 0;
+    void* d_frnn = nullptr;     size_t frnn_bytes = 0;
+    void* d_hf = nullptr;       size_t hf_bytes = 0;
+    void* d_ctx_rnn = nullptr;  size_t ctx_rnn_bytes = 0;
+    void* d_prev_emb = nullptr; size_t prev_emb_bytes = 0;
+    void* d_latent = nullptr;   size_t latent_bytes = 0;
+    void* d_hcorr = nullptr;    size_t hcorr_bytes = 0;
+    void* d_hstep = nullptr;    size_t hstep_bytes = 0;
+    void* d_hb = nullptr;       size_t hb_bytes = 0;
+    bool hb_uploaded = false;
+
+    void* ensure(void*& ptr, size_t& cap, size_t need);
+    void free_all();
+  };
+
   bool enabled_ = false;
   bool weights_loaded_ = false;
   DSparkConfigCuda cfg_;
   CudaContext* ctx_ = nullptr;
   VramSlab* slab_ = nullptr;
+  mutable DSparkScratch scratch_;
 
   std::vector<std::vector<float>> fuse_alpha_;  // [num_layers + 1][num_targets]
   TensorView mask_embed_;                       // [H] compute16

@@ -160,7 +160,43 @@ void test_expert_cache_cpu_q4() {
   for (float v : out) assert(std::fabs(v) < 1e-5f);
 
   cache.shutdown();
-  std::cout << "[PASS] test_expert_cache_cpu_q4\n";
+
+  // Verify evict_bytes() dead-slot safety, key pinning, and O(1) lookup stats on dry-run VramSlab
+  VramSlab dry_slab;
+  dry_slab.init(0, 16ULL * 1024 * 1024, /*dry_run=*/true);
+  ExpertCache vcache;
+  vcache.init(nullptr, &dry_slab, 0, 4096, 3, 1);
+  for (int e = 0; e < 4; ++e) {
+    HostExpertWeights ehw;
+    ehw.key = {0, e};
+    ehw.gate_w.assign(1024, static_cast<uint8_t>(e + 1));
+    vcache.register_host_expert(std::move(ehw));
+  }
+  assert(vcache.promote_async({0, 0}, nullptr) != nullptr);
+  assert(vcache.promote_async({0, 1}, nullptr) != nullptr);
+  assert(vcache.promote_async({0, 2}, nullptr) != nullptr);
+  assert(vcache.stats().total_slots == 3 && vcache.stats().occupied_slots == 3);
+
+  // Pin {0, 0} and {0, 1}; evicting 4096 bytes must only evict {0, 2} and mark it dead
+  {
+    ExpertCache::ScopedPin pin(&vcache, {{0, 0}, {0, 1}});
+    size_t freed = vcache.evict_bytes(4096);
+    assert(freed >= 4096);
+    assert(vcache.lookup({0, 0}) != nullptr);
+    assert(vcache.lookup({0, 1}) != nullptr);
+    assert(vcache.lookup({0, 2}) == nullptr);
+    assert(vcache.stats().total_slots == 2 && vcache.stats().occupied_slots == 2);
+    // With all live slots pinned, promote_async must NOT reuse the dead slot with d_blob==nullptr
+    assert(vcache.promote_async({0, 3}, nullptr) == nullptr);
+  }
+  // After unpinning, promote_async evicts a live slot (never the dead slot) and succeeds
+  const VramExpertSlot* s3 = vcache.promote_async({0, 3}, nullptr);
+  assert(s3 != nullptr && s3->d_blob != nullptr && s3->alive);
+  assert(vcache.stats().total_slots == 2 && vcache.stats().occupied_slots == 2);
+
+  vcache.shutdown();
+  dry_slab.shutdown();
+  std::cout << "[PASS] test_expert_cache_cpu_q4 (CPU Q4 + evict_bytes dead-slot safety + pinning)\n";
 }
 
 void test_kv_policy_and_cuda_device(CudaContext& ctx) {
@@ -414,7 +450,51 @@ void test_rel_sink_and_quant_kv_attn_gpu(CudaContext& ctx) {
   K::launch_rel_sink_attn(dq, dk, dv, drel, dsink, dout,
                           nqh, nkvh, hdim, q_len, kv_len, rel_max, scale, false, dev.compute_stream);
   VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
-  assert(max_abs_diff(f16_to_f32(dev_copy_back(dout, ref.size())), ref) < 5e-3f);
+  auto contig_out = dev_copy_back(dout, ref.size());
+  assert(max_abs_diff(f16_to_f32(contig_out), ref) < 5e-3f);
+
+  // Verify paged rel_sink_attn (page_tokens=2 across 3 pages for kv_len=5) is bit-exact vs contiguous
+  {
+    const int page_toks = 2;
+    const int n_pages = (kv_len + page_toks - 1) / page_toks;
+    const size_t tok_elems = static_cast<size_t>(nkvh * hdim);
+    std::vector<__half*> k_pgs(n_pages, nullptr), v_pgs(n_pages, nullptr);
+    for (int p = 0; p < n_pages; ++p) {
+      int start = p * page_toks;
+      int len = std::min(page_toks, kv_len - start);
+      VX_CUDA_CHECK(cudaMalloc(&k_pgs[p], page_toks * tok_elems * sizeof(__half)));
+      VX_CUDA_CHECK(cudaMalloc(&v_pgs[p], page_toks * tok_elems * sizeof(__half)));
+      VX_CUDA_CHECK(cudaMemcpy(k_pgs[p], fk.data() + start * tok_elems,
+                               len * tok_elems * sizeof(__half), cudaMemcpyHostToDevice));
+      VX_CUDA_CHECK(cudaMemcpy(v_pgs[p], fv.data() + start * tok_elems,
+                               len * tok_elems * sizeof(__half), cudaMemcpyHostToDevice));
+    }
+    void* d_k_ptrs = nullptr;
+    void* d_v_ptrs = nullptr;
+    VX_CUDA_CHECK(cudaMalloc(&d_k_ptrs, n_pages * sizeof(const void*)));
+    VX_CUDA_CHECK(cudaMalloc(&d_v_ptrs, n_pages * sizeof(const void*)));
+    std::vector<const void*> hk_ptrs(k_pgs.begin(), k_pgs.end());
+    std::vector<const void*> hv_ptrs(v_pgs.begin(), v_pgs.end());
+    VX_CUDA_CHECK(cudaMemcpy(d_k_ptrs, hk_ptrs.data(), n_pages * sizeof(const void*), cudaMemcpyHostToDevice));
+    VX_CUDA_CHECK(cudaMemcpy(d_v_ptrs, hv_ptrs.data(), n_pages * sizeof(const void*), cudaMemcpyHostToDevice));
+    VX_CUDA_CHECK(cudaMemset(dout, 0, ref.size() * sizeof(__half)));
+    K::launch_rel_sink_attn_paged(dq,
+                                  static_cast<const void* const*>(d_k_ptrs),
+                                  static_cast<const void* const*>(d_v_ptrs),
+                                  page_toks, drel, dsink, dout,
+                                  nqh, nkvh, hdim, q_len, kv_len, rel_max, scale, false, dev.compute_stream);
+    VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+    auto paged_out = dev_copy_back(dout, ref.size());
+    for (size_t i = 0; i < contig_out.size(); ++i) {
+      assert(std::memcmp(&contig_out[i], &paged_out[i], sizeof(__half)) == 0);
+    }
+    VX_CUDA_CHECK(cudaFree(d_k_ptrs));
+    VX_CUDA_CHECK(cudaFree(d_v_ptrs));
+    for (int p = 0; p < n_pages; ++p) {
+      VX_CUDA_CHECK(cudaFree(k_pgs[p]));
+      VX_CUDA_CHECK(cudaFree(v_pgs[p]));
+    }
+  }
   VX_CUDA_CHECK(cudaFree(dq));
   VX_CUDA_CHECK(cudaFree(dk));
   VX_CUDA_CHECK(cudaFree(dv));

@@ -68,6 +68,7 @@ struct VramExpertSlot {
   size_t up_w_off = 0, up_s_off = 0, up_b_off = 0;
   size_t down_w_off = 0, down_s_off = 0, down_b_off = 0;
 
+  bool alive = false;     // false once d_blob has been freed by evict_bytes()
   bool occupied = false;
   ExpertKey key{};
   uint8_t freq = 0;       // S3-FIFO frequency counter [0..3]
@@ -101,12 +102,46 @@ class ExpertCache {
   void register_host_expert(HostExpertWeights expert);
   const HostExpertWeights* get_host_expert(const ExpertKey& key) const;
 
-  // Lookup expert in VRAM cache; updates S3-FIFO/EMA state.
-  // Returns nullptr on cache miss (caller runs on CPU pool and optionally promotes).
+  // Lookup expert in VRAM cache; updates S3-FIFO/EMA state in O(1).
+  // Returns nullptr on cache miss.
   const VramExpertSlot* lookup(const ExpertKey& key);
 
-  // Promote a host expert into VRAM (async H2D on h2d_stream). Returns slot or nullptr if full.
-  const VramExpertSlot* promote_async(const ExpertKey& key, cudaStream_t h2d_stream);
+  // Promote a host expert into VRAM (async H2D on h2d_stream).
+  // When `compute_stream` is non-null, orders any evicted-slot reuse after
+  // `compute_stream` via CUDA events and orders `compute_stream` after the H2D copy.
+  // Returns slot or nullptr if no live VRAM slot is available.
+  const VramExpertSlot* promote_async(const ExpertKey& key, cudaStream_t h2d_stream,
+                                      cudaStream_t compute_stream = nullptr);
+
+  // Pin/unpin keys so evict_one_s3fifo_locked() and evict_bytes() never evict
+  // slots in use by the current layer.
+  void pin_keys(const std::vector<ExpertKey>& keys);
+  void unpin_keys(const std::vector<ExpertKey>& keys);
+  void unpin_key(const ExpertKey& key);
+
+  struct ScopedPin {
+    ExpertCache* cache = nullptr;
+    std::vector<ExpertKey> keys;
+    ScopedPin(ExpertCache* c, std::vector<ExpertKey> ks) : cache(c), keys(std::move(ks)) {
+      if (cache && !keys.empty()) cache->pin_keys(keys);
+    }
+    ~ScopedPin() {
+      if (cache && !keys.empty()) cache->unpin_keys(keys);
+    }
+    void release_key(const ExpertKey& k) {
+      if (!cache) return;
+      for (size_t i = 0; i < keys.size(); ++i) {
+        if (keys[i] == k) {
+          cache->unpin_key(k);
+          keys[i] = keys.back();
+          keys.pop_back();
+          return;
+        }
+      }
+    }
+    ScopedPin(const ScopedPin&) = delete;
+    ScopedPin& operator=(const ScopedPin&) = delete;
+  };
 
   // Evict up to `min_bytes` of VRAM expert slots (called by VramSlab when KV pool grows).
   size_t evict_bytes(size_t min_bytes);
@@ -128,7 +163,14 @@ class ExpertCache {
   ExpertCacheStats stats() const;
 
  private:
+  struct EmaEntry {
+    double score = 0.0;
+    uint64_t tick = 0;
+  };
+
   int evict_one_s3fifo_locked();
+  double update_ema_locked(const ExpertKey& key, bool bump);
+  bool is_pinned_locked(const ExpertKey& key) const;
   void start_workers(int num_threads);
   void stop_workers();
 
@@ -142,12 +184,23 @@ class ExpertCache {
   std::unordered_map<ExpertKey, HostExpertWeights, ExpertKeyHash> host_experts_;
   std::vector<VramExpertSlot> slots_;
   std::unordered_map<ExpertKey, int, ExpertKeyHash> vram_map_;
+  std::unordered_map<ExpertKey, int, ExpertKeyHash> pinned_keys_;
 
   // S3-FIFO queues storing slot_id
   std::deque<int> small_q_;
   std::deque<int> main_q_;
   std::deque<ExpertKey> ghost_q_;
-  std::unordered_map<ExpertKey, double, ExpertKeyHash> ema_scores_;
+  uint64_t lookup_tick_ = 0;
+  std::unordered_map<ExpertKey, EmaEntry, ExpertKeyHash> ema_scores_;
+
+  // Stream ordering events and double-buffered pinned host staging for fast H2D
+  cudaEvent_t compute_done_event_ = nullptr;
+  cudaEvent_t h2d_done_event_ = nullptr;
+  void* staging_buf_[2] = {nullptr, nullptr};
+  bool staging_pinned_[2] = {false, false};
+  cudaEvent_t staging_events_[2] = {nullptr, nullptr};
+  bool staging_busy_[2] = {false, false};
+  int staging_idx_ = 0;
 
   uint64_t gpu_hits_ = 0;
   uint64_t cpu_misses_ = 0;

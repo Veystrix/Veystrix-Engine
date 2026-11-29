@@ -195,6 +195,11 @@ void ExpertCache::init(CudaContext* ctx, VramSlab* slab, int device_idx,
   device_idx_ = device_idx;
   slot_bytes_ = slot_bytes;
   max_slots_ = std::max(0, max_slots);
+  gpu_hits_ = 0;
+  cpu_misses_ = 0;
+  promotions_ = 0;
+  evictions_ = 0;
+  lookup_tick_ = 0;
 
   if (slab_ && max_slots_ > 0 && slot_bytes_ > 0) {
     slots_.resize(static_cast<size_t>(max_slots_));
@@ -207,9 +212,22 @@ void ExpertCache::init(CudaContext* ctx, VramSlab* slab, int device_idx,
         break;
       }
       slots_[i].blob_bytes = slot_bytes_;
+      slots_[i].alive = true;
     }
     slab_->set_expert_evict_callback(
         [this](size_t min_bytes) -> size_t { return this->evict_bytes(min_bytes); });
+  }
+
+  if (ctx_ && ctx_->is_initialized() && max_slots_ > 0 && slot_bytes_ > 0) {
+    VX_CUDA_CHECK(cudaSetDevice(ctx_->device(device_idx_).caps.device_id));
+    VX_CUDA_CHECK(cudaEventCreateWithFlags(&compute_done_event_, cudaEventDisableTiming));
+    VX_CUDA_CHECK(cudaEventCreateWithFlags(&h2d_done_event_, cudaEventDisableTiming));
+    for (int k = 0; k < 2; ++k) {
+      VX_CUDA_CHECK(cudaEventCreateWithFlags(&staging_events_[k], cudaEventDisableTiming));
+      staging_busy_[k] = false;
+      staging_buf_[k] = ctx_->alloc_host_pinned(slot_bytes_, &staging_pinned_[k]);
+    }
+    staging_idx_ = 0;
   }
 
   if (cpu_threads <= 0) {
@@ -222,20 +240,51 @@ void ExpertCache::init(CudaContext* ctx, VramSlab* slab, int device_idx,
 void ExpertCache::shutdown() {
   stop_workers();
   std::lock_guard<std::mutex> lock(mu_);
+  if (ctx_ && ctx_->is_initialized()) {
+    cudaSetDevice(ctx_->device(device_idx_).caps.device_id);
+    for (int k = 0; k < 2; ++k) {
+      if (staging_busy_[k] && staging_events_[k]) {
+        cudaEventSynchronize(staging_events_[k]);
+        staging_busy_[k] = false;
+      }
+      if (staging_events_[k]) {
+        cudaEventDestroy(staging_events_[k]);
+        staging_events_[k] = nullptr;
+      }
+      if (staging_buf_[k]) {
+        ctx_->free_host_pinned(staging_buf_[k], slot_bytes_, staging_pinned_[k]);
+        staging_buf_[k] = nullptr;
+        staging_pinned_[k] = false;
+      }
+    }
+    if (compute_done_event_) {
+      cudaEventDestroy(compute_done_event_);
+      compute_done_event_ = nullptr;
+    }
+    if (h2d_done_event_) {
+      cudaEventDestroy(h2d_done_event_);
+      h2d_done_event_ = nullptr;
+    }
+  }
   if (slab_) {
     for (auto& s : slots_) {
       if (s.d_blob) {
         slab_->free(SlabRegion::ExpertCache, s.d_blob, s.blob_bytes);
         s.d_blob = nullptr;
       }
+      s.alive = false;
+      s.occupied = false;
     }
   }
   slots_.clear();
   vram_map_.clear();
+  pinned_keys_.clear();
   small_q_.clear();
   main_q_.clear();
   ghost_q_.clear();
+  ema_scores_.clear();
   host_experts_.clear();
+  lookup_tick_ = 0;
 }
 
 void ExpertCache::register_host_expert(HostExpertWeights expert) {
@@ -250,31 +299,83 @@ const HostExpertWeights* ExpertCache::get_host_expert(const ExpertKey& key) cons
   return (it == host_experts_.end()) ? nullptr : &it->second;
 }
 
+void ExpertCache::pin_keys(const std::vector<ExpertKey>& keys) {
+  std::lock_guard<std::mutex> lock(mu_);
+  for (const auto& k : keys) {
+    ++pinned_keys_[k];
+  }
+}
+
+void ExpertCache::unpin_keys(const std::vector<ExpertKey>& keys) {
+  std::lock_guard<std::mutex> lock(mu_);
+  for (const auto& k : keys) {
+    auto it = pinned_keys_.find(k);
+    if (it != pinned_keys_.end()) {
+      if (--it->second <= 0) pinned_keys_.erase(it);
+    }
+  }
+}
+
+void ExpertCache::unpin_key(const ExpertKey& key) {
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it = pinned_keys_.find(key);
+  if (it != pinned_keys_.end()) {
+    if (--it->second <= 0) pinned_keys_.erase(it);
+  }
+}
+
+bool ExpertCache::is_pinned_locked(const ExpertKey& key) const {
+  auto it = pinned_keys_.find(key);
+  return it != pinned_keys_.end() && it->second > 0;
+}
+
+double ExpertCache::update_ema_locked(const ExpertKey& key, bool bump) {
+  if (bump) ++lookup_tick_;
+  auto& e = ema_scores_[key];
+  if (lookup_tick_ > e.tick) {
+    uint64_t dt = lookup_tick_ - e.tick;
+    e.score = (dt > 2000) ? 0.0 : (e.score * std::pow(0.99, static_cast<double>(dt)));
+    e.tick = lookup_tick_;
+  }
+  if (bump) e.score += 1.0;
+  return e.score;
+}
+
 const VramExpertSlot* ExpertCache::lookup(const ExpertKey& key) {
   std::lock_guard<std::mutex> lock(mu_);
-  // Update EMA locality score
-  for (auto& kv : ema_scores_) kv.second *= 0.99;
-  ema_scores_[key] += 1.0;
+  const double score = update_ema_locked(key, /*bump=*/true);
 
   auto it = vram_map_.find(key);
   if (it == vram_map_.end()) {
     ++cpu_misses_;
     return nullptr;
   }
-  ++gpu_hits_;
   auto& slot = slots_[static_cast<size_t>(it->second)];
+  if (!slot.alive || !slot.occupied || !slot.d_blob) {
+    vram_map_.erase(it);
+    ++cpu_misses_;
+    return nullptr;
+  }
+  ++gpu_hits_;
   if (slot.freq < 3) ++slot.freq;
-  slot.ema_score = ema_scores_[key];
+  slot.ema_score = score;
   return &slot;
 }
 
 int ExpertCache::evict_one_s3fifo_locked() {
-  // S3-FIFO eviction: drain small_q_ first (promote if freq > 0, else evict to ghost_q_)
-  while (!small_q_.empty()) {
+  // S3-FIFO eviction: drain small_q_ first (promote if freq > 0, else evict to ghost_q_).
+  // Bound iterations so pinned slots are rotated without infinite-looping.
+  size_t small_budget = small_q_.size();
+  while (small_budget > 0 && !small_q_.empty()) {
+    --small_budget;
     int sid = small_q_.front();
     small_q_.pop_front();
     auto& s = slots_[static_cast<size_t>(sid)];
-    if (!s.occupied) continue;
+    if (!s.alive || !s.occupied || !s.d_blob) continue;
+    if (is_pinned_locked(s.key)) {
+      small_q_.push_back(sid);
+      continue;
+    }
     if (s.freq > 0) {
       s.in_main = true;
       s.freq = 0;
@@ -290,11 +391,17 @@ int ExpertCache::evict_one_s3fifo_locked() {
       return sid;
     }
   }
-  while (!main_q_.empty()) {
+  size_t main_budget = main_q_.size() * 4;
+  while (main_budget > 0 && !main_q_.empty()) {
+    --main_budget;
     int sid = main_q_.front();
     main_q_.pop_front();
     auto& s = slots_[static_cast<size_t>(sid)];
-    if (!s.occupied) continue;
+    if (!s.alive || !s.occupied || !s.d_blob) continue;
+    if (is_pinned_locked(s.key)) {
+      main_q_.push_back(sid);
+      continue;
+    }
     if (s.freq > 0) {
       --s.freq;
       main_q_.push_back(sid);
@@ -309,59 +416,136 @@ int ExpertCache::evict_one_s3fifo_locked() {
   return -1;
 }
 
-const VramExpertSlot* ExpertCache::promote_async(const ExpertKey& key, cudaStream_t h2d_stream) {
+const VramExpertSlot* ExpertCache::promote_async(const ExpertKey& key, cudaStream_t h2d_stream,
+                                                 cudaStream_t compute_stream) {
   std::lock_guard<std::mutex> lock(mu_);
   if (slots_.empty()) return nullptr;
   if (auto it = vram_map_.find(key); it != vram_map_.end()) {
-    return &slots_[static_cast<size_t>(it->second)];
+    auto& existing = slots_[static_cast<size_t>(it->second)];
+    if (existing.alive && existing.occupied && existing.d_blob) {
+      return &existing;
+    }
+    vram_map_.erase(it);
   }
   auto hit = host_experts_.find(key);
   if (hit == host_experts_.end()) return nullptr;
   const HostExpertWeights& hw = hit->second;
   if (hw.total_bytes() > slot_bytes_) return nullptr;
 
+  // Compute aligned packed layout before allocating/evicting a slot
+  size_t off = 0;
+  auto next_off = [&](const std::vector<uint8_t>& src) -> size_t {
+    size_t cur = off;
+    if (!src.empty()) off += ((src.size() + 255) / 256) * 256;
+    return cur;
+  };
+  const size_t gw_off = next_off(hw.gate_w);
+  const size_t gs_off = next_off(hw.gate_s);
+  const size_t gb_off = next_off(hw.gate_b);
+  const size_t uw_off = next_off(hw.up_w);
+  const size_t us_off = next_off(hw.up_s);
+  const size_t ub_off = next_off(hw.up_b);
+  const size_t dw_off = next_off(hw.down_w);
+  const size_t ds_off = next_off(hw.down_s);
+  const size_t db_off = next_off(hw.down_b);
+  const size_t packed_bytes = off;
+  if (packed_bytes > slot_bytes_) return nullptr;
+
   int target_sid = -1;
   for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
-    if (!slots_[i].occupied) {
+    if (slots_[i].alive && !slots_[i].occupied && slots_[i].d_blob != nullptr) {
       target_sid = i;
       break;
     }
   }
+  bool evicted = false;
   if (target_sid < 0) {
     target_sid = evict_one_s3fifo_locked();
+    evicted = (target_sid >= 0);
   }
   if (target_sid < 0) return nullptr;
 
   auto& slot = slots_[static_cast<size_t>(target_sid)];
+  if (!slot.alive || !slot.d_blob || packed_bytes > slot.blob_bytes) {
+    return nullptr;
+  }
   bool in_ghost = std::find(ghost_q_.begin(), ghost_q_.end(), key) != ghost_q_.end();
 
-  // Pack and H2D copy asynchronously on h2d_stream
-  size_t off = 0;
-  auto copy_part = [&](const std::vector<uint8_t>& src, size_t& out_off) {
-    out_off = off;
-    if (!src.empty() && slot.d_blob) {
-      uint8_t* dst = static_cast<uint8_t*>(slot.d_blob) + off;
-      if (ctx_ && ctx_->is_initialized()) {
-        VX_CUDA_CHECK(cudaMemcpyAsync(dst, src.data(), src.size(),
-                                      cudaMemcpyHostToDevice, h2d_stream));
-      }
-      off += ((src.size() + 255) / 256) * 256;
+  slot.gate_w_off = gw_off;
+  slot.gate_s_off = gs_off;
+  slot.gate_b_off = gb_off;
+  slot.up_w_off = uw_off;
+  slot.up_s_off = us_off;
+  slot.up_b_off = ub_off;
+  slot.down_w_off = dw_off;
+  slot.down_s_off = ds_off;
+  slot.down_b_off = db_off;
+
+  if (ctx_ && ctx_->is_initialized() && packed_bytes > 0) {
+    VX_CUDA_CHECK(cudaSetDevice(ctx_->device(device_idx_).caps.device_id));
+    // If reusing an evicted slot, ensure prior compute_stream kernels finish reading it before H2D.
+    if (evicted && compute_stream && compute_done_event_) {
+      VX_CUDA_CHECK(cudaEventRecord(compute_done_event_, compute_stream));
+      VX_CUDA_CHECK(cudaStreamWaitEvent(h2d_stream, compute_done_event_, 0));
     }
-  };
-  copy_part(hw.gate_w, slot.gate_w_off);
-  copy_part(hw.gate_s, slot.gate_s_off);
-  copy_part(hw.gate_b, slot.gate_b_off);
-  copy_part(hw.up_w, slot.up_w_off);
-  copy_part(hw.up_s, slot.up_s_off);
-  copy_part(hw.up_b, slot.up_b_off);
-  copy_part(hw.down_w, slot.down_w_off);
-  copy_part(hw.down_s, slot.down_s_off);
-  copy_part(hw.down_b, slot.down_b_off);
+
+    if (staging_buf_[0] && staging_buf_[1]) {
+      int sb = staging_idx_;
+      staging_idx_ ^= 1;
+      if (staging_busy_[sb]) {
+        VX_CUDA_CHECK(cudaEventSynchronize(staging_events_[sb]));
+        staging_busy_[sb] = false;
+      }
+      uint8_t* stage = static_cast<uint8_t*>(staging_buf_[sb]);
+      auto pack_part = [&](const std::vector<uint8_t>& src, size_t part_off) {
+        if (!src.empty()) {
+          std::memcpy(stage + part_off, src.data(), src.size());
+        }
+      };
+      pack_part(hw.gate_w, gw_off);
+      pack_part(hw.gate_s, gs_off);
+      pack_part(hw.gate_b, gb_off);
+      pack_part(hw.up_w, uw_off);
+      pack_part(hw.up_s, us_off);
+      pack_part(hw.up_b, ub_off);
+      pack_part(hw.down_w, dw_off);
+      pack_part(hw.down_s, ds_off);
+      pack_part(hw.down_b, db_off);
+
+      VX_CUDA_CHECK(cudaMemcpyAsync(slot.d_blob, stage, packed_bytes,
+                                    cudaMemcpyHostToDevice, h2d_stream));
+      VX_CUDA_CHECK(cudaEventRecord(staging_events_[sb], h2d_stream));
+      staging_busy_[sb] = true;
+    } else {
+      auto copy_part = [&](const std::vector<uint8_t>& src, size_t part_off) {
+        if (!src.empty()) {
+          uint8_t* dst = static_cast<uint8_t*>(slot.d_blob) + part_off;
+          VX_CUDA_CHECK(cudaMemcpyAsync(dst, src.data(), src.size(),
+                                        cudaMemcpyHostToDevice, h2d_stream));
+        }
+      };
+      copy_part(hw.gate_w, gw_off);
+      copy_part(hw.gate_s, gs_off);
+      copy_part(hw.gate_b, gb_off);
+      copy_part(hw.up_w, uw_off);
+      copy_part(hw.up_s, us_off);
+      copy_part(hw.up_b, ub_off);
+      copy_part(hw.down_w, dw_off);
+      copy_part(hw.down_s, ds_off);
+      copy_part(hw.down_b, db_off);
+    }
+
+    // Order compute_stream after H2D completes so kernels see valid weights.
+    if (compute_stream && h2d_done_event_) {
+      VX_CUDA_CHECK(cudaEventRecord(h2d_done_event_, h2d_stream));
+      VX_CUDA_CHECK(cudaStreamWaitEvent(compute_stream, h2d_done_event_, 0));
+    }
+  }
 
   slot.occupied = true;
   slot.key = key;
   slot.freq = 1;
-  slot.ema_score = ema_scores_[key];
+  slot.ema_score = update_ema_locked(key, /*bump=*/false);
   slot.in_main = in_ghost;
   vram_map_[key] = target_sid;
   if (in_ghost) {
@@ -376,25 +560,36 @@ const VramExpertSlot* ExpertCache::promote_async(const ExpertKey& key, cudaStrea
 size_t ExpertCache::evict_bytes(size_t min_bytes) {
   std::lock_guard<std::mutex> lock(mu_);
   size_t freed = 0;
+  auto erase_from_queues = [&](int sid) {
+    small_q_.erase(std::remove(small_q_.begin(), small_q_.end(), sid), small_q_.end());
+    main_q_.erase(std::remove(main_q_.begin(), main_q_.end(), sid), main_q_.end());
+  };
   while (freed < min_bytes && !slots_.empty()) {
-    int sid = evict_one_s3fifo_locked();
-    if (sid < 0) {
-      // Also reclaim any unoccupied tail slot
-      for (int i = static_cast<int>(slots_.size()) - 1; i >= 0; --i) {
-        if (!slots_[i].occupied && slots_[i].d_blob) {
-          sid = i;
-          break;
-        }
+    int sid = -1;
+    // Prefer reclaiming unoccupied alive slots before evicting occupied experts.
+    for (int i = static_cast<int>(slots_.size()) - 1; i >= 0; --i) {
+      if (slots_[i].alive && !slots_[i].occupied && slots_[i].d_blob) {
+        sid = i;
+        break;
       }
-      if (sid < 0) break;
     }
+    if (sid < 0) {
+      sid = evict_one_s3fifo_locked();
+    }
+    if (sid < 0) break;
+
     auto& s = slots_[static_cast<size_t>(sid)];
     if (s.d_blob && slab_) {
       slab_->free(SlabRegion::ExpertCache, s.d_blob, s.blob_bytes);
       freed += s.blob_bytes;
-      s.d_blob = nullptr;
-      s.blob_bytes = 0;
     }
+    s.d_blob = nullptr;
+    s.blob_bytes = 0;
+    s.occupied = false;
+    s.alive = false;
+    s.in_main = false;
+    s.freq = 0;
+    erase_from_queues(sid);
   }
   return freed;
 }
@@ -539,12 +734,16 @@ void ExpertCache::run_cpu_misses(const std::vector<CpuTask>& tasks) {
 
 ExpertCacheStats ExpertCache::stats() const {
   std::lock_guard<std::mutex> lock(mu_);
+  int total_live = 0;
   int occ = 0;
   for (const auto& s : slots_) {
-    if (s.occupied) ++occ;
+    if (s.alive && s.d_blob != nullptr) {
+      ++total_live;
+      if (s.occupied) ++occ;
+    }
   }
   return ExpertCacheStats{gpu_hits_, cpu_misses_, promotions_, evictions_,
-                          static_cast<int>(slots_.size()), occ};
+                          total_live, occ};
 }
 
 }  // namespace veystrix::engine::cuda

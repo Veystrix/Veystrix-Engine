@@ -108,6 +108,81 @@ __global__ void dynamic_short_conv4_kernel(const T* __restrict__ x,
   conv_state[2 * dk + c] = from_f32<T>(s2);
 }
 
+// 2D-parallel 4-tap causal depthwise short conv for prefill (seq_len >= 16):
+// All (t, c) are computed in parallel instead of a serial 2767-step loop on 2-9 blocks.
+template <typename T>
+__global__ void short_conv4_prefill_kernel(const T* __restrict__ x,
+                                           const T* __restrict__ w,
+                                           const T* __restrict__ bias,
+                                           const T* __restrict__ conv_state,
+                                           T* __restrict__ out,
+                                           int seq_len, int hidden_dim) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  const int t = blockIdx.y;
+  if (c >= hidden_dim || t >= seq_len) return;
+
+  const float s0 = to_f32((t >= 3) ? x[static_cast<size_t>(t - 3) * hidden_dim + c]
+                                   : conv_state[static_cast<size_t>(t) * hidden_dim + c]);
+  const float s1 = to_f32((t >= 2) ? x[static_cast<size_t>(t - 2) * hidden_dim + c]
+                                   : conv_state[static_cast<size_t>(t + 1) * hidden_dim + c]);
+  const float s2 = to_f32((t >= 1) ? x[static_cast<size_t>(t - 1) * hidden_dim + c]
+                                   : conv_state[static_cast<size_t>(2) * hidden_dim + c]);
+  const float xt = to_f32(x[static_cast<size_t>(t) * hidden_dim + c]);
+
+  const float w0 = to_f32(w[c * 4 + 0]);
+  const float w1 = to_f32(w[c * 4 + 1]);
+  const float w2 = to_f32(w[c * 4 + 2]);
+  const float w3 = to_f32(w[c * 4 + 3]);
+  const float b = bias ? to_f32(bias[c]) : 0.0f;
+  out[static_cast<size_t>(t) * hidden_dim + c] = from_f32<T>(s0 * w0 + s1 * w1 + s2 * w2 + xt * w3 + b);
+}
+
+template <typename T>
+__global__ void dynamic_short_conv4_prefill_kernel(const T* __restrict__ x,
+                                                   const float* __restrict__ static_w,
+                                                   const T* __restrict__ dyn_w,
+                                                   const T* __restrict__ conv_state,
+                                                   T* __restrict__ out,
+                                                   int seq_len, int kv_heads, int head_dim) {
+  const int dk = kv_heads * head_dim;
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  const int t = blockIdx.y;
+  if (c >= dk || t >= seq_len) return;
+
+  const int h = c / head_dim;
+  const float s0 = to_f32((t >= 3) ? x[static_cast<size_t>(t - 3) * dk + c]
+                                   : conv_state[static_cast<size_t>(t) * dk + c]);
+  const float s1 = to_f32((t >= 2) ? x[static_cast<size_t>(t - 2) * dk + c]
+                                   : conv_state[static_cast<size_t>(t + 1) * dk + c]);
+  const float s2 = to_f32((t >= 1) ? x[static_cast<size_t>(t - 1) * dk + c]
+                                   : conv_state[static_cast<size_t>(2) * dk + c]);
+  const float xt = to_f32(x[static_cast<size_t>(t) * dk + c]);
+
+  float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+  if (dyn_w) {
+    const T* dp = dyn_w + (static_cast<size_t>(t) * kv_heads + h) * 4;
+    d0 = to_f32(dp[0]);
+    d1 = to_f32(dp[1]);
+    d2 = to_f32(dp[2]);
+    d3 = to_f32(dp[3]);
+  }
+  const float acc = xt + (static_w[0 * dk + c] + d0) * xt +
+                    (static_w[1 * dk + c] + d1) * s2 +
+                    (static_w[2 * dk + c] + d2) * s1 +
+                    (static_w[3 * dk + c] + d3) * s0;
+  out[static_cast<size_t>(t) * dk + c] = from_f32<T>(acc * (1.0f / 3.0f));
+}
+
+template <typename T>
+__global__ void conv4_state_update_kernel(const T* __restrict__ x, T* __restrict__ conv_state,
+                                          int seq_len, int dim) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= dim) return;
+  conv_state[0 * dim + c] = x[static_cast<size_t>(seq_len - 3) * dim + c];
+  conv_state[1 * dim + c] = x[static_cast<size_t>(seq_len - 2) * dim + c];
+  conv_state[2 * dim + c] = x[static_cast<size_t>(seq_len - 1) * dim + c];
+}
+
 // Per-vector optional scale ([vec_dim] or [scale_num_heads, vec_dim]) + L2 norm clipping + extra scalar multiplier.
 template <typename T>
 __global__ void scale_l2_clip_kernel(const T* __restrict__ x,
@@ -444,9 +519,30 @@ void launch_short_conv4(const void* x, const void* w, const void* bias,
                         cudaStream_t stream) {
   if (seq_len <= 0 || hidden_dim <= 0) return;
   int threads = 256;
-  int grid = (hidden_dim + threads - 1) / threads;
+  int grid_x = (hidden_dim + threads - 1) / threads;
+  if (seq_len >= 16) {
+    dim3 grid(grid_x, seq_len);
+    if (is_bf16) {
+      short_conv4_prefill_kernel<<<grid, threads, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(x), static_cast<const __nv_bfloat16*>(w),
+          static_cast<const __nv_bfloat16*>(bias), static_cast<const __nv_bfloat16*>(conv_state),
+          static_cast<__nv_bfloat16*>(out), seq_len, hidden_dim);
+      conv4_state_update_kernel<<<grid_x, threads, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(x), static_cast<__nv_bfloat16*>(conv_state),
+          seq_len, hidden_dim);
+    } else {
+      short_conv4_prefill_kernel<<<grid, threads, 0, stream>>>(
+          static_cast<const __half*>(x), static_cast<const __half*>(w),
+          static_cast<const __half*>(bias), static_cast<const __half*>(conv_state),
+          static_cast<__half*>(out), seq_len, hidden_dim);
+      conv4_state_update_kernel<<<grid_x, threads, 0, stream>>>(
+          static_cast<const __half*>(x), static_cast<__half*>(conv_state),
+          seq_len, hidden_dim);
+    }
+    return;
+  }
   if (is_bf16) {
-    short_conv4_kernel<<<grid, threads, 0, stream>>>(
+    short_conv4_kernel<<<grid_x, threads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x),
         static_cast<const __nv_bfloat16*>(w),
         static_cast<const __nv_bfloat16*>(bias),
@@ -454,7 +550,7 @@ void launch_short_conv4(const void* x, const void* w, const void* bias,
         static_cast<__nv_bfloat16*>(out),
         seq_len, hidden_dim);
   } else {
-    short_conv4_kernel<<<grid, threads, 0, stream>>>(
+    short_conv4_kernel<<<grid_x, threads, 0, stream>>>(
         static_cast<const __half*>(x),
         static_cast<const __half*>(w),
         static_cast<const __half*>(bias),
@@ -471,16 +567,37 @@ void launch_dynamic_short_conv4(const void* x, const float* static_w_f32,
   int dk = kv_heads * head_dim;
   if (seq_len <= 0 || dk <= 0) return;
   int threads = 256;
-  int grid = (dk + threads - 1) / threads;
+  int grid_x = (dk + threads - 1) / threads;
+  if (seq_len >= 16) {
+    dim3 grid(grid_x, seq_len);
+    if (is_bf16) {
+      dynamic_short_conv4_prefill_kernel<<<grid, threads, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(x), static_w_f32,
+          static_cast<const __nv_bfloat16*>(dyn_w), static_cast<const __nv_bfloat16*>(conv_state),
+          static_cast<__nv_bfloat16*>(out), seq_len, kv_heads, head_dim);
+      conv4_state_update_kernel<<<grid_x, threads, 0, stream>>>(
+          static_cast<const __nv_bfloat16*>(x), static_cast<__nv_bfloat16*>(conv_state),
+          seq_len, dk);
+    } else {
+      dynamic_short_conv4_prefill_kernel<<<grid, threads, 0, stream>>>(
+          static_cast<const __half*>(x), static_w_f32,
+          static_cast<const __half*>(dyn_w), static_cast<const __half*>(conv_state),
+          static_cast<__half*>(out), seq_len, kv_heads, head_dim);
+      conv4_state_update_kernel<<<grid_x, threads, 0, stream>>>(
+          static_cast<const __half*>(x), static_cast<__half*>(conv_state),
+          seq_len, dk);
+    }
+    return;
+  }
   if (is_bf16) {
-    dynamic_short_conv4_kernel<<<grid, threads, 0, stream>>>(
+    dynamic_short_conv4_kernel<<<grid_x, threads, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x), static_w_f32,
         static_cast<const __nv_bfloat16*>(dyn_w),
         static_cast<__nv_bfloat16*>(conv_state),
         static_cast<__nv_bfloat16*>(out),
         seq_len, kv_heads, head_dim);
   } else {
-    dynamic_short_conv4_kernel<<<grid, threads, 0, stream>>>(
+    dynamic_short_conv4_kernel<<<grid_x, threads, 0, stream>>>(
         static_cast<const __half*>(x), static_w_f32,
         static_cast<const __half*>(dyn_w),
         static_cast<__half*>(conv_state),

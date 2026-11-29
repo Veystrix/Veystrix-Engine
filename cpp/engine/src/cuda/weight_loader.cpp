@@ -1,5 +1,8 @@
 #include "cuda/weight_loader.hpp"
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -8,35 +11,25 @@ namespace veystrix::engine::cuda {
 
 namespace {
 
+inline uint16_t f32_to_fp16_bits(float f) {
+  __half h = __float2half_rn(f);
+  uint16_t bits;
+  std::memcpy(&bits, &h, sizeof(bits));
+  return bits;
+}
+
+inline uint16_t f32_to_bf16_bits(float f) {
+  __nv_bfloat16 b = __float2bfloat16_rn(f);
+  uint16_t bits;
+  std::memcpy(&bits, &b, sizeof(bits));
+  return bits;
+}
+
 inline uint16_t bf16_to_fp16_bits(uint16_t b) {
   uint32_t u = static_cast<uint32_t>(b) << 16;
   float f;
   std::memcpy(&f, &u, sizeof(f));
-  uint32_t bits;
-  std::memcpy(&bits, &f, sizeof(bits));
-  uint32_t sign = (bits >> 16) & 0x8000u;
-  int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127 + 15;
-  uint32_t mant = (bits >> 13) & 0x3FFu;
-  if (exp <= 0) return static_cast<uint16_t>(sign);
-  if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | mant);
-}
-
-inline uint16_t f32_to_bf16_bits(float f) {
-  uint32_t u;
-  std::memcpy(&u, &f, sizeof(u));
-  return static_cast<uint16_t>(u >> 16);
-}
-
-inline uint16_t f32_to_fp16_bits(float f) {
-  uint32_t bits;
-  std::memcpy(&bits, &f, sizeof(bits));
-  uint32_t sign = (bits >> 16) & 0x8000u;
-  int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127 + 15;
-  uint32_t mant = (bits >> 13) & 0x3FFu;
-  if (exp <= 0) return static_cast<uint16_t>(sign);
-  if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
-  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | mant);
+  return f32_to_fp16_bits(f);
 }
 
 inline float bf16_bits_to_f32(uint16_t b) {

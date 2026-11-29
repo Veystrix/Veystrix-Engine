@@ -1375,6 +1375,8 @@ void GenericModelCuda::forward_inkling_tokens(CudaSessionState& st, const uint32
       if (nw.data) {
         TensorView tv{buf, dt, {n, H}, cur_dev};
         rms_norm(tv, nw, rms_eps_, tv);
+      } else {
+        kernels::launch_rms_norm_no_gamma(buf, buf, n, H, rms_eps_, is_bf16, stream);
       }
     };
 

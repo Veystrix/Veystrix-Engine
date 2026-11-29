@@ -266,6 +266,8 @@ class GenericModelCuda final : public IBackendOps {
   bool ep_enabled_ = false;
   bool use_cuda_graphs_ = true;
   bool dspark_enabled_ = true;
+  bool verbose_ = false;
+  bool no_cpu_experts_ = false;
   std::vector<DeviceScratch> dev_scratch_;
   std::vector<void*> d_hidden_bufs_;
   std::vector<void*> d_scratch_bufs_;

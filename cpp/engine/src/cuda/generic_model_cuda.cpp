@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -282,6 +283,8 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
   bool ep_req = env_flag_set("VEYSTRIX_CUDA_EP", false);
   use_cuda_graphs_ = env_flag_set("VEYSTRIX_CUDA_GRAPHS", true);
   dspark_enabled_ = env_flag_set("VEYSTRIX_CUDA_DSPARK", true);
+  verbose_ = env_flag_set("VEYSTRIX_CUDA_VERBOSE", false);
+  no_cpu_experts_ = env_flag_set("VEYSTRIX_CUDA_NO_CPU_EXPERTS", false);
 
   std::string recipe_override;
   if (!profile_json.empty()) {
@@ -715,15 +718,24 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
   }
 
   // Initialize ExpertCache VRAM slots (with 4 KiB alignment padding) BEFORE registering host experts
+  if (verbose_) {
+    std::fprintf(stderr,
+                 "[veystrix-cuda] open: gpus=%d mode=%s layers=%d visits=%zu dspark=%d graphs=%d no_cpu_experts=%d\n",
+                 ngpu, ep_enabled_ ? "EP" : "PP", num_layers_, visit_layer_.size(),
+                 (dspark_enabled_ && dspark_.weights_loaded()) ? 1 : 0,
+                 use_cuda_graphs_ ? 1 : 0, no_cpu_experts_ ? 1 : 0);
+  }
   for (int i = 0; i < ngpu; ++i) {
     if (!pending_experts[static_cast<size_t>(i)].empty()) {
       VX_CUDA_CHECK(cudaSetDevice(ctx_.device(i).caps.device_id));
+      const size_t n_exp = pending_experts[static_cast<size_t>(i)].size();
+      const SlabStats pre_st = slabs_[static_cast<size_t>(i)]->stats();
       size_t slot_sz = max_expert_bytes[static_cast<size_t>(i)] + 4096;
       size_t avail = slabs_[static_cast<size_t>(i)]->available_for_experts();
       size_t exp_budget = (avail * 3) / 4;
       int max_by_vram = static_cast<int>(exp_budget / std::max<size_t>(1, slot_sz));
       int max_slots = std::min(
-          static_cast<int>(pending_experts[static_cast<size_t>(i)].size()),
+          static_cast<int>(n_exp),
           std::max(1, max_by_vram));
       expert_caches_[static_cast<size_t>(i)]->init(
           &ctx_, slabs_[static_cast<size_t>(i)].get(), i, slot_sz, max_slots, /*cpu_threads=*/0);
@@ -732,11 +744,38 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
         ExpertKey key = hw.key;
         expert_caches_[static_cast<size_t>(i)]->register_host_expert(std::move(hw));
         if (preloaded < max_slots) {
-          expert_caches_[static_cast<size_t>(i)]->promote_async(key, ctx_.device(i).h2d_stream);
-          ++preloaded;
+          if (expert_caches_[static_cast<size_t>(i)]->promote_async(key, ctx_.device(i).h2d_stream)) {
+            ++preloaded;
+          }
         }
       }
       VX_CUDA_CHECK(cudaStreamSynchronize(ctx_.device(i).h2d_stream));
+      if (verbose_) {
+        const auto& caps = ctx_.device(i).caps;
+        const SlabStats post_st = slabs_[static_cast<size_t>(i)]->stats();
+        const ExpertCacheStats ecs = expert_caches_[static_cast<size_t>(i)]->stats();
+        std::fprintf(stderr,
+                     "[veystrix-cuda] gpu%d (%s sm_%d %s): slab_budget=%.1fMiB resident=%.1fMiB "
+                     "exp_used=%.1fMiB slab_free=%.1fMiB slot_sz=%zuB max_slots=%d/%zu preloaded=%d occ=%d/%d\n",
+                     i, caps.name.c_str(), caps.sm_arch,
+                     caps.preferred_precision == ComputePrecision::BF16 ? "BF16" : "FP16",
+                     static_cast<double>(pre_st.total_budget_bytes) / (1024.0 * 1024.0),
+                     static_cast<double>(post_st.resident_bytes) / (1024.0 * 1024.0),
+                     static_cast<double>(post_st.expert_cache_bytes) / (1024.0 * 1024.0),
+                     static_cast<double>(post_st.free_bytes) / (1024.0 * 1024.0),
+                     slot_sz, max_slots, n_exp, preloaded, ecs.occupied_slots, ecs.total_slots);
+      }
+    } else if (verbose_) {
+      const auto& caps = ctx_.device(i).caps;
+      const SlabStats st = slabs_[static_cast<size_t>(i)]->stats();
+      std::fprintf(stderr,
+                   "[veystrix-cuda] gpu%d (%s sm_%d %s): slab_budget=%.1fMiB resident=%.1fMiB "
+                   "slab_free=%.1fMiB experts=0\n",
+                   i, caps.name.c_str(), caps.sm_arch,
+                   caps.preferred_precision == ComputePrecision::BF16 ? "BF16" : "FP16",
+                   static_cast<double>(st.total_budget_bytes) / (1024.0 * 1024.0),
+                   static_cast<double>(st.resident_bytes) / (1024.0 * 1024.0),
+                   static_cast<double>(st.free_bytes) / (1024.0 * 1024.0));
     }
   }
 
@@ -1105,6 +1144,17 @@ void GenericModelCuda::run_moe_device_subset(
         }
       }
     } else {
+      if (no_cpu_experts_) {
+        const ExpertCacheStats ecs = cache->stats();
+        std::ostringstream oss;
+        oss << "VEYSTRIX_CUDA_NO_CPU_EXPERTS=1: CPU expert fallback triggered at layer="
+            << layer_idx << " expert=" << eid << " gpu=" << dev_idx
+            << " seq_len=" << seq_len
+            << " (occupied=" << ecs.occupied_slots << "/" << ecs.total_slots
+            << " gpu_hits=" << ecs.gpu_hits << " cpu_misses=" << ecs.cpu_misses
+            << " promotions=" << ecs.promotions << " evictions=" << ecs.evictions << ")";
+        throw std::runtime_error(oss.str());
+      }
       // Lazy D2H of x only when a CPU cache miss actually occurs
       if (!h_xf32_ready) {
         std::vector<uint16_t> h_x16(static_cast<size_t>(seq_len * H));
@@ -2682,7 +2732,33 @@ std::string GenericModelCuda::stats_json() const {
       << ",\"cuda_graphs\":" << (use_cuda_graphs_ ? "true" : "false")
       << ",\"dspark\":" << ((dspark_enabled_ && dspark_.weights_loaded()) ? "true" : "false")
       << ",\"layers\":" << num_layers_
-      << ",\"visits\":" << visit_layer_.size() << "}";
+      << ",\"visits\":" << visit_layer_.size()
+      << ",\"expert_caches\":[";
+  for (size_t i = 0; i < expert_caches_.size(); ++i) {
+    if (i > 0) oss << ",";
+    const ExpertCacheStats s = expert_caches_[i] ? expert_caches_[i]->stats() : ExpertCacheStats{};
+    oss << "{\"gpu\":" << i
+        << ",\"gpu_hits\":" << s.gpu_hits
+        << ",\"cpu_misses\":" << s.cpu_misses
+        << ",\"promotions\":" << s.promotions
+        << ",\"evictions\":" << s.evictions
+        << ",\"occupied\":" << s.occupied_slots
+        << ",\"total\":" << s.total_slots << "}";
+  }
+  oss << "],\"slabs\":[";
+  for (size_t i = 0; i < slabs_.size(); ++i) {
+    if (i > 0) oss << ",";
+    const SlabStats s = slabs_[i] ? slabs_[i]->stats() : SlabStats{};
+    oss << "{\"gpu\":" << i
+        << ",\"budget_bytes\":" << s.total_budget_bytes
+        << ",\"resident_bytes\":" << s.resident_bytes
+        << ",\"prefill_scratch_bytes\":" << s.prefill_scratch_bytes
+        << ",\"kv_pool_bytes\":" << s.kv_pool_bytes
+        << ",\"expert_cache_bytes\":" << s.expert_cache_bytes
+        << ",\"free_bytes\":" << s.free_bytes
+        << ",\"yielded_to_kv\":" << s.expert_slots_yielded_to_kv << "}";
+  }
+  oss << "]}";
   return oss.str();
 }
 

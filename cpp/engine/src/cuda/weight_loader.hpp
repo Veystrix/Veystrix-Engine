@@ -26,16 +26,32 @@ class WeightLoader {
   // Load a single tensor into VRAM (SlabRegion::ResidentCore).
   TensorView load_tensor_vram(const std::string& name, bool convert_bf16_if_turing = true);
 
+  // Load any F32/BF16/F16 tensor into VRAM converted to the device's compute precision (BF16 or FP16).
+  TensorView load_tensor_vram_compute(const std::string& name);
+
+  // Load any F32/BF16/F16 tensor into VRAM converted to F32.
+  TensorView load_tensor_vram_f32(const std::string& name);
+
+  // Bake Inkling 2 static 4-tap residual/KV short-conv kernel [C, W] -> (w_head, w_last + 1)/sqrt(W+1)
+  // in device compute precision (BF16 or FP16).
+  TensorView load_baked_sconv_vram(const std::string& name);
+
   // Load a quantized or dense linear layer into VRAM.
   QLinearView load_linear_vram(const std::string& module_path);
 
-  // Load RMSNorm weight (+1 shift if `shift == true`) into VRAM as F32 or compute dtype.
+  // Load RMSNorm weight (+1 shift if `shift == true`) into VRAM as compute dtype.
   TensorView load_norm_vram(const std::string& module_path, bool shift);
 
   // Load one routed expert's weights (gate/up/down) into Host RAM for ExpertCache.
   HostExpertWeights load_expert_host(int layer, int expert_id,
                                      const std::string& prefix,
                                      int hidden_size, int intermediate_size);
+
+  // Load Inkling 2 Mini stacked 2-projection experts (`experts.w13` + `experts.w2`) into Host RAM.
+  std::vector<HostExpertWeights> load_stacked_experts_host(
+      int layer, const std::string& mlp_prefix, int num_experts,
+      int hidden_size, int intermediate_size,
+      float gate_softcap, float up_softcap);
 
   static std::string expand(const std::string& tmpl, int layer);
   static DType map_st_dtype(const std::string& st_dtype);

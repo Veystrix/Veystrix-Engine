@@ -70,7 +70,7 @@ __global__ void rms_norm_kernel(const T* __restrict__ x, const T* __restrict__ w
 
   const float inv_rms = shared[0];
   for (int i = threadIdx.x; i < hidden_dim; i += blockDim.x) {
-    float v = to_f32(x_row[i]) * inv_rms * to_f32(w[i]);
+    float v = to_f32(x_row[i]) * inv_rms * (w ? to_f32(w[i]) : 1.0f);
     o_row[i] = from_f32<T>(v);
   }
 }
@@ -124,6 +124,12 @@ void launch_rms_norm(const void* x, const void* w, void* out,
         static_cast<const __half*>(w),
         static_cast<__half*>(out), hidden_dim, eps);
   }
+}
+
+void launch_rms_norm_no_gamma(const void* x, void* out,
+                              int rows, int hidden_dim, float eps,
+                              bool is_bf16, cudaStream_t stream) {
+  launch_rms_norm(x, nullptr, out, rows, hidden_dim, eps, is_bf16, stream);
 }
 
 void launch_rope(void* q, void* k, int num_q_heads, int num_kv_heads,

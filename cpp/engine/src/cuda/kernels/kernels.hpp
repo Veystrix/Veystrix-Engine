@@ -10,6 +10,10 @@ void launch_rms_norm(const void* x, const void* w, void* out,
                      int rows, int hidden_dim, float eps,
                      bool is_bf16, cudaStream_t stream);
 
+void launch_rms_norm_no_gamma(const void* x, void* out,
+                              int rows, int hidden_dim, float eps,
+                              bool is_bf16, cudaStream_t stream);
+
 void launch_rope(void* q, void* k, int num_q_heads, int num_kv_heads,
                  int head_dim, int seq_len, int pos_offset,
                  int rotary_dim, float theta, bool is_bf16,
@@ -28,7 +32,7 @@ void launch_rel_sink_attn(const void* q, const void* k_cache, const void* v_cach
                           const void* rel_logits, const void* sink, void* out,
                           int num_q_heads, int num_kv_heads, int head_dim,
                           int q_len, int kv_len, int rel_max, float scale,
-                          bool is_bf16, cudaStream_t stream);
+                          bool is_bf16, cudaStream_t stream, int sliding_window = 0);
 
 void launch_quant_kv_attn_decode(const void* q, const void* k_packed, const void* k_scales,
                                   const void* k_zeros, const void* v_packed, const void* v_scales,
@@ -42,6 +46,44 @@ void launch_short_conv4(const void* x, const void* w, const void* bias,
                         int seq_len, int hidden_dim, bool is_bf16,
                         cudaStream_t stream);
 
+void launch_dynamic_short_conv4(const void* x, const float* static_w_f32,
+                                const void* dyn_w, void* conv_state, void* out,
+                                int seq_len, int kv_heads, int head_dim,
+                                bool is_bf16, cudaStream_t stream);
+
+void launch_scale_l2_clip(const void* x, const float* scale_f32, void* out,
+                          int num_vecs, int vec_dim, float thr, float eps,
+                          float extra_mult, bool is_bf16, cudaStream_t stream);
+
+void launch_gate_mul_sigmoid(const void* attn_out, const void* gate, void* out,
+                             int n, bool is_bf16, cudaStream_t stream);
+
+void launch_attn_res_mix(const void* banks_contig, int num_banks,
+                         const void* partial_norm, const float* query_f32,
+                         void* out, int seq_len, int hidden_dim,
+                         bool is_bf16, cudaStream_t stream);
+
+void launch_loop_gate_blend(const void* x, const void* msg,
+                            const void* gain_forget_pre, void* out,
+                            int seq_len, int hidden_dim, bool is_bf16,
+                            cudaStream_t stream);
+
+void launch_logit_softcap_and_mask(void* logits, int vocab_size, int unpadded_vocab,
+                                   float softcap, bool is_bf16, cudaStream_t stream);
+
+void launch_rel_proj_matmul(const void* r, const float* rel_proj_f32,
+                            float* rel_logits_f32, int seq_len, int num_q_heads,
+                            int d_rel, int eff_e, int rel_extent,
+                            bool is_bf16, cudaStream_t stream);
+
+void launch_extract_slice_2d(const void* src, void* dst,
+                             int rows, int src_cols, int col_offset, int dst_cols,
+                             bool is_bf16, cudaStream_t stream);
+
+void launch_transpose_sink_to_f32(const void* sink_t_h, float* sink_h_t_f32,
+                                  int seq_len, int num_q_heads, bool is_bf16,
+                                  cudaStream_t stream);
+
 void launch_loop_msg_qkv(const void* x, const void* msg_proj_w, const void* gate_w,
                          void* qkv_out, int hidden_dim, bool is_bf16,
                          cudaStream_t stream);
@@ -51,8 +93,20 @@ void launch_topk_softmax(const void* router_logits, int* topk_ids, float* topk_w
                          bool norm_topk, float scale, bool is_bf16,
                          cudaStream_t stream);
 
+void launch_topk_sigmoid(const void* router_logits, const float* router_bias_f32,
+                         int* topk_ids, float* topk_weights,
+                         int num_tokens, int num_experts, int top_k,
+                         float route_scale, bool is_bf16,
+                         cudaStream_t stream);
+
 void launch_swiglu(const void* gate, const void* up, void* out,
                    int n, bool is_bf16, cudaStream_t stream);
+
+void launch_softcap_swiglu_interleaved(const void* w13_out, void* out,
+                                       int num_tokens, int inter,
+                                       float gate_softcap, float up_softcap,
+                                       float global_scale, bool is_bf16,
+                                       cudaStream_t stream);
 
 void launch_add_residual(void* dst, const void* src, int n,
                          bool is_bf16, cudaStream_t stream);

@@ -31,6 +31,8 @@ struct ExpertKeyHash {
 };
 
 // Host-RAM storage for a single routed expert (gate, up, down weights in affine Q4 or BF16/FP16).
+// When `fused_w13 == true` (Inkling 2 Mini stacked experts), `gate_{w,s,b}` stores the interleaved
+// w13 projection [2*intermediate_size, hidden_size] and `down_{w,s,b}` stores w2 [hidden_size, intermediate_size].
 struct HostExpertWeights {
   ExpertKey key;
   // Packed 4-bit weights (uint32) + scales + biases, or dense BF16/FP16
@@ -38,11 +40,16 @@ struct HostExpertWeights {
   std::vector<uint8_t> up_w, up_s, up_b;
   std::vector<uint8_t> down_w, down_s, down_b;
   bool quantized = true;
+  bool fused_w13 = false;
   int group_size = 64;
   int bits = 4;
   int hidden_size = 0;
   int intermediate_size = 0;
   bool is_bf16 = true;  // dense dtype when !quantized; scale/bias dtype
+  float gate_softcap = 0.0f;
+  float up_softcap = 0.0f;
+  float w13_global_scale = 1.0f;
+  float w2_global_scale = 1.0f;
 
   size_t total_bytes() const {
     return gate_w.size() + gate_s.size() + gate_b.size() +

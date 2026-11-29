@@ -20,37 +20,90 @@
 
 namespace veystrix::engine::cuda {
 
+struct VisitConvStateCuda {
+  int device_id = 0;
+  void* d_k_conv = nullptr;      // [3, nkvh * head_dim]
+  void* d_v_conv = nullptr;      // [3, nkvh * head_dim]
+  void* d_attn_sconv = nullptr;  // [3, hidden_size]
+  void* d_mlp_sconv = nullptr;   // [3, hidden_size]
+  size_t kv_conv_bytes = 0;
+  size_t res_conv_bytes = 0;
+
+  VisitConvStateCuda() = default;
+  ~VisitConvStateCuda();
+  VisitConvStateCuda(const VisitConvStateCuda&) = delete;
+  VisitConvStateCuda& operator=(const VisitConvStateCuda&) = delete;
+
+  void alloc(int dev_id, size_t kv_bytes, size_t res_bytes);
+  void zero(cudaStream_t stream);
+};
+
 struct CudaSessionState {
   int64_t tokens = 0;
   uint32_t last_token = 0;
   uint64_t rng_seed = 0;
   std::atomic<bool> cancelled{false};
   std::vector<std::unique_ptr<KVStoreCuda>> kv_layers;
+  std::vector<std::unique_ptr<VisitConvStateCuda>> visit_convs;
   DSparkStateCuda dspark;
   std::string last_logit_digest;
   std::vector<float> last_logits_f32;
 };
 
+struct LoopGateCuda {
+  bool present = false;
+  TensorView msg_query_f32;  // [4, H] F32
+  QLinearView w0[4];         // [rank, H] compute dtype
+  QLinearView w1[4];         // [rank, H] compute dtype
+  QLinearView wgf[4];        // [2*H, rank] compute dtype
+};
+
 struct CudaLayerDesc {
   int layer_idx = 0;
   int device_idx = 0;
-  std::string mixer_type;  // "attn.gated_gqa", "linear.gdn", "attn.rel_sink"
-  std::string mlp_type;    // "moe.softmax_topk", "mlp.swiglu"
+  std::string mixer_type;  // "attn.gated_gqa", "linear.gdn", "attn.inkling2_local", "attn.inkling2_full"
+  std::string mlp_type;    // "moe.softmax_topk", "moe.inkling2_sigmoid", "mlp.swiglu"
   TensorView input_norm;
   TensorView post_attn_norm;
+  QLinearView in_proj;  // fused in_proj for attn.inkling2_local
   QLinearView q_proj, k_proj, v_proj, o_proj;
   QLinearView gate_proj, up_proj, down_proj;  // dense MLP
   bool has_shared_expert = false;
   QLinearView shared_gate, shared_up, shared_down;
   QLinearView router;
+  TensorView router_bias_f32;  // optional [E] F32 for moe.inkling2_sigmoid
+  bool moe_use_sigmoid = false;
+  float moe_gate_softcap = 0.0f;
+  float moe_up_softcap = 0.0f;
   MoEConfig moe_cfg;
   AttnParams attn_params;
   int rotary_dim = 0;
   float rope_theta = 10000.0f;
+
+  // Inkling 2 Mini attention & block_attn_res fields
+  TensorView k_conv, v_conv;             // baked [dk, 4] compute dtype (local)
+  TensorView k_static_f32, v_static_f32; // [4, dk] F32 (full)
+  TensorView q_scale_f32, r_scale_f32;   // [head_dim] and [d_rel] F32
+  TensorView rel_proj_f32;               // [d_rel, rel_extent] F32
+  int d_rel = 16;
+  int rel_extent = 1024;
+  int64_t log_scaling_n_floor = 8192;
+  float log_scaling_alpha = 0.1f;
+  float qk_l2_clip = 22.627417f;
+  float rel_l2_clip = 8.0f;
+  bool use_value_norm_no_gamma = true;
+
+  TensorView attn_res_q_f32;  // [H] or [3, H] F32
+  TensorView mlp_res_q_f32;   // [H] F32
+  TensorView attn_sconv;      // baked [H, 4] compute dtype
+  TensorView mlp_sconv;       // baked [H, 4] compute dtype
+  TensorView q_in_norm, k_in_norm, v_in_norm;
+  LoopGateCuda loop_gate;
 };
 
 // Recipe-driven CUDA Generic Model implementing IBackendOps.
-// Supports `inkling2_loop`, `attn.gated_gqa`, `linear.gdn`, `moe.softmax_topk`, `mlp.swiglu`.
+// Supports `inkling2_loop` (veystrix-recipe/3), `attn.inkling2_local`, `attn.inkling2_full`,
+// `moe.inkling2_sigmoid`, `attn.gated_gqa`, `linear.gdn`, `moe.softmax_topk`, `mlp.swiglu`.
 class GenericModelCuda final : public IBackendOps {
  public:
   GenericModelCuda() = default;
@@ -98,6 +151,13 @@ class GenericModelCuda final : public IBackendOps {
 
  private:
   void forward_tokens(CudaSessionState& st, const uint32_t* tokens, int n);
+  void forward_inkling_tokens(CudaSessionState& st, const uint32_t* tokens, int n);
+  void forward_inkling_mixer(int layer_idx, int visit_idx, CudaSessionState& st,
+                             const void* d_xq, const void* d_xk, const void* d_xv,
+                             void* d_out, int seq_len, bool is_bf16, cudaStream_t stream);
+  void apply_loop_msg_cuda(const void* d_x, const void* d_prev_sn, int num_prev,
+                           const LoopGateCuda& lg, int target_idx, void* d_out,
+                           int seq_len, int dev_idx, bool is_bf16, cudaStream_t stream);
   void forward_layer(int layer_idx, CudaSessionState& st, void* d_hidden,
                      int seq_len, int pos_offset, bool is_bf16, cudaStream_t stream);
   void copy_between_devices(int src_dev, const void* src_ptr, int dst_dev, void* dst_ptr,
@@ -118,13 +178,26 @@ class GenericModelCuda final : public IBackendOps {
 
   int hidden_size_ = 0;
   int vocab_size_ = 0;
+  int unpadded_vocab_size_ = 0;
+  float final_logit_softcap_ = 0.0f;
   int num_layers_ = 0;
   float rms_eps_ = 1e-6f;
   bool is_inkling_loop_ = false;
+  bool block_attn_res_ = false;
+  int res_block_size_ = 6;
+  bool looped_ = false;
+  int loop_core_start_ = 0;
+  int loop_core_end_ = 0;
+  int loop_passes_ = 1;
+  int loop_gate_rank_ = 64;
+  std::vector<int> visit_layer_;
+  std::vector<int> visit_pass_;
   std::vector<int> layer_splits_;
 
   TensorView embed_tokens_;
+  TensorView embed_norm_;
   TensorView final_norm_;
+  TensorView final_res_query_f32_;
   QLinearView lm_head_;
   bool tie_word_embeddings_ = false;
   std::vector<CudaLayerDesc> layers_;

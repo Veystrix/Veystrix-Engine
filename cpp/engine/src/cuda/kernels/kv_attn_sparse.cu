@@ -179,7 +179,7 @@ void launch_rel_sink_attn(const void* q, const void* k_cache, const void* v_cach
                           const void* rel_logits, const void* sink, void* out,
                           int num_q_heads, int num_kv_heads, int head_dim,
                           int q_len, int kv_len, int rel_max, float scale,
-                          bool is_bf16, cudaStream_t stream) {
+                          bool is_bf16, cudaStream_t stream, int sliding_window) {
   if (q_len <= 0 || kv_len <= 0) return;
   dim3 grid(q_len, num_q_heads);
   int threads = 32;
@@ -191,7 +191,7 @@ void launch_rel_sink_attn(const void* q, const void* k_cache, const void* v_cach
         static_cast<const float*>(rel_logits),
         static_cast<const float*>(sink),
         static_cast<__nv_bfloat16*>(out),
-        num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale);
+        num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale, sliding_window);
   } else {
     rel_sink_attn_kernel<<<grid, threads, 0, stream>>>(
         static_cast<const __half*>(q),
@@ -200,7 +200,7 @@ void launch_rel_sink_attn(const void* q, const void* k_cache, const void* v_cach
         static_cast<const float*>(rel_logits),
         static_cast<const float*>(sink),
         static_cast<__half*>(out),
-        num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale);
+        num_q_heads, num_kv_heads, head_dim, q_len, kv_len, rel_max, scale, sliding_window);
   }
 }
 

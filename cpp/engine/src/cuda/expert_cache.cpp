@@ -70,7 +70,7 @@ void q4_matvec_cpu(const uint8_t* w_bytes, const uint8_t* s_bytes, const uint8_t
 
     for (int g = 0; g < groups_per_row; ++g) {
       const float scale = read_scale_or_bias(s_bytes, sb_base + g, is_bf16);
-      const float bias = read_scale_or_bias(b_bytes, sb_base + g, is_bf16);
+      const float bias = b_bytes ? read_scale_or_bias(b_bytes, sb_base + g, is_bf16) : 0.0f;
       const int k_start = g * group_size;
       const int w_start = k_start / 8;
       const int w_count = group_size / 8;
@@ -363,36 +363,61 @@ void ExpertCache::compute_expert_cpu(const ExpertKey& key, const float* x_f32, f
 
   const int H = hw->hidden_size;
   const int M = hw->intermediate_size;
-  std::vector<float> gate(static_cast<size_t>(M), 0.0f);
-  std::vector<float> up(static_cast<size_t>(M), 0.0f);
+  std::vector<float> act(static_cast<size_t>(M), 0.0f);
   std::vector<float> out_tmp(static_cast<size_t>(H), 0.0f);
 
-  if (hw->quantized) {
-    q4_matvec_cpu(hw->gate_w.data(), hw->gate_s.data(), hw->gate_b.data(),
-                  x_f32, gate.data(), M, H, hw->group_size, hw->is_bf16);
-    q4_matvec_cpu(hw->up_w.data(), hw->up_s.data(), hw->up_b.data(),
-                  x_f32, up.data(), M, H, hw->group_size, hw->is_bf16);
+  const uint8_t* gb = hw->gate_b.empty() ? nullptr : hw->gate_b.data();
+  const uint8_t* ub = hw->up_b.empty() ? nullptr : hw->up_b.data();
+  const uint8_t* db = hw->down_b.empty() ? nullptr : hw->down_b.data();
+
+  if (hw->fused_w13) {
+    std::vector<float> w13_out(static_cast<size_t>(2 * M), 0.0f);
+    if (hw->quantized) {
+      q4_matvec_cpu(hw->gate_w.data(), hw->gate_s.data(), gb,
+                    x_f32, w13_out.data(), 2 * M, H, hw->group_size, hw->is_bf16);
+    } else {
+      dense_matvec_cpu(hw->gate_w.data(), x_f32, w13_out.data(), 2 * M, H, hw->is_bf16);
+    }
+    for (int i = 0; i < M; ++i) {
+      float g = w13_out[static_cast<size_t>(2 * i)] * hw->w13_global_scale;
+      float u = w13_out[static_cast<size_t>(2 * i + 1)] * hw->w13_global_scale;
+      float sig = 1.0f / (1.0f + std::exp(-g));
+      float g_cap = (hw->gate_softcap > 0.0f)
+                        ? (hw->gate_softcap * std::tanh(g / hw->gate_softcap))
+                        : g;
+      float u_cap = (hw->up_softcap > 0.0f)
+                        ? (hw->up_softcap * std::tanh(u / hw->up_softcap))
+                        : u;
+      act[static_cast<size_t>(i)] = (g_cap * sig) * u_cap;
+    }
   } else {
-    dense_matvec_cpu(hw->gate_w.data(), x_f32, gate.data(), M, H, hw->is_bf16);
-    dense_matvec_cpu(hw->up_w.data(), x_f32, up.data(), M, H, hw->is_bf16);
-  }
-
-  // SwiGLU: silu(gate) * up
-  for (int i = 0; i < M; ++i) {
-    float g = gate[static_cast<size_t>(i)];
-    float sig = 1.0f / (1.0f + std::exp(-g));
-    gate[static_cast<size_t>(i)] = (g * sig) * up[static_cast<size_t>(i)];
+    std::vector<float> up(static_cast<size_t>(M), 0.0f);
+    if (hw->quantized) {
+      q4_matvec_cpu(hw->gate_w.data(), hw->gate_s.data(), gb,
+                    x_f32, act.data(), M, H, hw->group_size, hw->is_bf16);
+      q4_matvec_cpu(hw->up_w.data(), hw->up_s.data(), ub,
+                    x_f32, up.data(), M, H, hw->group_size, hw->is_bf16);
+    } else {
+      dense_matvec_cpu(hw->gate_w.data(), x_f32, act.data(), M, H, hw->is_bf16);
+      dense_matvec_cpu(hw->up_w.data(), x_f32, up.data(), M, H, hw->is_bf16);
+    }
+    for (int i = 0; i < M; ++i) {
+      float g = act[static_cast<size_t>(i)];
+      float sig = 1.0f / (1.0f + std::exp(-g));
+      act[static_cast<size_t>(i)] = (g * sig) * up[static_cast<size_t>(i)];
+    }
   }
 
   if (hw->quantized) {
-    q4_matvec_cpu(hw->down_w.data(), hw->down_s.data(), hw->down_b.data(),
-                  gate.data(), out_tmp.data(), H, M, hw->group_size, hw->is_bf16);
+    q4_matvec_cpu(hw->down_w.data(), hw->down_s.data(), db,
+                  act.data(), out_tmp.data(), H, M, hw->group_size, hw->is_bf16);
   } else {
-    dense_matvec_cpu(hw->down_w.data(), gate.data(), out_tmp.data(), H, M, hw->is_bf16);
+    dense_matvec_cpu(hw->down_w.data(), act.data(), out_tmp.data(), H, M, hw->is_bf16);
   }
 
+  const float eff_w = weight * (hw->fused_w13 ? hw->w2_global_scale : 1.0f);
   for (int i = 0; i < H; ++i) {
-    out_f32[i] = out_tmp[static_cast<size_t>(i)] * weight;
+    out_f32[i] = out_tmp[static_cast<size_t>(i)] * eff_w;
   }
 }
 

@@ -1,5 +1,6 @@
 #include "cuda/weight_loader.hpp"
 
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 
@@ -45,6 +46,52 @@ inline float bf16_bits_to_f32(uint16_t b) {
   return f;
 }
 
+inline float fp16_bits_to_f32(uint16_t h) {
+  uint32_t sign = (h & 0x8000u) << 16;
+  uint32_t exp = (h >> 10) & 0x1Fu;
+  uint32_t mant = h & 0x3FFu;
+  uint32_t u;
+  if (exp == 0) {
+    if (mant == 0) {
+      u = sign;
+    } else {
+      exp = 1;
+      while ((mant & 0x400u) == 0) {
+        mant <<= 1;
+        --exp;
+      }
+      mant &= 0x3FFu;
+      u = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+  } else if (exp == 31) {
+    u = sign | 0x7F800000u | (mant << 13);
+  } else {
+    u = sign | ((exp + 112u) << 23) | (mant << 13);
+  }
+  float f;
+  std::memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+std::vector<float> decode_to_f32(const std::vector<uint8_t>& buf, DType dt) {
+  if (dt == DType::F32) {
+    size_t n = buf.size() / 4;
+    std::vector<float> out(n);
+    std::memcpy(out.data(), buf.data(), n * 4);
+    return out;
+  }
+  if (dt == DType::BF16 || dt == DType::F16) {
+    size_t n = buf.size() / 2;
+    std::vector<float> out(n);
+    const uint16_t* p = reinterpret_cast<const uint16_t*>(buf.data());
+    for (size_t i = 0; i < n; ++i) {
+      out[i] = (dt == DType::BF16) ? bf16_bits_to_f32(p[i]) : fp16_bits_to_f32(p[i]);
+    }
+    return out;
+  }
+  throw std::runtime_error("WeightLoader: cannot decode non-float tensor to F32");
+}
+
 }  // namespace
 
 WeightLoader::WeightLoader(const generic::StIndex& index, const generic::Json& recipe,
@@ -53,10 +100,11 @@ WeightLoader::WeightLoader(const generic::StIndex& index, const generic::Json& r
 
 std::string WeightLoader::expand(const std::string& tmpl, int layer) {
   std::string out = tmpl;
-  std::string needle = "{layer}";
-  size_t pos = 0;
-  while ((pos = out.find(needle, pos)) != std::string::npos) {
-    out.replace(pos, needle.size(), std::to_string(layer));
+  for (const std::string& needle : {std::string("{layer}"), std::string("{L}")}) {
+    size_t pos = 0;
+    while ((pos = out.find(needle, pos)) != std::string::npos) {
+      out.replace(pos, needle.size(), std::to_string(layer));
+    }
   }
   return out;
 }
@@ -76,11 +124,30 @@ QuantSpec WeightLoader::quant_for(const std::string& module_path) const {
   if (idx_.has(module_path + ".scales")) {
     q.quantized = true;
   }
-  if (recipe_.is_object() && recipe_.has("quantization") && recipe_.at("quantization").is_object()) {
-    const auto& qobj = recipe_.at("quantization");
-    q.group_size = static_cast<int>(qobj.get_i64("group_size", q.group_size));
-    q.bits = static_cast<int>(qobj.get_i64("bits", q.bits));
-    q.mode = qobj.get_str("mode", q.mode);
+  if (recipe_.is_object()) {
+    if (recipe_.has("quant") && recipe_.at("quant").is_object()) {
+      const auto& qroot = recipe_.at("quant");
+      if (qroot.has("default") && qroot.at("default").is_object()) {
+        const auto& def = qroot.at("default");
+        q.group_size = static_cast<int>(def.get_i64("group_size", q.group_size));
+        q.bits = static_cast<int>(def.get_i64("bits", q.bits));
+        q.mode = def.get_str("mode", q.mode);
+      }
+      if (qroot.has("overrides") && qroot.at("overrides").is_object()) {
+        const auto& ov = qroot.at("overrides");
+        if (ov.has(module_path) && ov.at(module_path).is_object()) {
+          const auto& mo = ov.at(module_path);
+          q.group_size = static_cast<int>(mo.get_i64("group_size", q.group_size));
+          q.bits = static_cast<int>(mo.get_i64("bits", q.bits));
+          q.mode = mo.get_str("mode", q.mode);
+        }
+      }
+    } else if (recipe_.has("quantization") && recipe_.at("quantization").is_object()) {
+      const auto& qobj = recipe_.at("quantization");
+      q.group_size = static_cast<int>(qobj.get_i64("group_size", q.group_size));
+      q.bits = static_cast<int>(qobj.get_i64("bits", q.bits));
+      q.mode = qobj.get_str("mode", q.mode);
+    }
   }
   return q;
 }
@@ -110,6 +177,103 @@ TensorView WeightLoader::load_tensor_vram(const std::string& name, bool convert_
   TensorView tv;
   tv.data = d_ptr;
   tv.dtype = dt;
+  tv.shape = meta.shape;
+  tv.device_id = device_idx_;
+  return tv;
+}
+
+TensorView WeightLoader::load_tensor_vram_compute(const std::string& name) {
+  const auto& meta = idx_.at(name);
+  std::vector<uint8_t> host_buf(static_cast<size_t>(meta.nbytes));
+  idx_.read_raw(name, host_buf.data(), host_buf.size());
+
+  DType src_dt = map_st_dtype(meta.dtype);
+  bool use_fp16 = ctx_ && ctx_->is_initialized() &&
+                  ctx_->device(device_idx_).caps.preferred_precision == ComputePrecision::FP16;
+  DType dst_dt = use_fp16 ? DType::F16 : DType::BF16;
+
+  std::vector<uint8_t> out_buf;
+  if (src_dt == dst_dt) {
+    out_buf = std::move(host_buf);
+  } else {
+    auto f32 = decode_to_f32(host_buf, src_dt);
+    out_buf.resize(f32.size() * 2);
+    uint16_t* dst = reinterpret_cast<uint16_t*>(out_buf.data());
+    for (size_t i = 0; i < f32.size(); ++i) {
+      dst[i] = use_fp16 ? f32_to_fp16_bits(f32[i]) : f32_to_bf16_bits(f32[i]);
+    }
+  }
+
+  void* d_ptr = slab_->alloc(SlabRegion::ResidentCore, out_buf.size());
+  if (!d_ptr) throw std::runtime_error("WeightLoader: VRAM slab exhausted loading " + name);
+  if (ctx_ && ctx_->is_initialized()) {
+    VX_CUDA_CHECK(cudaMemcpy(d_ptr, out_buf.data(), out_buf.size(), cudaMemcpyHostToDevice));
+  }
+
+  TensorView tv;
+  tv.data = d_ptr;
+  tv.dtype = dst_dt;
+  tv.shape = meta.shape;
+  tv.device_id = device_idx_;
+  return tv;
+}
+
+TensorView WeightLoader::load_tensor_vram_f32(const std::string& name) {
+  const auto& meta = idx_.at(name);
+  std::vector<uint8_t> host_buf(static_cast<size_t>(meta.nbytes));
+  idx_.read_raw(name, host_buf.data(), host_buf.size());
+  auto f32 = decode_to_f32(host_buf, map_st_dtype(meta.dtype));
+
+  size_t bytes = f32.size() * sizeof(float);
+  void* d_ptr = slab_->alloc(SlabRegion::ResidentCore, bytes);
+  if (!d_ptr) throw std::runtime_error("WeightLoader: VRAM slab exhausted loading f32 " + name);
+  if (ctx_ && ctx_->is_initialized()) {
+    VX_CUDA_CHECK(cudaMemcpy(d_ptr, f32.data(), bytes, cudaMemcpyHostToDevice));
+  }
+
+  TensorView tv;
+  tv.data = d_ptr;
+  tv.dtype = DType::F32;
+  tv.shape = meta.shape;
+  tv.device_id = device_idx_;
+  return tv;
+}
+
+TensorView WeightLoader::load_baked_sconv_vram(const std::string& name) {
+  const auto& meta = idx_.at(name);
+  if (meta.shape.size() != 2) {
+    throw std::runtime_error("WeightLoader: expected 2D [C, W] for static sconv " + name);
+  }
+  const int C = static_cast<int>(meta.shape[0]);
+  const int W = static_cast<int>(meta.shape[1]);
+  std::vector<uint8_t> host_buf(static_cast<size_t>(meta.nbytes));
+  idx_.read_raw(name, host_buf.data(), host_buf.size());
+  auto f32 = decode_to_f32(host_buf, map_st_dtype(meta.dtype));
+
+  const float inv_norm = 1.0f / std::sqrt(static_cast<float>(W + 1));
+  bool use_fp16 = ctx_ && ctx_->is_initialized() &&
+                  ctx_->device(device_idx_).caps.preferred_precision == ComputePrecision::FP16;
+  std::vector<uint16_t> baked(static_cast<size_t>(C * W));
+  for (int c = 0; c < C; ++c) {
+    for (int k = 0; k < W; ++k) {
+      float v = f32[static_cast<size_t>(c * W + k)];
+      if (k == W - 1) v += 1.0f;
+      v *= inv_norm;
+      baked[static_cast<size_t>(c * W + k)] =
+          use_fp16 ? f32_to_fp16_bits(v) : f32_to_bf16_bits(v);
+    }
+  }
+
+  size_t bytes = baked.size() * sizeof(uint16_t);
+  void* d_ptr = slab_->alloc(SlabRegion::ResidentCore, bytes);
+  if (!d_ptr) throw std::runtime_error("WeightLoader: VRAM slab exhausted loading sconv " + name);
+  if (ctx_ && ctx_->is_initialized()) {
+    VX_CUDA_CHECK(cudaMemcpy(d_ptr, baked.data(), bytes, cudaMemcpyHostToDevice));
+  }
+
+  TensorView tv;
+  tv.data = d_ptr;
+  tv.dtype = use_fp16 ? DType::F16 : DType::BF16;
   tv.shape = meta.shape;
   tv.device_id = device_idx_;
   return tv;
@@ -145,19 +309,17 @@ TensorView WeightLoader::load_norm_vram(const std::string& module_path, bool shi
   bool use_fp16 = ctx_ && ctx_->is_initialized() &&
                   ctx_->device(device_idx_).caps.preferred_precision == ComputePrecision::FP16;
 
-  if (shift && dt == DType::BF16) {
-    uint16_t* p = reinterpret_cast<uint16_t*>(host_buf.data());
-    size_t n = host_buf.size() / 2;
-    for (size_t i = 0; i < n; ++i) {
-      float v = bf16_bits_to_f32(p[i]) + 1.0f;
+  if (shift || dt == DType::F32 || (dt == DType::BF16 && use_fp16) ||
+      (dt == DType::F16 && !use_fp16)) {
+    auto f32 = decode_to_f32(host_buf, dt);
+    std::vector<uint8_t> out_buf(f32.size() * 2);
+    uint16_t* p = reinterpret_cast<uint16_t*>(out_buf.data());
+    for (size_t i = 0; i < f32.size(); ++i) {
+      float v = f32[i] + (shift ? 1.0f : 0.0f);
       p[i] = use_fp16 ? f32_to_fp16_bits(v) : f32_to_bf16_bits(v);
     }
-    if (use_fp16) dt = DType::F16;
-  } else if (dt == DType::BF16 && use_fp16) {
-    uint16_t* p = reinterpret_cast<uint16_t*>(host_buf.data());
-    size_t n = host_buf.size() / 2;
-    for (size_t i = 0; i < n; ++i) p[i] = bf16_to_fp16_bits(p[i]);
-    dt = DType::F16;
+    host_buf = std::move(out_buf);
+    dt = use_fp16 ? DType::F16 : DType::BF16;
   }
 
   void* d_ptr = slab_->alloc(SlabRegion::ResidentCore, host_buf.size());
@@ -201,6 +363,98 @@ HostExpertWeights WeightLoader::load_expert_host(int layer, int expert_id,
   read_vec(ep + ".down_proj.scales", hw.down_s);
   read_vec(ep + ".down_proj.biases", hw.down_b);
   return hw;
+}
+
+std::vector<HostExpertWeights> WeightLoader::load_stacked_experts_host(
+    int layer, const std::string& mlp_prefix, int num_experts,
+    int hidden_size, int intermediate_size,
+    float gate_softcap, float up_softcap) {
+  const std::string w13_p = mlp_prefix + ".experts.w13";
+  const std::string w2_p = mlp_prefix + ".experts.w2";
+  if (!idx_.has(w13_p + ".weight") || !idx_.has(w2_p + ".weight")) {
+    return {};
+  }
+
+  const bool use_fp16 = ctx_ && ctx_->is_initialized() &&
+                        ctx_->device(device_idx_).caps.preferred_precision == ComputePrecision::FP16;
+  const QuantSpec q13 = quant_for(w13_p);
+  const bool quantized = idx_.has(w13_p + ".scales");
+
+  auto read_all = [&](const std::string& name, bool convert_bf16) -> std::vector<uint8_t> {
+    if (!idx_.has(name)) return {};
+    const auto& m = idx_.at(name);
+    std::vector<uint8_t> buf(static_cast<size_t>(m.nbytes));
+    idx_.read_raw(name, buf.data(), buf.size());
+    DType dt = map_st_dtype(m.dtype);
+    if (convert_bf16 && dt == DType::BF16 && use_fp16) {
+      uint16_t* p = reinterpret_cast<uint16_t*>(buf.data());
+      size_t n = buf.size() / 2;
+      for (size_t i = 0; i < n; ++i) p[i] = bf16_to_fp16_bits(p[i]);
+    }
+    return buf;
+  };
+
+  auto w13_w = read_all(w13_p + ".weight", !quantized);
+  auto w13_s = read_all(w13_p + ".scales", true);
+  auto w13_b = read_all(w13_p + ".biases", true);
+  auto w2_w = read_all(w2_p + ".weight", !quantized);
+  auto w2_s = read_all(w2_p + ".scales", true);
+  auto w2_b = read_all(w2_p + ".biases", true);
+
+  std::vector<float> gs13(static_cast<size_t>(num_experts), 1.0f);
+  std::vector<float> gs2(static_cast<size_t>(num_experts), 1.0f);
+  if (idx_.has(w13_p + ".global_scale")) {
+    const auto& m = idx_.at(w13_p + ".global_scale");
+    std::vector<uint8_t> raw(static_cast<size_t>(m.nbytes));
+    idx_.read_raw(w13_p + ".global_scale", raw.data(), raw.size());
+    auto vals = decode_to_f32(raw, map_st_dtype(m.dtype));
+    for (int e = 0; e < num_experts && static_cast<size_t>(e) < vals.size(); ++e) {
+      gs13[static_cast<size_t>(e)] = vals[static_cast<size_t>(e)];
+    }
+  }
+  if (idx_.has(w2_p + ".global_scale")) {
+    const auto& m = idx_.at(w2_p + ".global_scale");
+    std::vector<uint8_t> raw(static_cast<size_t>(m.nbytes));
+    idx_.read_raw(w2_p + ".global_scale", raw.data(), raw.size());
+    auto vals = decode_to_f32(raw, map_st_dtype(m.dtype));
+    for (int e = 0; e < num_experts && static_cast<size_t>(e) < vals.size(); ++e) {
+      gs2[static_cast<size_t>(e)] = vals[static_cast<size_t>(e)];
+    }
+  }
+
+  auto slice_e = [&](const std::vector<uint8_t>& src, int e) -> std::vector<uint8_t> {
+    if (src.empty() || num_experts <= 0) return {};
+    size_t per = src.size() / static_cast<size_t>(num_experts);
+    std::vector<uint8_t> dst(per);
+    std::memcpy(dst.data(), src.data() + static_cast<size_t>(e) * per, per);
+    return dst;
+  };
+
+  std::vector<HostExpertWeights> out;
+  out.reserve(static_cast<size_t>(num_experts));
+  for (int e = 0; e < num_experts; ++e) {
+    HostExpertWeights hw;
+    hw.key = {layer, e};
+    hw.quantized = quantized;
+    hw.fused_w13 = true;
+    hw.group_size = q13.group_size;
+    hw.bits = q13.bits;
+    hw.hidden_size = hidden_size;
+    hw.intermediate_size = intermediate_size;
+    hw.is_bf16 = !use_fp16;
+    hw.gate_softcap = gate_softcap;
+    hw.up_softcap = up_softcap;
+    hw.w13_global_scale = gs13[static_cast<size_t>(e)];
+    hw.w2_global_scale = gs2[static_cast<size_t>(e)];
+    hw.gate_w = slice_e(w13_w, e);
+    hw.gate_s = slice_e(w13_s, e);
+    hw.gate_b = slice_e(w13_b, e);
+    hw.down_w = slice_e(w2_w, e);
+    hw.down_s = slice_e(w2_s, e);
+    hw.down_b = slice_e(w2_b, e);
+    out.push_back(std::move(hw));
+  }
+  return out;
 }
 
 }  // namespace veystrix::engine::cuda

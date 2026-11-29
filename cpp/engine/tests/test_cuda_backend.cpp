@@ -870,6 +870,228 @@ void test_generic_model_e2e_gpu() {
             << t0 << "," << t1 << "," << t2 << ", digest=" << digest0.substr(0, 12) << "...)\n";
 }
 
+void test_inkling2_loop_e2e_gpu() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "vx_cuda_inkling2_e2e_test";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+
+  // Synthetic veystrix-recipe/3 Inkling 2 Mini checkpoint:
+  // 4 physical layers (core 1..3 x 2 passes -> 6 visits), block_attn_res (block_size=2),
+  // local (fused in_proj + static k/v conv) + full (separate Q/K/V + dynamic conv + log scaling),
+  // loop_gates (rank 16), stacked Q4 w13/w2 moe.inkling2_sigmoid (4 experts, top-2),
+  // final_logit_softcapping=30.0, unpadded_vocab_size=28 (of 32).
+  const int V = 32, V_unpad = 28, H = 64, I = 64, E = 4, R = 16;
+  const int Hq = 4, Hkv = 2, D = 16, d_rel = 8, rel_ext = 16;
+  const int dq = Hq * D, dk = Hkv * D, dr = Hq * d_rel, dg = dq;
+
+  struct Entry {
+    std::string name, dtype;
+    std::vector<int64_t> shape;
+    std::vector<uint8_t> bytes;
+  };
+  std::vector<Entry> entries;
+
+  auto add_bf16 = [&](const std::string& name, std::vector<int64_t> shape, float scale, int seed) {
+    int64_t n = 1;
+    for (auto d : shape) n *= d;
+    std::vector<float> fv(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) fv[static_cast<size_t>(i)] = scale * std::sin(0.11f * (i + seed));
+    auto bv = f32_to_bf16(fv);
+    std::vector<uint8_t> raw(bv.size() * 2);
+    std::memcpy(raw.data(), bv.data(), raw.size());
+    entries.push_back({name, "BF16", std::move(shape), std::move(raw)});
+  };
+  auto add_f32 = [&](const std::string& name, std::vector<int64_t> shape, float val, float amp, int seed) {
+    int64_t n = 1;
+    for (auto d : shape) n *= d;
+    std::vector<float> fv(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) fv[static_cast<size_t>(i)] = val + amp * std::cos(0.13f * (i + seed));
+    std::vector<uint8_t> raw(fv.size() * 4);
+    std::memcpy(raw.data(), fv.data(), raw.size());
+    entries.push_back({name, "F32", std::move(shape), std::move(raw)});
+  };
+  auto add_ones_bf16 = [&](const std::string& name, int64_t n) {
+    std::vector<float> fv(static_cast<size_t>(n), 1.0f);
+    auto bv = f32_to_bf16(fv);
+    std::vector<uint8_t> raw(bv.size() * 2);
+    std::memcpy(raw.data(), bv.data(), raw.size());
+    entries.push_back({name, "BF16", {n}, std::move(raw)});
+  };
+  auto add_stacked_q4 = [&](const std::string& pfx, int n_exp, int out_f, int in_f, int seed) {
+    int words = in_f / 8;
+    std::vector<uint32_t> w(static_cast<size_t>(n_exp * out_f * words));
+    for (size_t i = 0; i < w.size(); ++i) w[i] = 0x13579BDFu ^ static_cast<uint32_t>((i + seed) * 2654435761u);
+    std::vector<uint8_t> wb(w.size() * 4);
+    std::memcpy(wb.data(), w.data(), wb.size());
+    entries.push_back({pfx + ".weight", "U32", {n_exp, out_f, words}, std::move(wb)});
+    add_bf16(pfx + ".scales", {n_exp, out_f, in_f / 64}, 0.02f, seed + 17);
+    add_bf16(pfx + ".biases", {n_exp, out_f, in_f / 64}, -0.05f, seed + 31);
+    add_f32(pfx + ".global_scale", {n_exp}, 1.0f, 0.05f, seed + 53);
+  };
+
+  add_bf16("model.embed.weight", {V, H}, 0.3f, 1);
+  add_ones_bf16("model.embed_norm.weight", H);
+  add_ones_bf16("model.norm.weight", H);
+  add_f32("model.final_input.query", {H}, 0.0f, 0.1f, 7);
+  add_bf16("lm_head.weight", {V, H}, 0.25f, 3);
+
+  for (int l = 0; l < 4; ++l) {
+    std::string lp = "model.layers." + std::to_string(l) + ".";
+    const bool is_local = (l == 0 || l == 1);
+    const bool is_core = (l == 1 || l == 2);
+
+    add_ones_bf16(lp + "attn_norm.weight", H);
+    add_ones_bf16(lp + "mlp_norm.weight", H);
+    if (l == 1) {
+      add_f32(lp + "attn_input.query", {3, H}, 0.0f, 0.1f, l * 50 + 1);
+      add_ones_bf16(lp + "q_input_norm.weight", H);
+      add_ones_bf16(lp + "k_input_norm.weight", H);
+      add_ones_bf16(lp + "v_input_norm.weight", H);
+    } else {
+      add_f32(lp + "attn_input.query", {H}, 0.0f, 0.1f, l * 50 + 1);
+    }
+    add_f32(lp + "mlp_input.query", {H}, 0.0f, 0.1f, l * 50 + 2);
+    add_f32(lp + "attn_conv", {H, 4}, 0.0f, 0.05f, l * 50 + 3);
+    add_f32(lp + "mlp_conv", {H, 4}, 0.0f, 0.05f, l * 50 + 4);
+
+    if (is_core) {
+      add_f32(lp + "loop_message.query", {4, H}, 0.0f, 0.1f, l * 50 + 5);
+      add_f32(lp + "loop_down", {4, 2, H, R}, 0.0f, 0.05f, l * 50 + 6);
+      add_f32(lp + "loop_gain_forget", {4, R, 2 * H}, 0.0f, 0.05f, l * 50 + 7);
+    }
+
+    std::string ap = lp + "attn.";
+    if (is_local) {
+      int in_cols = dq + dk + dk + dr + dg + Hq;
+      add_bf16(ap + "in_proj.weight", {in_cols, H}, 0.08f, l * 100 + 1);
+      add_f32(ap + "k_conv", {dk, 4}, 0.0f, 0.05f, l * 100 + 2);
+      add_f32(ap + "v_conv", {dk, 4}, 0.0f, 0.05f, l * 100 + 3);
+    } else {
+      int q_cols = dq + dr + dg + Hq;
+      int kv_cols = dk + Hkv * 4;
+      add_bf16(ap + "q_proj.weight", {q_cols, H}, 0.08f, l * 100 + 1);
+      add_bf16(ap + "k_proj.weight", {kv_cols, H}, 0.08f, l * 100 + 2);
+      add_bf16(ap + "v_proj.weight", {kv_cols, H}, 0.08f, l * 100 + 3);
+      add_f32(ap + "k_static", {4, dk}, 0.0f, 0.05f, l * 100 + 4);
+      add_f32(ap + "v_static", {4, dk}, 0.0f, 0.05f, l * 100 + 5);
+    }
+    add_bf16(ap + "o_proj.weight", {H, dq}, 0.08f, l * 100 + 6);
+    add_f32(ap + "q_scale", {D}, 1.0f, 0.05f, l * 100 + 7);
+    add_f32(ap + "r_scale", {d_rel}, 1.0f, 0.05f, l * 100 + 8);
+    add_f32(ap + "rel_proj", {d_rel, rel_ext}, 0.0f, 0.05f, l * 100 + 9);
+
+    std::string mp = lp + "mlp.";
+    add_bf16(mp + "router_weight", {E, H}, 0.15f, l * 200 + 1);
+    add_f32(mp + "router_bias", {E}, 0.0f, 0.05f, l * 200 + 2);
+    add_stacked_q4(mp + "experts.w13", E, 2 * I, H, l * 200 + 10);
+    add_stacked_q4(mp + "experts.w2", E, H, I, l * 200 + 30);
+  }
+
+  std::ostringstream hdr;
+  hdr << "{";
+  size_t off = 0;
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (i > 0) hdr << ",";
+    hdr << "\"" << entries[i].name << "\":{\"dtype\":\"" << entries[i].dtype << "\",\"shape\":[";
+    for (size_t d = 0; d < entries[i].shape.size(); ++d) {
+      if (d > 0) hdr << ",";
+      hdr << entries[i].shape[d];
+    }
+    size_t end = off + entries[i].bytes.size();
+    hdr << "],\"data_offsets\":[" << off << "," << end << "]}";
+    off = end;
+  }
+  hdr << "}";
+  std::string hdr_str = hdr.str();
+  uint64_t hdr_len = static_cast<uint64_t>(hdr_str.size());
+  {
+    std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+    sf.write(reinterpret_cast<const char*>(&hdr_len), 8);
+    sf.write(hdr_str.data(), static_cast<std::streamsize>(hdr_str.size()));
+    for (const auto& e : entries) {
+      sf.write(reinterpret_cast<const char*>(e.bytes.data()), static_cast<std::streamsize>(e.bytes.size()));
+    }
+  }
+
+  {
+    std::ofstream rf(dir / "veystrix_recipe.json");
+    rf << "{\n"
+       << "  \"format\": \"veystrix-recipe/3\",\n"
+       << "  \"model_type\": \"inkling2_loop\",\n"
+       << "  \"hidden_size\": 64,\n"
+       << "  \"vocab_size\": 32,\n"
+       << "  \"unpadded_vocab_size\": 28,\n"
+       << "  \"final_logit_softcapping\": 30.0,\n"
+       << "  \"rms_norm_eps\": 1e-6,\n"
+       << "  \"embed\": \"model.embed\",\n"
+       << "  \"embed_norm\": \"model.embed_norm\",\n"
+       << "  \"final_norm\": \"model.norm\",\n"
+       << "  \"head\": \"lm_head\",\n"
+       << "  \"tie_word_embeddings\": false,\n"
+       << "  \"quant\": {\"default\": {\"group_size\": 64, \"bits\": 4, \"mode\": \"affine\"}, \"overrides\": {}},\n"
+       << "  \"residual\": {\"type\": \"block_attn_res\", \"block_size\": 2, \"normalize_values\": true, \"final_query\": \"model.final_input.query\"},\n"
+       << "  \"loop\": {\"core_start\": 1, \"core_end\": 3, \"passes\": 2, \"gate_rank\": 16, \"share_kv\": false},\n"
+       << "  \"blocks\": {\n"
+       << "    \"attn_local\": {\"type\": \"attn.inkling2_local\", \"tensors\": \"model.layers.{L}.\", \"num_heads\": 4, \"num_kv_heads\": 2, \"head_dim\": 16, \"d_rel\": 8, \"rel_extent\": 16, \"sliding_window\": 4},\n"
+       << "    \"attn_full\": {\"type\": \"attn.inkling2_full\", \"tensors\": \"model.layers.{L}.\", \"num_heads\": 4, \"num_kv_heads\": 2, \"head_dim\": 16, \"d_rel\": 8, \"rel_extent\": 16, \"sliding_window\": 0, \"log_scaling_n_floor\": 2, \"log_scaling_alpha\": 0.1},\n"
+       << "    \"moe\": {\"type\": \"moe.inkling2_sigmoid\", \"tensors\": \"model.layers.{L}.mlp\", \"num_experts\": 4, \"top_k\": 2, \"intermediate_size\": 64, \"route_scale\": 8.0, \"gate_softcap\": 4.0, \"up_softcap\": 25.0}\n"
+       << "  },\n"
+       << "  \"layers\": {\"count\": 4, \"pattern\": [\n"
+       << "    {\"mixer\": \"attn_local\", \"mlp\": \"moe\"},\n"
+       << "    {\"mixer\": \"attn_local\", \"mlp\": \"moe\"},\n"
+       << "    {\"mixer\": \"attn_full\", \"mlp\": \"moe\"},\n"
+       << "    {\"mixer\": \"attn_full\", \"mlp\": \"moe\"}\n"
+       << "  ]}\n"
+       << "}\n";
+  }
+
+  GenericModelCuda model;
+  std::cout << "[INFO] inkling2 e2e: open...\n";
+  model.open(dir.string(), "{\"kv\":\"bf16\",\"digests\":true}");
+
+  auto s1 = model.create_session();
+  assert(s1->kv_layers.size() == 6);
+  uint32_t prompt[3] = {1, 2, 3};
+  std::cout << "[INFO] inkling2 e2e: prefill...\n";
+  model.prefill(*s1, prompt, 3, false);
+  assert(s1->tokens == 3);
+
+  std::cout << "[INFO] inkling2 e2e: step...\n";
+  uint32_t t0 = model.step(*s1, "{\"temperature\":0.0}");
+  std::string digest0 = s1->last_logit_digest;
+  assert(t0 < static_cast<uint32_t>(V_unpad));
+  assert(digest0.size() == 64);
+
+  uint32_t t1 = model.step(*s1, "{\"temperature\":0.0}");
+  uint32_t t2 = model.step(*s1, "{\"temperature\":0.0}");
+  assert(t1 < static_cast<uint32_t>(V_unpad) && t2 < static_cast<uint32_t>(V_unpad));
+  assert(s1->tokens == 5);
+
+  auto s2 = model.create_session();
+  model.prefill(*s2, prompt, 3, false);
+  uint32_t t0_check = model.step(*s2, "{\"temperature\":0.0}");
+  assert(t0_check == t0);
+  assert(s2->last_logit_digest == digest0);
+
+  std::cout << "[INFO] inkling2 e2e: snapshot...\n";
+  const fs::path snap_dir = dir / "snap";
+  model.save_snapshot(*s1, snap_dir.string());
+  auto s3 = model.create_session();
+  model.restore_snapshot(*s3, snap_dir.string());
+  assert(s3->tokens == s1->tokens);
+  assert(model.truncate(*s3, 3));
+  assert(s3->tokens == 3);
+
+  s3.reset();
+  s2.reset();
+  s1.reset();
+  model.close();
+  fs::remove_all(dir);
+  std::cout << "[PASS] test_inkling2_loop_e2e_gpu (4-layer/6-visit recipe/3, tokens="
+            << t0 << "," << t1 << "," << t2 << ", digest=" << digest0.substr(0, 12) << "...)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -889,5 +1111,6 @@ int main() {
   ctx.shutdown();
 
   test_generic_model_e2e_gpu();
+  test_inkling2_loop_e2e_gpu();
   return 0;
 }

@@ -1151,7 +1151,55 @@ void test_nvfp4_gemv_and_cpu_parity_gpu(CudaContext& ctx) {
   VX_CUDA_CHECK(cudaFree(ds));
   VX_CUDA_CHECK(cudaFree(dx));
   VX_CUDA_CHECK(cudaFree(dy));
-  std::cout << "[PASS] test_nvfp4_gemv_and_cpu_parity_gpu (E2M1 + FP8 E4M3FN, g=16)\n";
+
+  // Affine Q8 (bits=8, g=64) GEMV + quantized embedding lookup parity
+  {
+    const int q8_out = 8, q8_in = 64, q8_gs = 64;
+    const int words_per_row = q8_in / 4;
+    std::vector<uint32_t> q8w(static_cast<size_t>(q8_out * words_per_row), 0);
+    std::vector<float> q8s(static_cast<size_t>(q8_out)), q8b(static_cast<size_t>(q8_out));
+    std::vector<float> q8_ref(static_cast<size_t>(q8_out), 0.0f);
+    std::vector<float> emb_ref(static_cast<size_t>(q8_in), 0.0f);
+    for (int r = 0; r < q8_out; ++r) {
+      q8s[static_cast<size_t>(r)] = 0.005f * (1 + r);
+      q8b[static_cast<size_t>(r)] = -0.3f + 0.05f * r;
+      float acc = 0.0f;
+      for (int wi = 0; wi < words_per_row; ++wi) {
+        uint32_t packed = 0;
+        for (int b = 0; b < 4; ++b) {
+          uint32_t q = static_cast<uint32_t>((r * 23 + wi * 11 + b * 7) & 0xFFu);
+          packed |= (q << (b * 8));
+          float wv = static_cast<float>(q) * q8s[static_cast<size_t>(r)] + q8b[static_cast<size_t>(r)];
+          acc += wv * hx[static_cast<size_t>(wi * 4 + b)];
+          if (r == 3) emb_ref[static_cast<size_t>(wi * 4 + b)] = wv;
+        }
+        q8w[static_cast<size_t>(r * words_per_row + wi)] = packed;
+      }
+      q8_ref[static_cast<size_t>(r)] = acc;
+    }
+    auto fq8s = f32_to_f16(q8s), fq8b = f32_to_f16(q8b);
+    auto* dq8w = dev_alloc_copy(q8w);
+    auto* dq8s = dev_alloc_copy(fq8s);
+    auto* dq8b = dev_alloc_copy(fq8b);
+    auto* dq8x = dev_alloc_copy(fx);
+    __half *dq8y = nullptr, *demb = nullptr;
+    VX_CUDA_CHECK(cudaMalloc(&dq8y, static_cast<size_t>(q8_out) * sizeof(__half)));
+    VX_CUDA_CHECK(cudaMalloc(&demb, static_cast<size_t>(q8_in) * sizeof(__half)));
+
+    K::launch_q8_gemv(dq8w, dq8s, dq8b, dq8x, dq8y, q8_out, q8_in, q8_gs, false, dev.compute_stream);
+    K::launch_quant_embed_lookup(dq8w, dq8s, dq8b, 3, demb, q8_in, 8, q8_gs, false, dev.compute_stream);
+    VX_CUDA_CHECK(cudaStreamSynchronize(dev.compute_stream));
+    assert(max_abs_diff(f16_to_f32(dev_copy_back(dq8y, q8_out)), q8_ref) < 2e-2f);
+    assert(max_abs_diff(f16_to_f32(dev_copy_back(demb, q8_in)), emb_ref) < 5e-3f);
+
+    VX_CUDA_CHECK(cudaFree(dq8w));
+    VX_CUDA_CHECK(cudaFree(dq8s));
+    VX_CUDA_CHECK(cudaFree(dq8b));
+    VX_CUDA_CHECK(cudaFree(dq8x));
+    VX_CUDA_CHECK(cudaFree(dq8y));
+    VX_CUDA_CHECK(cudaFree(demb));
+  }
+  std::cout << "[PASS] test_nvfp4_gemv_and_cpu_parity_gpu (NVFP4 g=16 + Affine Q8 g=64 + Q8 embed)\n";
 }
 
 }  // namespace

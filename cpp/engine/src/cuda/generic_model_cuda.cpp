@@ -303,7 +303,9 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
   const std::string head_path = recipe_.get_str("head", "lm_head");
   tie_word_embeddings_ = recipe_.get_bool("tie_word_embeddings", false);
 
-  if (loader0.has(embed_path + ".weight")) {
+  if (loader0.has(embed_path + ".scales")) {
+    embed_q_ = loader0.load_linear_vram(embed_path);
+  } else if (loader0.has(embed_path + ".weight")) {
     embed_tokens_ = loader0.load_tensor_vram(embed_path + ".weight", true);
   }
   if (recipe_.has("embed_norm") && recipe_.at("embed_norm").is_string()) {
@@ -599,7 +601,12 @@ void GenericModelCuda::open(const std::string& model_dir, const std::string& pro
     if (!pending_experts[static_cast<size_t>(i)].empty()) {
       VX_CUDA_CHECK(cudaSetDevice(ctx_.device(i).caps.device_id));
       size_t slot_sz = max_expert_bytes[static_cast<size_t>(i)] + 4096;
-      int max_slots = std::max(1, static_cast<int>(pending_experts[static_cast<size_t>(i)].size()) / 2);
+      size_t avail = slabs_[static_cast<size_t>(i)]->available_for_experts();
+      size_t exp_budget = (avail * 3) / 4;
+      int max_by_vram = static_cast<int>(exp_budget / std::max<size_t>(1, slot_sz));
+      int max_slots = std::min(
+          static_cast<int>(pending_experts[static_cast<size_t>(i)].size()),
+          std::max(1, max_by_vram));
       expert_caches_[static_cast<size_t>(i)]->init(
           &ctx_, slabs_[static_cast<size_t>(i)].get(), i, slot_sz, max_slots, 2);
       for (auto& hw : pending_experts[static_cast<size_t>(i)]) {
@@ -699,6 +706,12 @@ void GenericModelCuda::qlinear(const TensorView& x, const QLinearView& w, Tensor
                                    static_cast<int>(w.out_features),
                                    static_cast<int>(w.in_features),
                                    w.q.group_size, w.global_scale, bf16, dev.compute_stream);
+      } else if (w.q.bits == 8) {
+        kernels::launch_q8_gemv(w.weight.data, w.scales.data, w.biases.data,
+                                xr, yr,
+                                static_cast<int>(w.out_features),
+                                static_cast<int>(w.in_features),
+                                w.q.group_size, bf16, dev.compute_stream);
       } else {
         kernels::launch_q4_gemv(w.weight.data, w.scales.data, w.biases.data,
                                 xr, yr,
@@ -1239,7 +1252,17 @@ void GenericModelCuda::forward_inkling_tokens(CudaSessionState& st, const uint32
   auto cur_stream = [&]() { return ctx_.device(cur_dev).compute_stream; };
 
   auto emb_buf = std::make_unique<ScopedDeviceBuf>(cur_dev_id, sh_bytes);
-  if (embed_tokens_.data && vocab_size_ > 0) {
+  if (embed_q_.weight.data && vocab_size_ > 0) {
+    for (int t = 0; t < n; ++t) {
+      int tid = static_cast<int>(tokens[t]) % vocab_size_;
+      uint8_t* dst = static_cast<uint8_t*>(emb_buf->ptr) +
+                     static_cast<size_t>(t) * static_cast<size_t>(H) * 2;
+      kernels::launch_quant_embed_lookup(embed_q_.weight.data, embed_q_.scales.data,
+                                         embed_q_.biases.data, tid, dst, H,
+                                         embed_q_.q.bits, embed_q_.q.group_size,
+                                         is_bf16, cur_stream());
+    }
+  } else if (embed_tokens_.data && vocab_size_ > 0) {
     for (int t = 0; t < n; ++t) {
       int tid = static_cast<int>(tokens[t]) % vocab_size_;
       const uint8_t* src = static_cast<const uint8_t*>(embed_tokens_.data) +
@@ -1535,6 +1558,8 @@ void GenericModelCuda::forward_inkling_tokens(CudaSessionState& st, const uint32
   TensorView tv_logits{d_logits_bufs_[0], dt, {1, std::max(1, vocab_size_)}, 0};
   if (!tie_word_embeddings_ && lm_head_.weight.data) {
     qlinear(tv_fnorm, lm_head_, tv_logits);
+  } else if (embed_q_.weight.data && vocab_size_ > 0) {
+    qlinear(tv_fnorm, embed_q_, tv_logits);
   } else if (embed_tokens_.data && vocab_size_ > 0) {
     QLinearView tied_head;
     tied_head.weight = embed_tokens_;
@@ -1724,7 +1749,17 @@ void GenericModelCuda::forward_tokens(CudaSessionState& st, const uint32_t* toke
   }
 
   VX_CUDA_CHECK(cudaSetDevice(ctx_.device(0).caps.device_id));
-  if (embed_tokens_.data && vocab_size_ > 0) {
+  if (embed_q_.weight.data && vocab_size_ > 0) {
+    for (int t = 0; t < n; ++t) {
+      int tid = static_cast<int>(tokens[t]) % vocab_size_;
+      uint8_t* dst = static_cast<uint8_t*>(cur_h[0]->ptr) +
+                     static_cast<size_t>(t) * static_cast<size_t>(H) * 2;
+      kernels::launch_quant_embed_lookup(embed_q_.weight.data, embed_q_.scales.data,
+                                         embed_q_.biases.data, tid, dst, H,
+                                         embed_q_.q.bits, embed_q_.q.group_size,
+                                         is_bf16, ctx_.device(0).compute_stream);
+    }
+  } else if (embed_tokens_.data && vocab_size_ > 0) {
     for (int t = 0; t < n; ++t) {
       int tid = static_cast<int>(tokens[t]) % vocab_size_;
       const uint8_t* src = static_cast<const uint8_t*>(embed_tokens_.data) +
@@ -1773,6 +1808,8 @@ void GenericModelCuda::forward_tokens(CudaSessionState& st, const uint32_t* toke
   TensorView tv_logits{d_logits_bufs_[0], dt, {1, std::max(1, vocab_size_)}, 0};
   if (!tie_word_embeddings_ && lm_head_.weight.data) {
     qlinear(tv_fnorm, lm_head_, tv_logits);
+  } else if (embed_q_.weight.data && vocab_size_ > 0) {
+    qlinear(tv_fnorm, embed_q_, tv_logits);
   } else if (embed_tokens_.data && vocab_size_ > 0) {
     QLinearView tied_head;
     tied_head.weight = embed_tokens_;

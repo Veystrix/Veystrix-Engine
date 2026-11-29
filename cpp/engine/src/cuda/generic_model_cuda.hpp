@@ -195,6 +195,7 @@ class GenericModelCuda final : public IBackendOps {
   std::vector<int> layer_splits_;
 
   TensorView embed_tokens_;
+  QLinearView embed_q_;  // quantized affine embedding table (e.g. Q8 in oQ4e-mtp)
   TensorView embed_norm_;
   TensorView final_norm_;
   TensorView final_res_query_f32_;

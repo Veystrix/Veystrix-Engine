@@ -123,6 +123,78 @@ __global__ void nvfp4_gemv_kernel(const uint8_t* __restrict__ w_packed,
   }
 }
 
+// Warp-per-row affine 8-bit GEMV: y[out_features] = W[out_features, in_features/4] * x[in_features]
+template <typename T>
+__global__ void q8_gemv_kernel(const uint32_t* __restrict__ w_packed,
+                               const T* __restrict__ scales,
+                               const T* __restrict__ biases,
+                               const T* __restrict__ x,
+                               T* __restrict__ y,
+                               int out_features, int in_features, int group_size) {
+  const int row = blockIdx.x * blockDim.y + threadIdx.y;
+  if (row >= out_features) return;
+
+  const int lane = threadIdx.x;
+  const int words_per_row = in_features / 4;
+  const int groups_per_row = in_features / group_size;
+
+  const uint32_t* w_row = w_packed + static_cast<size_t>(row) * words_per_row;
+  const T* s_row = scales + static_cast<size_t>(row) * groups_per_row;
+  const T* b_row = biases ? (biases + static_cast<size_t>(row) * groups_per_row) : nullptr;
+
+  float acc = 0.0f;
+  for (int wi = lane; wi < words_per_row; wi += 32) {
+    uint32_t packed = w_row[wi];
+    int k_base = wi * 4;
+    int g = k_base / group_size;
+    float sc = to_f32(s_row[g]);
+    float bz = b_row ? to_f32(b_row[g]) : 0.0f;
+
+    float local = 0.0f;
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      float q = static_cast<float>((packed >> (b * 8)) & 0xFFu);
+      local += (q * sc + bz) * to_f32(x[k_base + b]);
+    }
+    acc += local;
+  }
+
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+  }
+  if (lane == 0) {
+    y[row] = from_f32<T>(acc);
+  }
+}
+
+// Single-token affine quantized embedding lookup (bits=4 or bits=8, packed uint32).
+template <typename T>
+__global__ void quant_embed_lookup_kernel(const uint32_t* __restrict__ w_packed,
+                                          const T* __restrict__ scales,
+                                          const T* __restrict__ biases,
+                                          int token_id, T* __restrict__ out_row,
+                                          int hidden_size, int bits, int group_size) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= hidden_size) return;
+
+  const int elems_per_word = 32 / bits;
+  const int words_per_row = hidden_size / elems_per_word;
+  const int groups_per_row = hidden_size / group_size;
+  const uint32_t mask = (1u << bits) - 1u;
+
+  const uint32_t* w_row = w_packed + static_cast<size_t>(token_id) * words_per_row;
+  const T* s_row = scales + static_cast<size_t>(token_id) * groups_per_row;
+  const T* b_row = biases ? (biases + static_cast<size_t>(token_id) * groups_per_row) : nullptr;
+
+  const uint32_t word = w_row[i / elems_per_word];
+  const int shift = (i % elems_per_word) * bits;
+  const float q = static_cast<float>((word >> shift) & mask);
+  const int g = i / group_size;
+  const float sc = to_f32(s_row[g]);
+  const float bz = b_row ? to_f32(b_row[g]) : 0.0f;
+  out_row[i] = from_f32<T>(q * sc + bz);
+}
+
 }  // namespace
 
 void launch_q4_gemv(const void* w_packed, const void* scales, const void* biases,
@@ -142,6 +214,32 @@ void launch_q4_gemv(const void* w_packed, const void* scales, const void* biases
         out_features, in_features, group_size);
   } else {
     q4_gemv_kernel<<<grid, block, 0, stream>>>(
+        static_cast<const uint32_t*>(w_packed),
+        static_cast<const __half*>(scales),
+        static_cast<const __half*>(biases),
+        static_cast<const __half*>(x),
+        static_cast<__half*>(y),
+        out_features, in_features, group_size);
+  }
+}
+
+void launch_q8_gemv(const void* w_packed, const void* scales, const void* biases,
+                    const void* x, void* y,
+                    int out_features, int in_features, int group_size,
+                    bool is_bf16, cudaStream_t stream) {
+  if (out_features <= 0 || in_features <= 0) return;
+  dim3 block(32, 4);
+  int grid = (out_features + 3) / 4;
+  if (is_bf16) {
+    q8_gemv_kernel<<<grid, block, 0, stream>>>(
+        static_cast<const uint32_t*>(w_packed),
+        static_cast<const __nv_bfloat16*>(scales),
+        static_cast<const __nv_bfloat16*>(biases),
+        static_cast<const __nv_bfloat16*>(x),
+        static_cast<__nv_bfloat16*>(y),
+        out_features, in_features, group_size);
+  } else {
+    q8_gemv_kernel<<<grid, block, 0, stream>>>(
         static_cast<const uint32_t*>(w_packed),
         static_cast<const __half*>(scales),
         static_cast<const __half*>(biases),
@@ -172,6 +270,30 @@ void launch_nvfp4_gemv(const void* w_packed_u8, const void* scales_e4m3,
         static_cast<const __half*>(x),
         static_cast<__half*>(y),
         out_features, in_features, group_size, global_scale);
+  }
+}
+
+void launch_quant_embed_lookup(const void* w_packed, const void* scales, const void* biases,
+                               int token_id, void* out_row,
+                               int hidden_size, int bits, int group_size,
+                               bool is_bf16, cudaStream_t stream) {
+  if (hidden_size <= 0) return;
+  int threads = 256;
+  int grid = (hidden_size + threads - 1) / threads;
+  if (is_bf16) {
+    quant_embed_lookup_kernel<<<grid, threads, 0, stream>>>(
+        static_cast<const uint32_t*>(w_packed),
+        static_cast<const __nv_bfloat16*>(scales),
+        static_cast<const __nv_bfloat16*>(biases),
+        token_id, static_cast<__nv_bfloat16*>(out_row),
+        hidden_size, bits, group_size);
+  } else {
+    quant_embed_lookup_kernel<<<grid, threads, 0, stream>>>(
+        static_cast<const uint32_t*>(w_packed),
+        static_cast<const __half*>(scales),
+        static_cast<const __half*>(biases),
+        token_id, static_cast<__half*>(out_row),
+        hidden_size, bits, group_size);
   }
 }
 

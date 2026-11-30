@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -30,6 +31,7 @@
 #include "cpp_profile.hpp"
 #include "engine.hpp"            // sample_greedy
 #include "generic/generic_model.hpp"
+#include "generic/gguf_dequant.hpp"
 #include "generic/inkling_dspark.hpp"
 #include "generic/json_lite.hpp"
 #include "generic/kv_snapshot_store.hpp"
@@ -69,6 +71,17 @@ int env_int(const char* name, int def) {
   return std::atoi(e);
 }
 
+int env_bool_flag(const char* name) {
+  const char* e = std::getenv(name);
+  if (!e || !*e) return -1;
+  std::string v(e);
+  std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (v == "1" || v == "true" || v == "on" || v == "yes") return 1;
+  if (v == "0" || v == "false" || v == "off" || v == "no") return 0;
+  if (v == "auto") return -1;
+  return -1;
+}
+
 std::string digest_logits(const mx::array& logits) {
   mx::array f = mx::reshape(mx::astype(logits, mx::float32), {-1});
   mx::eval(f);
@@ -97,7 +110,18 @@ struct Session {
 
 bool generic_model_type_supported(const std::string& model_dir, std::string* model_type) {
   const std::string text = read_file(model_dir + "/config.json");
-  if (text.empty()) return false;
+  if (text.empty()) {
+    // GGUF checkpoint (single .gguf file or directory containing .gguf shards).
+    try {
+      const std::string arch = GgufIndex::probe_architecture(model_dir);
+      if (!arch.empty()) {
+        if (model_type) *model_type = arch;
+        return generic_types().count(arch) > 0;
+      }
+    } catch (...) {
+    }
+    return false;
+  }
   try {
     Json cfg = Json::parse(text);
     std::string mt = cfg.get_str("model_type", "");
@@ -300,10 +324,10 @@ struct GenericEngineRuntime::Impl {
     opt.kv = KVPolicy::from_mode(mode, window, prefix, hk, hv);
     const membudget::MemoryProfile mp = membudget::resolve_memory_profile(profile_json);
     opt.resident_experts = mp.resident;
-    const int env_ds = env_int("VEYSTRIX_INKLING_DSPARK", -1);
+    const int env_ds = env_bool_flag("VEYSTRIX_INKLING_DSPARK");
     // DSpark is enabled by default for Inkling 2 (Q4 drafter + confidence-gated dynamic stopping
     // + adaptive cooldown delivers +18% decode on 16 GB streamed MoE and ~3.5x on 24 GB+ resident).
-    // Set VEYSTRIX_INKLING_DSPARK=0 or profile {"dspark": false} to disable.
+    // Set VEYSTRIX_INKLING_DSPARK=0/off or profile {"dspark": false} to disable.
     opt.enable_dspark = (env_ds >= 0) ? (env_ds > 0) : prof.get_bool("dspark", true);
     const bool is_inkling_streamed = (!opt.resident_experts && recipe_json.get_str("model_type", "").find("inkling") != std::string::npos);
     if (is_inkling_streamed) {
@@ -325,7 +349,8 @@ struct GenericEngineRuntime::Impl {
     kv_desc = opt.kv.describe();
     fingerprint = dir + "|recipe=" + model->recipe_digest() + "|kv=" + kv_desc +
                   "|chunk=" + std::to_string(prefill_chunk) +
-                  "|resident=" + (opt.resident_experts ? "1" : "0");
+                  "|resident=" + (opt.resident_experts ? "1" : "0") +
+                  "|dspark=" + (model->dspark() ? "1" : "0");
     load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::string ds_info;
     if (model->dspark()) {
@@ -1260,7 +1285,7 @@ std::string GenericEngineRuntime::capabilities_extra() const {
       << ",\"recent_bits\":" << p.recent_bits << ",\"hist_k_bits\":" << p.hist_k_bits
       << ",\"hist_v_bits\":" << p.hist_v_bits << "},\"experts\":\""
       << (m.resident_experts() ? "resident" : "streamed") << "\",\"speed\":\"" << impl_->speed_desc
-      << "\",\"fork\":true,\"step_batch\":true";
+      << "\",\"dspark\":" << (m.dspark() ? "true" : "false") << ",\"fork\":true,\"step_batch\":true";
   }
   return o.str();
 }

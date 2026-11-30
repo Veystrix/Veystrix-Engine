@@ -52,7 +52,7 @@ class GenericCppBackend(CppEngineBackend):
         if isinstance(caps, dict):
             if caps.get("kv"):
                 info["kv"] = caps["kv"]
-            for key in ("model_type", "experts", "engine"):
+            for key in ("model_type", "experts", "engine", "dspark"):
                 if key in caps:
                     info[key] = caps[key]
         if self.kv_plan is not None:
@@ -78,6 +78,16 @@ class GenericCppBackend(CppEngineBackend):
         return info
 
 
+def _load_checkpoint_config(model_dir: str) -> dict:
+    from veystrix.gguf import GgufError, is_gguf_checkpoint, read_gguf_config
+    if is_gguf_checkpoint(model_dir):
+        try:
+            return read_gguf_config(model_dir)
+        except GgufError:
+            return {}
+    return json.loads((Path(model_dir) / "config.json").read_text())
+
+
 def _stop_tokens(tokenizer, model_dir: str) -> set[int]:
     stops: set[int] = set()
     eos = getattr(tokenizer, "eos_token_id", None)
@@ -93,7 +103,7 @@ def _stop_tokens(tokenizer, model_dir: str) -> set[int]:
             if tid is not None and tid != unk:
                 stops.add(int(tid))
     try:
-        config = json.loads((Path(model_dir) / "config.json").read_text())
+        config = _load_checkpoint_config(model_dir)
         for source in (config, config.get("text_config") or {}):
             ids = source.get("eos_token_id")
             if isinstance(ids, (list, tuple)):
@@ -108,7 +118,7 @@ def _stop_tokens(tokenizer, model_dir: str) -> set[int]:
 def _context_ceiling(identity, model_dir: str) -> int:
     ceiling = identity.context_limit
     try:
-        config = json.loads((Path(model_dir) / "config.json").read_text())
+        config = _load_checkpoint_config(model_dir)
         text = config.get("text_config") or config
         native = int(text.get("max_position_embeddings") or 0)
         if native > 0:
@@ -170,6 +180,11 @@ def generic_profile(model_dir: str, family: str, *, environ=None):
     plan = kv_policy.plan_for_checkpoint(model_dir, recipe, context, requested=requested)
     profile = {"engine": "generic", "model": family, "recipe": str(recipe_path),
                "context_window": context, "prefill_chunk": _prefill_chunk(environ, family), **plan.profile()}
+    dspark_raw = str(environ.get("VEYSTRIX_INKLING_DSPARK") or "").strip().lower()
+    if dspark_raw in ("0", "off", "false", "no"):
+        profile["dspark"] = False
+    elif dspark_raw in ("1", "on", "true", "yes"):
+        profile["dspark"] = True
     if environ.get("VEYSTRIX_SHADOW_PATH") or environ.get("VEYSTRIX_CPP_DIGESTS") == "1":
         profile["digests"] = True
     return profile, plan, str(recipe_path)

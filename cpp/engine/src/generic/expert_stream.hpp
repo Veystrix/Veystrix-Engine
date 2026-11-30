@@ -38,15 +38,19 @@ struct ExpertTensorLoc {
   int nocache_fd = -1;
   int64_t base = 0;       // absolute offset of expert 0's row
   int64_t row_bytes = 0;  // bytes of one expert's slice
-  mx::Shape row_shape;    // shape of one expert's slice
+  mx::Shape row_shape;    // shape of one expert's slice (logical [out, in] for GGUF)
   mx::Dtype dtype = mx::uint32;
   int64_t experts = 0;
+  bool is_gguf = false;
+  uint32_t ggml_type = 0;
 };
 
 struct ExpertProjLoc {
   ExpertTensorLoc w, s, b;
+  bool has_s = true;
   bool has_b = false;
   bool has_gs = false;
+  bool is_gguf = false;
   mx::array global_scale = mx::array(0.0f);  // tiny [E] F32 per-expert scale (NVFP4), always resident
   int group_size = 64;
   int bits = 4;
@@ -55,13 +59,14 @@ struct ExpertProjLoc {
 
 // The projection arrays of one fetch (3 projs for gate/up/down or 2 for fused w13/w2).
 struct ExpertSet {
-  std::vector<mx::array> w, s, b;  // b has entries only for projections with biases
+  std::vector<mx::array> w, s, b;  // b has entries only for projections with biases; s empty for BF16 dequant
   std::vector<std::optional<mx::array>> gs;  // per-proj [n_wanted] global_scale when has_gs
   std::optional<mx::array> remap;  // uint32 [E] -> compact row; nullopt = identity
   std::vector<int> wanted;         // sorted distinct expert ids (streamed)
   int64_t bytes = 0;               // bytes read for this set
   int rows_memcpy = 0, rows_pread = 0;  // rowfetch: page-cache hits copied vs rows read
   std::vector<uint8_t*> bases;     // destination of row 0 per stacked array (w,s,b per proj), alloc_stacks only
+  bool gguf_raw = false;           // true when w[] holds raw GGML uint8 bytes awaiting dequantize_gguf_set()
 };
 
 class ExpertLayer {
@@ -72,12 +77,19 @@ class ExpertLayer {
 
   int experts() const { return experts_; }
   bool resident() const { return resident_; }
+  bool is_gguf() const { return is_gguf_; }
   const std::vector<ExpertProjLoc>& projs() const { return projs_; }
   int64_t bytes_per_expert() const;
 
   // Compact arrays for the wanted experts (sorted, distinct). Resident: the
-  // full stacks with no remap.
+  // full stacks with no remap. Streamed GGUF: dequantized to BF16 (set.s empty).
   ExpertSet fetch(const std::vector<int>& wanted, bool decode = false) const;
+
+  // For streamed GGUF ExpertSets populated via plan()/alloc_stacks()+add_rows():
+  // converts raw GGML uint8 slices [n_slots, row_bytes] in set.w into BF16
+  // [n_slots, out, in] arrays (idempotent no-op if !set.gguf_raw). If n_active > 0,
+  // only slots [0, n_active) are dequantized (for speculative stacks with spare capacity).
+  void dequantize_gguf_set(ExpertSet& set, int n_active = -1) const;
 
   // Page-cache read-ahead of every expert row of this layer (fire and forget,
   // F_RDADVISE). Used during prefill for the next layer.
@@ -107,10 +119,12 @@ class ExpertLayer {
   void release_resident();
 
  private:
+  void load_gguf_resident();
   std::vector<ExpertProjLoc> projs_;
   int experts_ = 0;
   bool resident_ = false;
   bool initially_resident_ = false;
+  bool is_gguf_ = false;
   std::vector<mx::array> res_w_, res_s_, res_b_;
 };
 

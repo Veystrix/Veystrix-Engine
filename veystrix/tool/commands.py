@@ -70,11 +70,31 @@ def cmd_models(argv: list[str], home: Path, config: Config) -> int:
     root = Path(os.environ.get("VEYSTRIX_MODEL_ROOT", "~/models")).expanduser()
     if argv and argv[0] == "pull":
         from veystrix.model_pull import PullError, pull
-        names = [a for a in argv[1:] if not a.startswith("--")]
+        quant: str | None = None
+        names: list[str] = []
+        i = 1
+        while i < len(argv):
+            arg = argv[i]
+            if arg == "--quant":
+                if i + 1 >= len(argv):
+                    raise SystemExit("veystrix: --quant requires a value (e.g. --quant Q4_K)")
+                quant = argv[i + 1]
+                i += 2
+                continue
+            if arg.startswith("--quant="):
+                quant = arg.split("=", 1)[1]
+                i += 1
+                continue
+            if not arg.startswith("--"):
+                names.append(arg)
+            i += 1
         if len(names) != 1:
-            raise SystemExit("veystrix: models pull <model> [--dry-run] [--json]   (e.g. models pull inkling2-mini)")
+            raise SystemExit(
+                "veystrix: models pull <model> [--quant Q4_K] [--dry-run] [--json]   "
+                "(e.g. models pull inkling2-mini-uncensored-gguf --quant Q4_K)"
+            )
         try:
-            report = pull(names[0], root, dry_run="--dry-run" in argv,
+            report = pull(names[0], root, quant=quant, dry_run="--dry-run" in argv,
                           echo=lambda m: print("veystrix: " + m, file=sys.stderr))
         except PullError as exc:
             raise SystemExit(f"veystrix: {exc}") from exc
@@ -92,7 +112,7 @@ def cmd_models(argv: list[str], home: Path, config: Config) -> int:
     if argv and argv[0] == "inspect":
         from veystrix import model_inspect
         if len(argv) < 2:
-            raise SystemExit("veystrix: models inspect <directory> [--json] [--emit-recipe [FILE]]")
+            raise SystemExit("veystrix: models inspect <directory-or-gguf> [--json] [--emit-recipe [FILE]]")
         if "--emit-recipe" in argv:
             from veystrix.recipe import RecipeError, emit_recipe
             at = argv.index("--emit-recipe")
@@ -115,11 +135,12 @@ def cmd_models(argv: list[str], home: Path, config: Config) -> int:
             print(model_inspect.render(report))
         return 0
     if argv and argv[0] == "add":
+        from veystrix.gguf import is_gguf_checkpoint
         if len(argv) < 2:
-            raise SystemExit("veystrix: models add <directory>")
+            raise SystemExit("veystrix: models add <directory-or-gguf>")
         path = Path(argv[1]).expanduser()
-        if not path.is_dir():
-            raise SystemExit(f"veystrix: no such checkpoint folder: {path}")
+        if not path.is_dir() and not is_gguf_checkpoint(path):
+            raise SystemExit(f"veystrix: no such checkpoint folder or GGUF file: {path}")
         family = None
         notes: list[str] = []
         from veystrix import model_identity as _mi

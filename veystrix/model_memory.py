@@ -20,10 +20,10 @@ import struct
 from dataclasses import dataclass
 from pathlib import Path
 
-_EXPERT = re.compile(r"(switch_mlp|\.experts\.)")
-_NOT_ROUTED = re.compile(r"(shared_expert|shared_experts|router|\.gate\.weight)")
+_EXPERT = re.compile(r"(switch_mlp|\.experts\.|ffn_(?:gate_up|gate|up|down)_exps)")
+_NOT_ROUTED = re.compile(r"(shared_expert|shared_experts|shared_exp|router|\.gate\.weight|ffn_gate_inp|exp_probs_b)")
 _STREAMED = re.compile(r"(ngram_embedding|ple_embedding|embed_tokens_per_layer)")
-_LAYER = re.compile(r"\.layers\.(\d+)\.")
+_LAYER = re.compile(r"(?:\.layers\.|^blk\.)(\d+)\.")
 # Tensors the text runtime never loads: vision tower and the MTP draft head (kept off).
 _IGNORED = re.compile(r"(vision_tower|(^|\.)visual\.)")
 # The generic runtime never loads the MTP head either; the custom runtimes may, so only there.
@@ -56,6 +56,10 @@ class ModelMemory:
     def expert_keys(self) -> int:
         return self.moe_layers * self.experts_per_layer
 
+    @property
+    def total_weight_bytes(self) -> int:
+        return self.total_bytes - self.ignored_bytes
+
 
 _CACHE: dict[tuple, ModelMemory] = {}
 
@@ -66,9 +70,53 @@ def _read_header(path: Path) -> dict:
         return json.loads(handle.read(length))
 
 
+def _probe_gguf(root: Path) -> ModelMemory | None:
+    from veystrix.gguf import GgufError, primary_gguf_shards, read_gguf_headers
+
+    shards = primary_gguf_shards(root)
+    if not shards:
+        return None
+    try:
+        key = ("gguf", str(root.resolve()), tuple((s.name, s.stat().st_size, int(s.stat().st_mtime)) for s in shards))
+    except OSError:
+        return None
+    if key in _CACHE:
+        return _CACHE[key]
+    try:
+        headers = read_gguf_headers(root)
+    except GgufError:
+        return None
+    total = routed = streamed = ignored = 0
+    per_layer: dict[str, int] = {}
+    experts = 0
+    for hdr in headers:
+        for t in hdr.tensors:
+            size = t.nbytes
+            total += size
+            if _IGNORED_GENERIC.search(t.name):
+                ignored += size
+            elif _EXPERT.search(t.name) and not _NOT_ROUTED.search(t.name):
+                routed += size
+                layer = _LAYER.search(t.name)
+                per_layer[layer.group(1) if layer else "?"] = per_layer.get(layer.group(1) if layer else "?", 0) + size
+                if t.shape:
+                    experts = max(experts, int(t.shape[0]))
+            elif _STREAMED.search(t.name):
+                streamed += size
+    layers = len(per_layer)
+    record = (routed // (layers * experts)) if layers and experts else 0
+    result = ModelMemory(total, routed, total - routed - streamed - ignored, streamed, layers, experts, record, ignored)
+    _CACHE[key] = result
+    return result
+
+
 def probe_checkpoint(checkpoint: str | Path) -> ModelMemory | None:
-    """Memory profile of a safetensors checkpoint directory, or None if unreadable."""
+    """Memory profile of a safetensors or GGUF checkpoint, or None if unreadable."""
+    from veystrix.gguf import is_gguf_checkpoint
+
     root = Path(checkpoint).expanduser()
+    if is_gguf_checkpoint(root):
+        return _probe_gguf(root)
     shards = sorted(root.glob("*.safetensors"))
     if not shards:
         return None

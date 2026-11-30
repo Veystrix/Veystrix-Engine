@@ -57,7 +57,14 @@ def discover(root: Path | None = None) -> list[InstalledModel]:
         if path in seen:
             continue
         seen.add(path)
-        config = _json(path / "config.json")
+        from veystrix.gguf import GgufError, is_gguf_checkpoint, read_gguf_config
+        if is_gguf_checkpoint(path):
+            try:
+                config = read_gguf_config(path)
+            except GgufError:
+                config = {}
+        else:
+            config = _json(path / "config.json")
         text = config.get("text_config") or config.get("llm_config") or config
         if not isinstance(text, dict):
             text = config

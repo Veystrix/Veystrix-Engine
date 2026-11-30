@@ -22,6 +22,7 @@ KEYCHAIN_ACCOUNT = "local-api-key"
 
 # One declaration per setting: default + validator, so there is nowhere to disagree.
 EFFORTS = ("auto", "off", "low", "medium", "high", "xhigh")
+DSPARK_MODES = ("auto", "on", "off")
 
 
 def _valid_harness(v: str) -> bool:
@@ -39,6 +40,8 @@ SCHEMA = {
     "model": ("inkling2-mini", lambda v: v in model_identity.PUBLIC_MODEL_CHOICES),
     # KV precision for the generic C++ runtime; "auto" = chosen by the memory plan (veystrix/kv_policy.py).
     "kv": ("auto", lambda v: v in kv_policy.CHOICES),
+    # DSpark speculative drafter for Inkling 2 (auto = use when mtp.safetensors is present, on, off).
+    "dspark": ("auto", lambda v: v in DSPARK_MODES),
     # Context ceiling the endpoint admits; 0 = the model's own ceiling (Ornith 262,144).
     "context": (0, lambda v: isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 1_048_576),
     # Listen address: loopback (default) or 0.0.0.0 for the LAN, which requires require_api_key.

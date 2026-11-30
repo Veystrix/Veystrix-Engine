@@ -326,6 +326,7 @@ PALETTE = (
     ("New conversation", "new"),
     ("Set reasoning effort", "effort"),
     ("Choose KV cache mode", "kv"),
+    ("Toggle DSpark speculative drafter", "dspark"),
     ("Choose / load a model", "model"),
     ("Install or delete models", "models"),
     ("Download or delete models", "download"),
@@ -1036,6 +1037,11 @@ def _overlay(state: UIState, theme: Theme, cols: int, height: int) -> list[str]:
         rows_, focus = _choice_rows(state, theme, inner)
         rows_ = [theme.paint("dim", "Choose the KV cache precision (applies when a model starts)."), ""] + rows_
         return _box("KV cache mode", _windowed(rows_, focus + 2, limit), cols, theme, height,
+                    footer=_keys(theme, nav, "Enter select", "Esc back"))
+    if state.overlay == "dspark":
+        rows_, focus = _choice_rows(state, theme, inner)
+        rows_ = [theme.paint("dim", "Toggle DSpark speculative drafter for Inkling 2 (applies at start)."), ""] + rows_
+        return _box("DSpark speculative drafter", _windowed(rows_, focus + 2, limit), cols, theme, height,
                     footer=_keys(theme, nav, "Enter select", "Esc back"))
     if state.overlay == "effort":
         rows_, focus = _choice_rows(state, theme, inner)

@@ -483,8 +483,8 @@ endif()
 # Kept in its own library and its own block at the end of this file so merges
 # with the hand-written runtimes stay clean.
 add_library(veystrix_generic STATIC
-  src/generic/json_lite.cpp src/generic/st_index.cpp src/generic/kv_store.cpp
-  src/generic/kv_snapshot_store.cpp
+  src/generic/json_lite.cpp src/generic/gguf_dequant.cpp src/generic/st_index.cpp
+  src/generic/kv_store.cpp src/generic/kv_snapshot_store.cpp
   src/generic/expert_stream.cpp src/generic/blocks.cpp src/generic/blocks_qwen4.cpp
   src/generic/blocks_inkling.cpp src/generic/inkling_dspark.cpp
   src/generic/generic_model.cpp src/generic/generic_engine_runtime.cpp)
@@ -508,3 +508,8 @@ add_executable(test_kv_snapshot_store tests/test_kv_snapshot_store.cpp)
 target_link_libraries(test_kv_snapshot_store PRIVATE veystrix_generic)
 set_target_properties(test_kv_snapshot_store PROPERTIES BUILD_RPATH "${MLX_ROOT}/lib")
 add_test(NAME kv_snapshot_store COMMAND test_kv_snapshot_store)
+
+# CPU-only GGUF parser + GGML block dequantizer test (no MLX needed).
+add_executable(test_gguf_dequant tests/test_gguf_dequant.cpp src/generic/gguf_dequant.cpp)
+target_include_directories(test_gguf_dequant PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_test(NAME gguf_dequant COMMAND test_gguf_dequant)

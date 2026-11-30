@@ -907,7 +907,12 @@ load_vxkv2_snapshot(const std::string& snapshot_dir,
     mx::Shape sh;
     sh.reserve(ht.shape.size());
     for (int64_t d : ht.shape) sh.push_back(static_cast<int>(d));
-    mx::array arr(ht.data.data(), sh, from_wire_dtype(ht.dtype));
+    const mx::Dtype dt = from_wire_dtype(ht.dtype);
+    mx::allocator::Buffer b = mx::allocator::malloc(ht.data.empty() ? 1 : ht.data.size());
+    if (!ht.data.empty()) {
+      std::memcpy(b.raw_ptr(), ht.data.data(), ht.data.size());
+    }
+    mx::array arr(b, std::move(sh), dt);
     arrays.emplace(ht.name, std::move(arr));
   }
   return {std::move(arrays), std::move(meta)};

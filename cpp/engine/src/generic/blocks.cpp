@@ -869,9 +869,26 @@ int gguf_env_bits(const char* name, int fallback) {
   return fallback;
 }
 
+const TensorInfo* resolve_gguf_weight_info(const StIndex& idx, const std::string& weight_name) {
+  if (const TensorInfo* ti = idx.find(weight_name)) return ti;
+  if (!idx.is_gguf()) return nullptr;
+  const std::string pfx = "model.layers.";
+  if (weight_name.compare(0, pfx.size(), pfx) != 0) return nullptr;
+  const size_t dot = weight_name.find('.', pfx.size());
+  if (dot == std::string::npos) return nullptr;
+  const std::string bp = "blk." + weight_name.substr(pfx.size(), dot - pfx.size()) + ".";
+  const std::string suf = weight_name.substr(dot + 1);
+  if (suf == "attn.in_proj.weight" || suf == "attn.q_proj.weight") {
+    return idx.find(bp + "attn_q.weight");
+  }
+  if (suf == "attn.k_proj.weight") return idx.find(bp + "attn_k.weight");
+  if (suf == "attn.v_proj.weight") return idx.find(bp + "attn_v.weight");
+  return nullptr;
+}
+
 int gguf_dense_repack_bits(const StIndex& idx, const std::string& weight_name) {
   int def_bits = 8;
-  if (const TensorInfo* ti = idx.find(weight_name); ti && ti->is_gguf) {
+  if (const TensorInfo* ti = resolve_gguf_weight_info(idx, weight_name); ti && ti->is_gguf) {
     const GgmlTypeInfo* info = ggml_type_info(static_cast<GgmlType>(ti->ggml_type));
     if (!info || !info->quantized) {
       def_bits = 0;  // keep unquantized F32/F16/BF16 as-is unless env forces repacking
@@ -883,8 +900,13 @@ int gguf_dense_repack_bits(const StIndex& idx, const std::string& weight_name) {
 }
 
 int gguf_expert_repack_bits(const TensorInfo& ti) {
+  const GgmlTypeInfo* info = ggml_type_info(static_cast<GgmlType>(ti.ggml_type));
+  if (info && !info->quantized) {
+    const int bits = gguf_env_bits("VEYSTRIX_GGUF_EXPERT_BITS", 0);
+    return bits > 0 ? bits : 0;  // preserve unquantized BF16/F16/F32 unless env explicitly repacks
+  }
   int def_bits = 4;
-  if (const GgmlTypeInfo* info = ggml_type_info(static_cast<GgmlType>(ti.ggml_type)); info) {
+  if (info) {
     def_bits = info->target_mlx_bits;
     // On <=24 GiB Macs, cap resident expert repacking at 4-bit unless explicitly overridden.
     if (def_bits > 4 && membudget::physical_ram_bytes() <= (size_t{24} << 30)) def_bits = 4;
@@ -901,8 +923,7 @@ QuantSpec Loader::quant_for(const std::string& path) const {
   if (!q.quantized) {
     if (idx_.is_gguf()) {
       if (const TensorInfo* ti = idx_.find(path + ".weight"); ti && ti->is_gguf) {
-        const GgmlTypeInfo* info = ggml_type_info(static_cast<GgmlType>(ti->ggml_type));
-        if (info && info->quantized) {
+        if (ggml_type_info(static_cast<GgmlType>(ti->ggml_type)) != nullptr) {
           q.quantized = true;
           q.group_size = 64;
           q.bits = gguf_expert_repack_bits(*ti);
@@ -941,7 +962,7 @@ QLinear Loader::linear(const std::string& path) const {
       L.q = QuantSpec{true, 64, bits, "affine"};
       mx::eval(std::vector<mx::array>{*L.w, *L.scales, *L.biases});
     } else {
-      L.w = std::move(w);
+      L.w = (w.dtype() == mx::float32) ? mx::astype(w, mx::bfloat16) : std::move(w);
       L.q.quantized = false;
       mx::eval(*L.w);
     }
@@ -978,7 +999,7 @@ QEmbedding Loader::embedding(const std::string& path) const {
       E.q = QuantSpec{true, 64, bits, "affine"};
       mx::eval(std::vector<mx::array>{*E.w, *E.scales, *E.biases});
     } else {
-      E.w = std::move(w);
+      E.w = (w.dtype() == mx::float32) ? mx::astype(w, mx::bfloat16) : std::move(w);
       E.q.quantized = false;
       mx::eval(*E.w);
     }
@@ -995,6 +1016,8 @@ QEmbedding Loader::embedding(const std::string& path) const {
 
 mx::array Loader::norm_weight(const std::string& path, bool shift) const {
   mx::array w = idx_.load(path + ".weight");
+  // GGUF stores 1-D norm weights in F32; match MLX BF16 weights so rms_norm stays in BF16.
+  if (idx_.is_gguf() && w.dtype() != mx::bfloat16) w = mx::astype(w, mx::bfloat16);
   // mlx_lm sanitize (qwen3_5): v + 1.0 for 1-D norm weights when shifting.
   if (shift && w.ndim() == 1) w = mx::add(w, weak(1.0, w.dtype()));
   return w;

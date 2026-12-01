@@ -62,15 +62,15 @@ Our flagship model is **Inkling 2 Mini (`Inkling-2-Mini-oQ4e-mtp`)**, running in
 
 Veystrix also loads **GGUF v2/v3** `inkling2_loop` checkpoints natively in the C++ generic engine (single `.gguf` files, split shards, and embedded BPE tokenizers), supporting `Q4_K`, `IQ3_S`, `IQ2_M`, `Q2_0`, `Q5_0`, `Q8_0`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `NVFP4`, and BF16/F16/F32.
 
-Pull and run community GGUF checkpoints such as [`AtomicChat/Inkling-2-Mini-Uncensored-GGUF`](https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF):
+Pull and run GGUF checkpoints such as [`nokeepai/Inkling-2-Mini-Unbound-GGUF`](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound-GGUF) (with automatic DSpark companion pull from [`nokeepai/Inkling-2-Mini-Unbound`](https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound)) or [`AtomicChat/Inkling-2-Mini-Uncensored-GGUF`](https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF):
 
 ```sh
-# Pull the default Q4_K quant (or pass --quant IQ3_S / --quant IQ2_M)
-veystrix models pull inkling2-mini-uncensored-gguf --quant Q4_K
+# Pull nokeepai/Inkling-2-Mini-Unbound-GGUF (latest v3.1 Q4_K_M by default, or --quant IQ3_M / Q5_K_M / Q8_0 / BF16)
+veystrix models pull inkling2-mini-unbound --quant Q4_K_M
 
 # Or point directly at any local .gguf file or folder
-veystrix models inspect ~/models/Inkling-2-Mini-Uncensored-GGUF-Q4_K
-veystrix start --model inkling2-mini --checkpoint ~/models/Inkling-2-Mini-Uncensored-GGUF-Q4_K
+veystrix models inspect ~/models/Inkling-2-Mini-Unbound-GGUF-Q4_K_M
+veystrix start --model inkling2-mini --checkpoint ~/models/Inkling-2-Mini-Unbound-GGUF-Q4_K_M
 ```
 
 ### Real Measured Speeds & Grounded Mac Tiers

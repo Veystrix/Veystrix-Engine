@@ -36,6 +36,30 @@ VERIFIED_NAME = ".veystrix-verified.json"
 
 # Curated GGUF repositories mapped to (repo, default_folder, default_quant, family).
 GGUF_CURATED: dict[str, tuple[str, str, str, str]] = {
+    "inkling2-mini-unbound": (
+        "nokeepai/Inkling-2-Mini-Unbound-GGUF",
+        "Inkling-2-Mini-Unbound-GGUF",
+        "Q4_K_M",
+        "inkling2-mini",
+    ),
+    "inkling2-mini-unbound-gguf": (
+        "nokeepai/Inkling-2-Mini-Unbound-GGUF",
+        "Inkling-2-Mini-Unbound-GGUF",
+        "Q4_K_M",
+        "inkling2-mini",
+    ),
+    "nokeepai/inkling-2-mini-unbound": (
+        "nokeepai/Inkling-2-Mini-Unbound-GGUF",
+        "Inkling-2-Mini-Unbound-GGUF",
+        "Q4_K_M",
+        "inkling2-mini",
+    ),
+    "nokeepai/inkling-2-mini-unbound-gguf": (
+        "nokeepai/Inkling-2-Mini-Unbound-GGUF",
+        "Inkling-2-Mini-Unbound-GGUF",
+        "Q4_K_M",
+        "inkling2-mini",
+    ),
     "inkling2-mini-uncensored-gguf": (
         "AtomicChat/Inkling-2-Mini-Uncensored-GGUF",
         "Inkling-2-Mini-Uncensored-GGUF",
@@ -54,6 +78,22 @@ GGUF_CURATED: dict[str, tuple[str, str, str, str]] = {
         "Q4_K",
         "inkling2-mini",
     ),
+}
+
+# Companion repositories that host DSpark mtp.safetensors for curated GGUF releases.
+GGUF_DSPARK_COMPANION: dict[str, str] = {
+    "nokeepai/inkling-2-mini-unbound-gguf": "nokeepai/Inkling-2-Mini-Unbound",
+}
+
+_VERSION_TAG_RE = re.compile(r"(?:^|[-_.])v(\d+(?:\.\d+)*)(?=[-_.]|$)", re.IGNORECASE)
+
+_QUANT_ALIASES: dict[str, tuple[str, ...]] = {
+    "Q4_K": ("Q4_K_M", "Q4_K_S"),
+    "Q5_K": ("Q5_K_M", "Q5_K_S"),
+    "Q3_K": ("Q3_K_M", "Q3_K_L", "Q3_K_S"),
+    "Q2_K": ("Q2_K_S",),
+    "IQ3": ("IQ3_M", "IQ3_S", "IQ3_XS", "IQ3_XXS"),
+    "IQ2": ("IQ2_M", "IQ2_S", "IQ2_XS", "IQ2_XXS"),
 }
 
 # Ordered longest-first so e.g. Q4_K_M matches before Q4_K, IQ3_XXS before IQ3_S.
@@ -125,7 +165,7 @@ def resolve_target(name: str, root: Path, allow_locked: bool = False) -> tuple[s
     if "/" in base_name and not base_name.startswith("/") and ".." not in base_name:
         return base_name, root / base_name.split("/")[-1], None
     known = [i.family for i in model_identity.IDENTITIES.values() if i.download_repo and not i.locked]
-    known.append("inkling2-mini-uncensored-gguf")
+    known.extend(["inkling2-mini-unbound", "inkling2-mini-uncensored-gguf"])
     raise PullError(f"unknown model {name!r}; use one of: {', '.join(known)}, or an explicit owner/repo")
 
 
@@ -134,6 +174,13 @@ def _quant_label_from_stem(stem: str) -> str:
     if matches:
         return matches[-1].group(1).upper()
     return stem
+
+
+def _version_key_from_stem(stem: str) -> tuple[int, ...]:
+    matches = list(_VERSION_TAG_RE.finditer(stem))
+    if not matches:
+        return ()
+    return tuple(int(part) for part in matches[-1].group(1).split("."))
 
 
 def _select_gguf_files(
@@ -167,34 +214,45 @@ def _select_gguf_files(
     if not groups:
         raise PullError(f"{repo} contains only auxiliary GGUF files (mmproj/LoRA) and no primary model weights")
 
-    entries: list[tuple[str, str, list[RemoteFile]]] = []
+    entries: list[tuple[str, str, tuple[int, ...], list[RemoteFile]]] = []
     for group_key, members in sorted(groups.items()):
         stem = group_key.split("/")[-1]
         label = _quant_label_from_stem(stem)
-        entries.append((label, stem, sorted(members, key=lambda r: r.name)))
+        ver = _version_key_from_stem(stem)
+        entries.append((label, stem, ver, sorted(members, key=lambda r: r.name)))
+    # Prefer the highest version tag (e.g. v3.1 > v3 > v2.1 > v2 > unversioned) when quants match.
+    entries.sort(key=lambda item: item[2], reverse=True)
 
-    def _match_quant(query: str) -> tuple[str, str, list[RemoteFile]] | None:
+    def _match_quant(query: str) -> tuple[str, str, tuple[int, ...], list[RemoteFile]] | None:
         q = query.strip().upper()
-        # 1. Exact quant label match (e.g. "Q4_K", "IQ3_S", "IQ2_M")
+        # 1. Exact quant label match (e.g. "Q4_K_M", "Q4_K", "IQ3_S", "IQ2_M")
         for item in entries:
             if item[0].upper() == q:
                 return item
-        # 2. Exact stem or filename match
+        # 2. Exact stem or filename match (e.g. "Inkling-2-Mini-Unbound-v2-Q4_K_M")
         for item in entries:
-            if item[1].upper() == q or any(Path(r.name).name.upper() == q for r in item[2]):
+            if item[1].upper() == q or any(Path(r.name).name.upper() == q for r in item[3]):
                 return item
-        # 3. Substring match on stem (e.g. "AD-Q4_K")
+        # 3. Substring match on stem (e.g. "AD-Q4_K" or "v2-Q4_K_M")
         hits = [item for item in entries if q in item[1].upper()]
         if len(hits) == 1:
             return hits[0]
+        # 4. Quant family alias fallback (e.g. Q4_K -> Q4_K_M when repo only provides sized variants)
+        for alias in _QUANT_ALIASES.get(q, ()):
+            for item in entries:
+                if item[0].upper() == alias:
+                    return item
         return None
 
-    chosen: tuple[str, str, list[RemoteFile]] | None = None
+    chosen: tuple[str, str, tuple[int, ...], list[RemoteFile]] | None = None
     if requested_quant:
         chosen = _match_quant(requested_quant)
         if chosen is None:
-            avail = ", ".join(item[0] for item in entries)
-            raise PullError(f"quant {requested_quant!r} not found in {repo}; available: {avail}")
+            avail_list: list[str] = []
+            for item in entries:
+                if item[0] not in avail_list:
+                    avail_list.append(item[0])
+            raise PullError(f"quant {requested_quant!r} not found in {repo}; available: {', '.join(avail_list)}")
     else:
         if default_quant:
             chosen = _match_quant(default_quant)
@@ -206,7 +264,7 @@ def _select_gguf_files(
         if chosen is None:
             chosen = entries[0]
 
-    label, _stem, selected = chosen
+    label, _stem, _ver, selected = chosen
     extras = [f for f in files if Path(f.name).name in _GGUF_EXTRA_FILES and "/" not in f.name]
     return selected + extras, label
 
@@ -316,6 +374,22 @@ def pull(name: str, root: Path, *, quant: str | None = None, client=None, free_b
             raise PullError(f"integrity check failed for {remote.name} (size or SHA-256 differs); "
                             "run the pull again to resume")
     (dest / VERIFIED_NAME).write_text(json.dumps(record, indent=1, sort_keys=True))
+    companion_repo = GGUF_DSPARK_COMPANION.get(repo.lower()) if selected_quant else None
+    if companion_repo and not (dest / "mtp.safetensors").is_file():
+        try:
+            comp_files = client.list_files(companion_repo)
+            mtp = next((f for f in comp_files if Path(f.name).name == "mtp.safetensors"), None)
+            if mtp is not None:
+                mtp_state = _verified(dest, record, mtp, hasher)
+                free_now = free_bytes(dest) if free_bytes else shutil.disk_usage(dest).free
+                if mtp_state is None and mtp.size + MARGIN_BYTES <= free_now:
+                    echo(f"downloading companion DSpark {mtp.name} from {companion_repo} ({mtp.size / 1024**2:,.0f} MiB)")
+                    client.download(companion_repo, mtp.name, dest)
+                    if _verified(dest, record, mtp, hasher):
+                        (dest / VERIFIED_NAME).write_text(json.dumps(record, indent=1, sort_keys=True))
+                        report["dspark_companion"] = companion_repo
+        except Exception as exc:
+            echo(f"note: optional DSpark companion {companion_repo} skipped: {exc}")
     report["seconds"] = round(time.monotonic() - started, 1)
     report["verified"] = True
     if is_gguf_checkpoint(dest):

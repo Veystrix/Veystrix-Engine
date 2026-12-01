@@ -563,6 +563,406 @@ class TestGgufEndToEnd(unittest.TestCase):
             else:
                 os.environ["VEYSTRIX_HOME"] = old_home
 
+    def test_pull_nokeepai_unbound_versions_and_dspark(self) -> None:
+        # Both short alias and full repo id resolve to nokeepai/Inkling-2-Mini-Unbound-GGUF.
+        repo, dest, ident = model_pull.resolve_target("inkling2-mini-unbound", self.root)
+        self.assertEqual(repo, "nokeepai/Inkling-2-Mini-Unbound-GGUF")
+        self.assertEqual(dest, self.root / "Inkling-2-Mini-Unbound-GGUF")
+        self.assertIsNotNone(ident)
+        self.assertEqual(ident.family, "inkling2-mini")
+
+        repo2, _, _ = model_pull.resolve_target("nokeepai/Inkling-2-Mini-Unbound", self.root)
+        self.assertEqual(repo2, "nokeepai/Inkling-2-Mini-Unbound-GGUF")
+
+        # Multi-version repo layout matching nokeepai/Inkling-2-Mini-Unbound-GGUF + companion mtp.safetensors
+        tok_gguf = self.root / "src_tok.gguf"
+        _write_gguf(tok_gguf, _inkling2_kvs(num_layers=2, file_type=15, include_tokenizer=True), [])
+        sample_payload = tok_gguf.read_bytes()
+        mtp_payload = b"DSPARK_MTP_SAFETENSORS"
+
+        repo_files = {
+            "nokeepai/Inkling-2-Mini-Unbound-GGUF": [
+                model_pull.RemoteFile("Inkling-2-Mini-Unbound-Q4_K_M.gguf", len(sample_payload), None),
+                model_pull.RemoteFile("Inkling-2-Mini-Unbound-v2-Q4_K_M.gguf", len(sample_payload), None),
+                model_pull.RemoteFile("Inkling-2-Mini-Unbound-v2.1-IQ3_M.gguf", len(sample_payload), None),
+                model_pull.RemoteFile("Inkling-2-Mini-Unbound-v3-Q4_K_M.gguf", len(sample_payload), None),
+                model_pull.RemoteFile("Inkling-2-Mini-Unbound-v3.1-BF16.gguf", len(sample_payload), None),
+                model_pull.RemoteFile("Inkling-2-Mini-Unbound-v3.1-IQ2_M.gguf", len(sample_payload), None),
+                model_pull.RemoteFile("Inkling-2-Mini-Unbound-v3.1-IQ3_M.gguf", len(sample_payload), None),
+                model_pull.RemoteFile("Inkling-2-Mini-Unbound-v3.1-Q4_K_M.gguf", len(sample_payload), None),
+                model_pull.RemoteFile("Inkling-2-Mini-Unbound-v3.1-Q5_K_M.gguf", len(sample_payload), None),
+                model_pull.RemoteFile("Inkling-2-Mini-Unbound-v3.1-Q6_K.gguf", len(sample_payload), None),
+                model_pull.RemoteFile("Inkling-2-Mini-Unbound-v3.1-Q8_0.gguf", len(sample_payload), None),
+                model_pull.RemoteFile("Inkling-2-Mini-Unbound-LoRA.gguf", 64, None),
+                model_pull.RemoteFile("mmproj-Inkling-2-Mini-BF16.gguf", 64, None),
+            ],
+            "nokeepai/Inkling-2-Mini-Unbound": [
+                model_pull.RemoteFile("mtp.safetensors", len(mtp_payload), None),
+            ],
+        }
+        downloads: list[tuple[str, str]] = []
+
+        class MockHub:
+            def list_files(self, repo_id: str):
+                return list(repo_files[repo_id])
+
+            def download(self, repo_id: str, filename: str, target: Path) -> Path:
+                downloads.append((repo_id, filename))
+                out_p = target / filename
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_bytes(mtp_payload if filename == "mtp.safetensors" else sample_payload)
+                return out_p
+
+        models_root = self.root / "models_unbound"
+        old_env = os.environ.get("VEYSTRIX_GGUF_TOKENIZER_CACHE")
+        os.environ["VEYSTRIX_GGUF_TOKENIZER_CACHE"] = str(self.root / "tok_unbound")
+        try:
+            # 1. Default pull picks latest v3.1-Q4_K_M AND companion mtp.safetensors
+            rep = model_pull.pull(
+                "nokeepai/Inkling-2-Mini-Unbound",
+                models_root,
+                client=MockHub(),
+                free_bytes=lambda _p: 500 * (1 << 30),
+                inspect_after=False,
+            )
+            self.assertEqual(rep["quant"], "Q4_K_M")
+            self.assertEqual(rep["dspark_companion"], "nokeepai/Inkling-2-Mini-Unbound")
+            self.assertEqual(
+                downloads,
+                [
+                    ("nokeepai/Inkling-2-Mini-Unbound-GGUF", "Inkling-2-Mini-Unbound-v3.1-Q4_K_M.gguf"),
+                    ("nokeepai/Inkling-2-Mini-Unbound", "mtp.safetensors"),
+                ],
+            )
+            self.assertTrue((Path(rep["destination"]) / "mtp.safetensors").is_file())
+
+            # 2. --quant Q4_K falls back cleanly to latest Q4_K_M (dry-run)
+            q4k_sel, q4k_lbl = model_pull._select_gguf_files(
+                "nokeepai/Inkling-2-Mini-Unbound-GGUF",
+                repo_files["nokeepai/Inkling-2-Mini-Unbound-GGUF"],
+                "Q4_K",
+            )
+            self.assertEqual(q4k_lbl, "Q4_K_M")
+            self.assertEqual([f.name for f in q4k_sel], ["Inkling-2-Mini-Unbound-v3.1-Q4_K_M.gguf"])
+
+            # 3. --quant IQ3_M selects v3.1-IQ3_M (newer than v2.1-IQ3_M)
+            iq3_sel, iq3_lbl = model_pull._select_gguf_files(
+                "nokeepai/Inkling-2-Mini-Unbound-GGUF",
+                repo_files["nokeepai/Inkling-2-Mini-Unbound-GGUF"],
+                "IQ3_M",
+            )
+            self.assertEqual(iq3_lbl, "IQ3_M")
+            self.assertEqual([f.name for f in iq3_sel], ["Inkling-2-Mini-Unbound-v3.1-IQ3_M.gguf"])
+
+            # 4. --quant BF16 selects v3.1-BF16 and --quant v2-Q4_K_M selects exact v2 stem
+            bf_sel, bf_lbl = model_pull._select_gguf_files(
+                "nokeepai/Inkling-2-Mini-Unbound-GGUF",
+                repo_files["nokeepai/Inkling-2-Mini-Unbound-GGUF"],
+                "BF16",
+            )
+            self.assertEqual(bf_lbl, "BF16")
+            self.assertEqual([f.name for f in bf_sel], ["Inkling-2-Mini-Unbound-v3.1-BF16.gguf"])
+
+            v2_sel, _ = model_pull._select_gguf_files(
+                "nokeepai/Inkling-2-Mini-Unbound-GGUF",
+                repo_files["nokeepai/Inkling-2-Mini-Unbound-GGUF"],
+                "v2-Q4_K_M",
+            )
+            self.assertEqual([f.name for f in v2_sel], ["Inkling-2-Mini-Unbound-v2-Q4_K_M.gguf"])
+        finally:
+            if old_env is None:
+                os.environ.pop("VEYSTRIX_GGUF_TOKENIZER_CACHE", None)
+            else:
+                os.environ["VEYSTRIX_GGUF_TOKENIZER_CACHE"] = old_env
+
+    def test_cpp_generic_runtime_gguf_e2e_features(self) -> None:
+        from argparse import Namespace
+        from veystrix.backends import cpp_engine
+
+        lib = Path(__file__).resolve().parents[2] / "cpp" / "engine" / "build" / "libveystrix_c.dylib"
+        if not lib.is_file():
+            self.skipTest(f"libveystrix_c not built at {lib}")
+
+        def _write_safetensors_bf16(path: Path, shapes: dict[str, list[int]]) -> None:
+            header: dict[str, object] = {}
+            off = 0
+            for name, shp in shapes.items():
+                elems = 1
+                for d in shp:
+                    elems *= d
+                nbytes = elems * 2
+                header[name] = {"dtype": "BF16", "shape": shp, "data_offsets": [off, off + nbytes]}
+                off += nbytes
+            raw = json.dumps(header, separators=(",", ":")).encode("utf-8")
+            with open(path, "wb") as f:
+                f.write(struct.pack("<Q", len(raw)))
+                f.write(raw)
+                f.write(b"\x00" * off)
+
+        def _build_tiny_unbound_gguf(ckpt_dir: Path, *, weight_type: int, file_type: int, with_dspark: bool) -> None:
+            H = 256
+            heads = 2
+            kv_heads = 2
+            head_dim = 128
+            d_rel = 16
+            rel_extent = 16
+            inter = 256
+            experts = 4
+            top_k = 2
+            vocab = 64
+            num_layers = 6
+            dq = heads * head_dim
+            dk = kv_heads * head_dim
+            dr = heads * d_rel
+            rank = 16
+            F32 = 0
+            BF16 = 30
+
+            sw_pattern = [l < 5 for l in range(num_layers)]
+            kvs: list[tuple[str, int, object]] = [
+                ("general.architecture", _GGUF_T_STRING, "inkling2_loop"),
+                ("general.name", _GGUF_T_STRING, "Inkling-2-Mini-Unbound-Tiny"),
+                ("general.file_type", _GGUF_T_UINT32, file_type),
+                ("inkling2_loop.block_count", _GGUF_T_UINT32, num_layers),
+                ("inkling2_loop.context_length", _GGUF_T_UINT32, 1048576),
+                ("inkling2_loop.embedding_length", _GGUF_T_UINT32, H),
+                ("inkling2_loop.attention.head_count", _GGUF_T_UINT32, heads),
+                ("inkling2_loop.attention.head_count_kv", _GGUF_T_UINT32, kv_heads),
+                ("inkling2_loop.attention.key_length", _GGUF_T_UINT32, head_dim),
+                ("inkling2_loop.attention.layer_norm_rms_epsilon", _GGUF_T_FLOAT32, 1e-6),
+                ("inkling2_loop.attention.sliding_window", _GGUF_T_UINT32, 32),
+                ("inkling2_loop.attention.sliding_window_pattern", _GGUF_T_ARRAY, (_GGUF_T_BOOL, sw_pattern)),
+                ("inkling2_loop.attention.relative_length", _GGUF_T_UINT32, d_rel),
+                ("inkling2_loop.attention.relative_extent", _GGUF_T_UINT32, rel_extent),
+                ("inkling2_loop.shortconv.l_cache", _GGUF_T_UINT32, 4),
+                ("inkling2_loop.attention.qk_clip", _GGUF_T_FLOAT32, 22.627417),
+                ("inkling2_loop.attention.relative_clip", _GGUF_T_FLOAT32, 8.0),
+                ("inkling2_loop.attention.log_scale_alpha", _GGUF_T_FLOAT32, 0.1),
+                ("inkling2_loop.attention.log_scale_floor", _GGUF_T_UINT32, 8192),
+                ("inkling2_loop.rope.freq_base", _GGUF_T_FLOAT32, 1_000_000.0),
+                ("inkling2_loop.expert_count", _GGUF_T_UINT32, experts),
+                ("inkling2_loop.expert_used_count", _GGUF_T_UINT32, top_k),
+                ("inkling2_loop.expert_feed_forward_length", _GGUF_T_UINT32, inter),
+                ("inkling2_loop.expert_gating_func", _GGUF_T_UINT32, 2),
+                ("inkling2_loop.expert_weights_scale", _GGUF_T_FLOAT32, 8.0),
+                ("inkling2_loop.activation.situ_beta", _GGUF_T_FLOAT32, 4.0),
+                ("inkling2_loop.activation.situ_linear_beta", _GGUF_T_FLOAT32, 25.0),
+                ("inkling2_loop.final_logit_softcapping", _GGUF_T_FLOAT32, 30.0),
+                ("inkling2_loop.unpadded_vocab_size", _GGUF_T_UINT32, vocab),
+                ("inkling2_loop.attn_res.block_size", _GGUF_T_UINT32, 6),
+                ("inkling2_loop.loop.start", _GGUF_T_UINT32, 1),
+                ("inkling2_loop.loop.end", _GGUF_T_UINT32, 4),
+                ("inkling2_loop.loop.count", _GGUF_T_UINT32, 2),
+                ("inkling2_loop.loop.gate_rank", _GGUF_T_UINT32, rank),
+                ("inkling2_loop.loop.varying", _GGUF_T_BOOL, False),
+                ("tokenizer.ggml.model", _GGUF_T_STRING, "gpt2"),
+                ("tokenizer.ggml.tokens", _GGUF_T_ARRAY, (_GGUF_T_STRING, [f"<tok_{i}>" for i in range(vocab)])),
+                ("tokenizer.ggml.token_type", _GGUF_T_ARRAY, (_GGUF_T_INT32, [1] * vocab)),
+                ("tokenizer.ggml.merges", _GGUF_T_ARRAY, (_GGUF_T_STRING, [])),
+                ("tokenizer.ggml.eos_token_id", _GGUF_T_UINT32, 1),
+                ("tokenizer.ggml.bos_token_id", _GGUF_T_UINT32, 0),
+                ("tokenizer.ggml.padding_token_id", _GGUF_T_UINT32, 0),
+                ("tokenizer.ggml.unk_token_id", _GGUF_T_UINT32, 0),
+                ("tokenizer.chat_template", _GGUF_T_STRING, "{{ messages[0]['content'] }}"),
+            ]
+            tensors: list[tuple[str, tuple[int, ...], int]] = [
+                ("token_embd.weight", (H, vocab), BF16),
+                ("token_embd_norm.weight", (H,), F32),
+                ("output_norm.weight", (H,), F32),
+                ("output_res_query.weight", (H,), F32),
+                ("output.weight", (H, vocab), BF16),
+            ]
+            for l in range(num_layers):
+                bp = f"blk.{l}."
+                tensors.extend([
+                    (bp + "attn_norm.weight", (H,), F32),
+                    (bp + "ffn_norm.weight", (H,), F32),
+                    (bp + "attn_res_query.weight", (H,), F32),
+                    (bp + "ffn_res_query.weight", (H,), F32),
+                    (bp + "attn_post_conv.weight", (4, H), F32),
+                    (bp + "ffn_post_conv.weight", (4, H), F32),
+                    (bp + "attn_q.weight", (H, dq), weight_type),
+                    (bp + "attn_k.weight", (H, dk), weight_type),
+                    (bp + "attn_v.weight", (H, dk), weight_type),
+                    (bp + "attn_rel.weight", (H, dr), BF16),
+                    (bp + "attn_gate.weight", (H, dq), weight_type),
+                    (bp + "attn_sink_proj.weight", (H, heads), BF16),
+                    (bp + "attn_output.weight", (dq, H), weight_type),
+                    (bp + "attn_q_clip.weight", (head_dim, heads), F32),
+                    (bp + "attn_rel_clip.weight", (d_rel, heads), F32),
+                    (bp + "attn_rel_bias.weight", (d_rel, rel_extent), F32),
+                    (bp + "attn_k_conv.weight", (4, dk), F32),
+                    (bp + "attn_v_conv.weight", (4, dk), F32),
+                    (bp + "ffn_gate_inp.weight", (H, experts), F32),
+                    (bp + "exp_probs_b.bias", (experts,), F32),
+                    (bp + "ffn_gate_up_exps.weight", (H, 2 * inter, experts), weight_type),
+                    (bp + "ffn_down_exps.weight", (inter, H, experts), weight_type),
+                ])
+                if l == 5:
+                    tensors.extend([
+                        (bp + "attn_q_inp_norm.weight", (H,), F32),
+                        (bp + "attn_k_inp_norm.weight", (H,), F32),
+                        (bp + "attn_v_inp_norm.weight", (H,), F32),
+                        (bp + "attn_k_conv_proj.weight", (H, kv_heads * 4), BF16),
+                        (bp + "attn_v_conv_proj.weight", (H, kv_heads * 4), BF16),
+                    ])
+                if 1 <= l < 4:
+                    tensors.append((bp + "loop_msg_query.weight", (H, 4), F32))
+                    for c in ("q", "k", "v", "ffn"):
+                        tensors.extend([
+                            (bp + f"loop_{c}_ctrl_down.weight", (2 * H, rank), F32),
+                            (bp + f"loop_{c}_ctrl_gain.weight", (rank, H), F32),
+                            (bp + f"loop_{c}_ctrl_forget.weight", (rank, H), F32),
+                        ])
+            _write_gguf(ckpt_dir / "Inkling-Tiny.gguf", kvs, tensors)
+            if with_dspark:
+                (ckpt_dir / "config.json").write_text(json.dumps({
+                    "model_type": "inkling2_loop",
+                    "mtp_config": {
+                        "hidden_size": H,
+                        "num_hidden_layers": 2,
+                        "num_attention_heads": heads,
+                        "num_key_value_heads": kv_heads,
+                        "head_dim": head_dim,
+                        "intermediate_size": inter,
+                        "sliding_window_size": 32,
+                        "block_size": 4,
+                        "markov_rank": 64,
+                        "local_layer_ids": [0],
+                        "target_layer_ids": [1, 4, 7, 9],
+                    },
+                }))
+                ds = {
+                    "fuse_weight": [3, 4],
+                    "mask_embed": [H],
+                    "norm.weight": [H],
+                    "markov_head.markov_w1.weight": [vocab, 64],
+                    "markov_head.dflare_norm.weight": [H],
+                    "markov_head.rnn_proj.weight": [3 * 64, 2 * 64 + 2 * H],
+                    "markov_head.rnn_proj.bias": [3 * 64],
+                    "markov_head.hidden_out.weight": [H, 64],
+                    "markov_head.hidden_out.bias": [H],
+                }
+                for dl in range(2):
+                    lp = f"layers.{dl}."
+                    ds.update({
+                        lp + "input_layernorm.weight": [H],
+                        lp + "post_attention_layernorm.weight": [H],
+                        lp + "dflare_norm.weight": [H],
+                        lp + "self_attn.q_proj.weight": [dq, H],
+                        lp + "self_attn.k_proj.weight": [dk, H],
+                        lp + "self_attn.v_proj.weight": [dk, H],
+                        lp + "self_attn.k_proj_ctx.weight": [dk, H],
+                        lp + "self_attn.v_proj_ctx.weight": [dk, H],
+                        lp + "self_attn.o_proj.weight": [H, dq],
+                        lp + "self_attn.q_norm.weight": [head_dim],
+                        lp + "self_attn.k_norm.weight": [head_dim],
+                        lp + "self_attn.k_norm_ctx.weight": [head_dim],
+                        lp + "mlp.gate_proj.weight": [inter, H],
+                        lp + "mlp.up_proj.weight": [inter, H],
+                        lp + "mlp.down_proj.weight": [H, inter],
+                    })
+                _write_safetensors_bf16(ckpt_dir / "mtp.safetensors", ds)
+
+        # 1) Streamed Q4_K GGUF with F32 norms + DSpark sidecar + pipelined decode + sparse-paged KV + snapshot/fork
+        q4_dir = self.root / "tiny_unbound_q4k"
+        _build_tiny_unbound_gguf(q4_dir, weight_type=12, file_type=15, with_dspark=True)
+        rec_q4 = recipe.emit_recipe(q4_dir)
+        self.assertTrue(rec_q4["mtp"]["present"])
+
+        env_vars = {
+            "VEYSTRIX_CPP_LIB": str(lib),
+            "VEYSTRIX_CPP_DIGESTS": "1",
+            "VEYSTRIX_HOME": str(self.root / "home"),
+            "VEYSTRIX_SESSION_DIR": str(self.root / "sessions"),
+            "VEYSTRIX_CACHE_ROOT": str(self.root / "cache"),
+            "VEYSTRIX_GGUF_TOKENIZER_CACHE": str(self.root / "tok_cache"),
+            "VEYSTRIX_PREFIX_CACHE": "0",
+            "VEYSTRIX_GENERIC_PIPE": "1",
+            "VEYSTRIX_GENERIC_RESIDENT_EXPERTS": "0",
+            "VEYSTRIX_INKLING_RESIDENT_CORE": "0",
+            "VEYSTRIX_INKLING_RESIDENT_EXTRA": "0",
+            "VEYSTRIX_INKLING_DSPARK": "1",
+            "VEYSTRIX_KV_MODE": "sparse-paged",
+        }
+        tracked_keys = list(env_vars.keys()) + ["VEYSTRIX_CPP_NO_DIGEST", "VEYSTRIX_CPP_MLX_CACHE_BYTES"]
+        old_vals = {k: os.environ.get(k) for k in tracked_keys}
+        os.environ.update(env_vars)
+        try:
+            cpp_engine._reset_shared_engines()
+            backend = cpp_generic.build_generic_backend(
+                "inkling2-mini",
+                Namespace(model_path=str(q4_dir), session_dir=None),
+                {},
+            )
+            try:
+                info = backend.runtime_info()
+                self.assertEqual(info["runtime"], "generic")
+                self.assertEqual(info["model_type"], "inkling2_loop")
+                self.assertTrue(info.get("dspark"))
+                self.assertEqual(info["kv"]["mode"], "sparse-paged")
+
+                backend.append_tokens([1, 2, 3, 4])
+                backend.generate(4)
+                emitted = list(backend.tape[4:])
+                self.assertGreaterEqual(len(emitted), 1)
+                self.assertTrue(all(0 <= t < 64 for t in emitted))
+
+                # Non-greedy step + snapshot save + fork + truncate + restore
+                b = backend._binding
+                eng = backend._engine
+                s0 = backend._session
+                tok_ng = b.step(s0, json.dumps({"greedy": False, "temperature": 0.6, "top_p": 0.95, "top_k": 20}))
+                self.assertTrue(0 <= tok_ng < 64)
+
+                snap_dir = str(self.root / "snap_gguf")
+                b.save(s0, snap_dir)
+                s1 = b.open_session(eng)
+                b.fork(s0, s1)
+                b.truncate(s1, 3)
+                tok_after_trunc = b.step(s1, json.dumps({"greedy": True}))
+                self.assertTrue(0 <= tok_after_trunc < 64)
+                b.close_session(s1)
+
+                s2 = b.open_session(eng)
+                b.restore(s2, snap_dir)
+                tok_restored = b.step(s2, json.dumps({"greedy": True}))
+                self.assertTrue(0 <= tok_restored < 64)
+                b.close_session(s2)
+            finally:
+                backend.close()
+                cpp_engine._reset_shared_engines()
+
+            # 2) Unquantized BF16 GGUF experts (streamed + resident)
+            bf_dir = self.root / "tiny_unbound_bf16"
+            _build_tiny_unbound_gguf(bf_dir, weight_type=30, file_type=32, with_dspark=False)
+            for res in ("0", "1"):
+                os.environ["VEYSTRIX_GENERIC_RESIDENT_EXPERTS"] = res
+                os.environ["VEYSTRIX_INKLING_DSPARK"] = "0"
+                os.environ["VEYSTRIX_KV_MODE"] = "bf16"
+                cpp_engine._reset_shared_engines()
+                backend_bf = cpp_generic.build_generic_backend(
+                    "inkling2-mini",
+                    Namespace(model_path=str(bf_dir), session_dir=None),
+                    {},
+                )
+                try:
+                    backend_bf.append_tokens([1, 2, 3])
+                    backend_bf.generate(2)
+                    emitted_bf = list(backend_bf.tape[3:])
+                    self.assertGreaterEqual(len(emitted_bf), 1)
+                    self.assertTrue(all(0 <= t < 64 for t in emitted_bf))
+                finally:
+                    backend_bf.close()
+                    cpp_engine._reset_shared_engines()
+        finally:
+            cpp_engine._reset_shared_engines()
+            for k, v in old_vals.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

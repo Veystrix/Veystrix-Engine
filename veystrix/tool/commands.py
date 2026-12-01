@@ -90,8 +90,8 @@ def cmd_models(argv: list[str], home: Path, config: Config) -> int:
             i += 1
         if len(names) != 1:
             raise SystemExit(
-                "veystrix: models pull <model> [--quant Q4_K] [--dry-run] [--json]   "
-                "(e.g. models pull inkling2-mini-uncensored-gguf --quant Q4_K)"
+                "veystrix: models pull <model> [--quant Q4_K_M] [--dry-run] [--json]   "
+                "(e.g. models pull inkling2-mini-unbound --quant Q4_K_M)"
             )
         try:
             report = pull(names[0], root, quant=quant, dry_run="--dry-run" in argv,

@@ -170,6 +170,7 @@ void ExpertLayer::load_gguf_resident() {
     const int64_t out_dim = pl.w.row_shape[0];
     const int64_t in_dim = pl.w.row_shape[1];
     const int64_t elems_per_expert = out_dim * in_dim;
+    const bool keep_bf16 = (pl.bits == 0);
     const int bits = (pl.bits == 2 || pl.bits == 3 || pl.bits == 4 || pl.bits == 6 || pl.bits == 8) ? pl.bits : 4;
     const int gs = pl.group_size > 0 ? pl.group_size : 64;
     std::vector<mx::array> ws, ss, bs;
@@ -191,26 +192,58 @@ void ExpertLayer::load_gguf_resident() {
                              out_dim, in_dim);
       });
       mx::array bf16(bf16_buf, mx::Shape{cnt, static_cast<int>(out_dim), static_cast<int>(in_dim)}, mx::bfloat16);
-      auto qs = mx::quantize(bf16, gs, bits, "affine");
-      mx::eval(qs);
-      ws.push_back(std::move(qs[0]));
-      ss.push_back(std::move(qs[1]));
-      bs.push_back(std::move(qs[2]));
+      if (keep_bf16) {
+        mx::eval(bf16);
+        ws.push_back(std::move(bf16));
+      } else {
+        auto qs = mx::quantize(bf16, gs, bits, "affine");
+        mx::eval(qs);
+        ws.push_back(std::move(qs[0]));
+        ss.push_back(std::move(qs[1]));
+        bs.push_back(std::move(qs[2]));
+      }
     }
     mx::array fw = ws.size() == 1 ? ws[0] : mx::concatenate(ws, 0);
-    mx::array fs = ss.size() == 1 ? ss[0] : mx::concatenate(ss, 0);
-    mx::array fb = bs.size() == 1 ? bs[0] : mx::concatenate(bs, 0);
-    mx::eval(std::vector<mx::array>{fw, fs, fb});
-    res_w_.push_back(std::move(fw));
-    res_s_.push_back(std::move(fs));
-    res_b_.push_back(std::move(fb));
-    pl.group_size = gs;
-    pl.bits = bits;
-    pl.mode = "affine";
-    pl.has_b = true;
+    if (keep_bf16) {
+      mx::eval(fw);
+      res_w_.push_back(std::move(fw));
+      pl.mode = "bf16";
+      pl.has_s = false;
+      pl.has_b = false;
+    } else {
+      mx::array fs = ss.size() == 1 ? ss[0] : mx::concatenate(ss, 0);
+      mx::array fb = bs.size() == 1 ? bs[0] : mx::concatenate(bs, 0);
+      mx::eval(std::vector<mx::array>{fw, fs, fb});
+      res_w_.push_back(std::move(fw));
+      res_s_.push_back(std::move(fs));
+      res_b_.push_back(std::move(fb));
+      pl.group_size = gs;
+      pl.bits = bits;
+      pl.mode = "affine";
+      pl.has_s = true;
+      pl.has_b = true;
+    }
     mx::clear_cache();
   }
   resident_ = true;
+}
+
+std::vector<mx::array> ExpertLayer::dequantize_gguf_row(const ExpertSet& set, int row_idx) const {
+  std::vector<mx::array> out;
+  out.reserve(projs_.size());
+  for (size_t p = 0; p < projs_.size(); ++p) {
+    const auto& pl = projs_[p];
+    const int64_t out_dim = pl.w.row_shape[0];
+    const int64_t in_dim = pl.w.row_shape[1];
+    mx::allocator::Buffer bf16_buf =
+        mx::allocator::malloc(static_cast<size_t>(out_dim * in_dim) * sizeof(uint16_t));
+    const uint8_t* src = set.w[p].data<uint8_t>() + static_cast<int64_t>(row_idx) * pl.w.row_bytes;
+    dequantize_rows_bf16(static_cast<GgmlType>(pl.w.ggml_type), src,
+                         static_cast<uint16_t*>(bf16_buf.raw_ptr()), out_dim, in_dim);
+    out.push_back(mx::array(bf16_buf, mx::Shape{1, static_cast<int>(out_dim), static_cast<int>(in_dim)},
+                            mx::bfloat16));
+  }
+  return out;
 }
 
 void ExpertLayer::dequantize_gguf_set(ExpertSet& set, int n_active) const {
@@ -250,7 +283,10 @@ int64_t ExpertLayer::bytes_per_expert() const {
   if (resident_ && is_gguf_) {
     int64_t t = 0;
     for (size_t i = 0; i < res_w_.size(); ++i) {
-      t += (res_w_[i].nbytes() + res_s_[i].nbytes() + (i < res_b_.size() ? res_b_[i].nbytes() : 0)) / experts_;
+      int64_t b = res_w_[i].nbytes();
+      if (i < res_s_.size()) b += res_s_[i].nbytes();
+      if (i < res_b_.size()) b += res_b_[i].nbytes();
+      t += b / experts_;
     }
     return t;
   }
@@ -537,6 +573,7 @@ void ExpertLayer::release_resident() {
   if (is_gguf_) {
     for (auto& pl : projs_) {
       pl.mode = "gguf";
+      pl.has_s = false;
       pl.has_b = false;
     }
   }

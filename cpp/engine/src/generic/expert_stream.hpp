@@ -91,6 +91,10 @@ class ExpertLayer {
   // only slots [0, n_active) are dequantized (for speculative stacks with spare capacity).
   void dequantize_gguf_set(ExpertSet& set, int n_active = -1) const;
 
+  // Dequantize one expert slot (row_idx) from a streamed raw GGML ExpertSet into
+  // per-projection BF16 [1, out, in] arrays while remaining rows are still reading.
+  std::vector<mx::array> dequantize_gguf_row(const ExpertSet& set, int row_idx) const;
+
   // Page-cache read-ahead of every expert row of this layer (fire and forget,
   // F_RDADVISE). Used during prefill for the next layer.
   void advise_all() const;

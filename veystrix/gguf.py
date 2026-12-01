@@ -320,14 +320,14 @@ def find_dspark_sidecar(
         except OSError:
             continue
         for entry in entries:
-            if not entry.is_dir() or entry in seen:
-                continue
-            seen.add(entry)
-            sidecar = entry / "mtp.safetensors"
-            cfg_path = entry / "config.json"
-            if not (sidecar.is_file() and cfg_path.is_file()):
-                continue
             try:
+                if not entry.is_dir() or entry in seen:
+                    continue
+                seen.add(entry)
+                sidecar = entry / "mtp.safetensors"
+                cfg_path = entry / "config.json"
+                if not (sidecar.is_file() and cfg_path.is_file()):
+                    continue
                 cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue

@@ -193,16 +193,25 @@ mx::array dynamic_short_conv(const mx::array& x, const mx::array& static_w,
   return mx::astype(mx::reshape(acc, {B, L, dk}), x.dtype());
 }
 
-// Soft-capped SwiGLU (Inkling2SiTU, ops.html) directly on interleaved [g0, u0, g1, u1, ...] w13 output,
+// Soft-capped SwiGLU (Inkling2SiTU, ops.html) on fused w13 output:
+//   interleaved (safetensors/MLX): [g0, u0, g1, u1, ...]
+//   split       (GGUF):            [g0..g_{I-1}, u0..u_{I-1}]
 // with optional fused NVFP4 global_scale multiply in a single compiled Metal pass.
-mx::array softcap_swiglu_interleaved(const mx::array& w13_out, int inter, float gcap, float ucap,
-                                     const std::optional<mx::array>& gs_opt = std::nullopt) {
-  mx::Shape gu_sh(w13_out.shape());
-  gu_sh.back() = inter;
-  gu_sh.push_back(2);
-  mx::array gu = mx::reshape(w13_out, gu_sh);
-  mx::array gate = mx::squeeze(split_last(gu, 0, 1), -1);
-  mx::array up = mx::squeeze(split_last(gu, 1, 2), -1);
+mx::array softcap_swiglu(const mx::array& w13_out, int inter, float gcap, float ucap, bool split_layout,
+                         const std::optional<mx::array>& gs_opt = std::nullopt) {
+  mx::array gate = mx::array(0.0f);
+  mx::array up = mx::array(0.0f);
+  if (split_layout) {
+    gate = split_last(w13_out, 0, inter);
+    up = split_last(w13_out, inter, 2 * inter);
+  } else {
+    mx::Shape gu_sh(w13_out.shape());
+    gu_sh.back() = inter;
+    gu_sh.push_back(2);
+    mx::array gu = mx::reshape(w13_out, gu_sh);
+    gate = mx::squeeze(split_last(gu, 0, 1), -1);
+    up = mx::squeeze(split_last(gu, 1, 2), -1);
+  }
   static auto fn_capped = mx::compile(
       [](const std::vector<mx::array>& in) -> std::vector<mx::array> {
         mx::array gf = mx::astype(in[0], mx::float32);
@@ -322,6 +331,11 @@ class Inkling2LocalMixer final : public Mixer {
     q_scale_ = c.loader.tensor(p + ".q_scale");
     r_scale_ = c.loader.tensor(p + ".r_scale");
     rel_proj_ = c.loader.tensor(p + ".rel_proj");
+    if (c.loader.index().is_gguf()) {
+      if (q_scale_.dtype() != mx::bfloat16) q_scale_ = mx::astype(q_scale_, mx::bfloat16);
+      if (r_scale_.dtype() != mx::bfloat16) r_scale_ = mx::astype(r_scale_, mx::bfloat16);
+      if (rel_proj_.dtype() != mx::bfloat16) rel_proj_ = mx::astype(rel_proj_, mx::bfloat16);
+    }
     rel_proj_t_ = mx::contiguous(mx::transpose(rel_proj_));
     mx::eval(std::vector<mx::array>{k_conv_.cw1, k_conv_.wc, v_conv_.cw1, v_conv_.wc, q_scale_, r_scale_, rel_proj_, rel_proj_t_});
   }
@@ -499,6 +513,13 @@ class Inkling2FullMixer final : public Mixer {
     q_scale_ = c.loader.tensor(p + ".q_scale");
     r_scale_ = c.loader.tensor(p + ".r_scale");
     rel_proj_ = c.loader.tensor(p + ".rel_proj");
+    if (c.loader.index().is_gguf()) {
+      if (k_static_.dtype() != mx::bfloat16) k_static_ = mx::astype(k_static_, mx::bfloat16);
+      if (v_static_.dtype() != mx::bfloat16) v_static_ = mx::astype(v_static_, mx::bfloat16);
+      if (q_scale_.dtype() != mx::bfloat16) q_scale_ = mx::astype(q_scale_, mx::bfloat16);
+      if (r_scale_.dtype() != mx::bfloat16) r_scale_ = mx::astype(r_scale_, mx::bfloat16);
+      if (rel_proj_.dtype() != mx::bfloat16) rel_proj_ = mx::astype(rel_proj_, mx::bfloat16);
+    }
     rel_proj_t_ = mx::contiguous(mx::transpose(rel_proj_));
     mx::eval(std::vector<mx::array>{k_static_, v_static_, q_scale_, r_scale_, rel_proj_, rel_proj_t_});
   }
@@ -651,6 +672,7 @@ class Inkling2SigmoidMoe final : public Mlp {
     route_scale_ = static_cast<float>(c.params.get_num("route_scale", 8.0));
     gate_softcap_ = static_cast<float>(c.params.get_num("gate_softcap", 4.0));
     up_softcap_ = static_cast<float>(c.params.get_num("up_softcap", 25.0));
+    w13_split_ = (c.params.get_str("w13_layout", c.loader.index().is_gguf() ? "split" : "interleaved") == "split");
 
     router_w_ = mx::contiguous(mx::transpose(c.loader.tensor(p + ".router_weight")));
     if (c.loader.has(p + ".router_bias")) router_b_ = c.loader.tensor(p + ".router_bias");
@@ -857,17 +879,19 @@ class Inkling2SigmoidMoe final : public Mlp {
       sf = std::move(specf_);
       specf_.reset();
     }
-    if (sf && !(small_batch && !pipe_on)) sf.reset();
-
+    const bool streamed_gguf = table_->is_gguf() && !table_->resident();
+    const bool streamed_gguf_cpu = streamed_gguf && !table_->supports_metal_repack();
+    if (sf && (streamed_gguf_cpu || !(small_batch && !pipe_on))) sf.reset();
     if (decode1 && pipe_on && !table_->resident()) {
       std::vector<mx::array> out{pipelined(xs[0], to_eval[0], scores[0], stats)};
       if (spec && spec_top_n > 0) prefetch_guess(*guess_ix, *guess_sc, spec_top_n);
       return out;
     }
 
-    const bool gate = small_batch && !table_->resident() && gpu_gate::enabled();
+    const bool gate = small_batch && !table_->resident() && !streamed_gguf_cpu && gpu_gate::enabled();
     std::shared_ptr<rowfetch::Fetch> gate_fetch, sf_fetch;
     std::function<void()> gate_after;
+    std::vector<mx::array> raw_keep;
     ExpertSet set;
     if (table_->resident()) {
       set = table_->fetch({});
@@ -879,6 +903,7 @@ class Inkling2SigmoidMoe final : public Mlp {
       const rowfetch::Stats st = pending->fetch->stats();
       pending->fetch.reset();
       set = std::move(pending->set);
+      if (set.gguf_raw) table_->dequantize_gguf_set(set);
       const double ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - t0)
                             .count();
@@ -911,6 +936,10 @@ class Inkling2SigmoidMoe final : public Mlp {
                                                          read_lanes());
         }
         set = std::move(sf->set);
+        if (set.gguf_raw) {
+          raw_keep = set.w;
+          table_->dequantize_gguf_set(set, G + static_cast<int>(missing.size()));
+        }
         set.remap = mx::array(remap.data(), mx::Shape{experts_}, mx::uint32);
         set.bytes = static_cast<int64_t>(missing.size()) * table_->bytes_per_expert();
         stats.expert_bytes += set.bytes;
@@ -939,6 +968,7 @@ class Inkling2SigmoidMoe final : public Mlp {
           st1 = f.stats();
         }
         set = std::move(sf->set);
+        if (set.gguf_raw) table_->dequantize_gguf_set(set, G + static_cast<int>(missing.size()));
         set.remap = mx::array(remap.data(), mx::Shape{experts_}, mx::uint32);
         set.bytes = static_cast<int64_t>(missing.size()) * table_->bytes_per_expert();
         const double ms = std::chrono::duration<double, std::milli>(
@@ -960,6 +990,10 @@ class Inkling2SigmoidMoe final : public Mlp {
       set = table_->plan(wanted, rows, /*decode=*/true);
       gate_fetch = std::make_shared<rowfetch::Fetch>(std::move(rows), static_cast<int>(wanted.size()),
                                                      read_lanes());
+      if (set.gguf_raw) {
+        raw_keep = set.w;
+        table_->dequantize_gguf_set(set);
+      }
       stats.expert_bytes += set.bytes;
       stats.distinct_experts += static_cast<int>(wanted.size());
       pf.add_read(0.0, static_cast<uint64_t>(set.bytes));
@@ -983,7 +1017,8 @@ class Inkling2SigmoidMoe final : public Mlp {
         if (e && *e) return std::atoi(e);
         return membudget::physical_ram_bytes() <= (size_t{20} << 30) ? 32 : 0;
       }();
-      if (!small_batch && moe_slice_max > 0 && static_cast<int>(wanted.size()) > moe_slice_max) {
+      const int eff_slice_max = (moe_slice_max > 0) ? moe_slice_max : (streamed_gguf ? 32 : 0);
+      if (!small_batch && eff_slice_max > 0 && static_cast<int>(wanted.size()) > eff_slice_max) {
         const auto& P = table_->projs();
         std::vector<mx::array> accs;
         std::vector<mx::array> eff_scs;
@@ -1002,15 +1037,15 @@ class Inkling2SigmoidMoe final : public Mlp {
         }
         // Pre-plan expert slices so Slice k+1's SSD read overlaps with Slice k's GPU compute.
         std::vector<std::vector<int>> slices;
-        for (size_t off = 0; off < wanted.size(); off += static_cast<size_t>(moe_slice_max)) {
-          const size_t end = std::min(wanted.size(), off + static_cast<size_t>(moe_slice_max));
+        for (size_t off = 0; off < wanted.size(); off += static_cast<size_t>(eff_slice_max)) {
+          const size_t end = std::min(wanted.size(), off + static_cast<size_t>(eff_slice_max));
           slices.emplace_back(wanted.begin() + static_cast<std::ptrdiff_t>(off),
                               wanted.begin() + static_cast<std::ptrdiff_t>(end));
         }
         const bool overlap_slices =
             slices.size() > 1 && rows_enabled() &&
             membudget::memory_pressure_level() < 4 &&
-            membudget::available_ram_bytes() >= (size_t{22} << 30) / 10;
+            membudget::available_ram_bytes() >= (size_t{15} << 30) / 10;
         struct AsyncSlice {
           ExpertSet set;
           std::unique_ptr<rowfetch::Fetch> fetch;
@@ -1033,6 +1068,7 @@ class Inkling2SigmoidMoe final : public Mlp {
           }
           const rowfetch::Stats st = a.fetch->stats();
           a.fetch.reset();
+          if (a.set.gguf_raw) table_->dequantize_gguf_set(a.set);
           const double ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - a.started)
                                 .count();
@@ -1107,12 +1143,20 @@ class Inkling2SigmoidMoe final : public Mlp {
             mx::array x_flat = mx::reshape(xs[l], {B * L, 1, H});
             mx::array x_sel = mx::take(x_flat, tok_arr, 0);
             auto proj_raw = [&](const mx::array& in, int p) -> mx::array {
+              if (sset.s.empty()) {
+                return mx::gather_mm(in, mx::swapaxes(sset.w[p], -1, -2), std::nullopt, sidx,
+                                     /*sorted_indices=*/true);
+              }
+              const bool has_b = sset.affine_override ? (static_cast<size_t>(p) < sset.b.size())
+                                                      : (P[p].has_b && static_cast<size_t>(p) < sset.b.size());
               std::optional<mx::array> bias_opt =
-                  (P[p].has_b && static_cast<size_t>(p) < sset.b.size())
-                      ? std::optional<mx::array>(sset.b[p])
-                      : std::nullopt;
+                  has_b ? std::optional<mx::array>(sset.b[p]) : std::nullopt;
+              const int gs = sset.affine_override ? sset.q_gs[p] : P[p].group_size;
+              const int bits = sset.affine_override ? sset.q_bits[p] : P[p].bits;
+              static const std::string kAffine = "affine";
+              const std::string& mode = sset.affine_override ? kAffine : P[p].mode;
               return mx::gather_qmm(in, sset.w[p], sset.s[p], bias_opt, std::nullopt, sidx, true,
-                                    P[p].group_size, P[p].bits, P[p].mode, /*sorted_indices=*/true);
+                                    gs, bits, mode, /*sorted_indices=*/true);
             };
             mx::array w13_out = proj_raw(x_sel, 0);
             std::optional<mx::array> gs0;
@@ -1122,7 +1166,7 @@ class Inkling2SigmoidMoe final : public Mlp {
               gsh[0] = cnt_i;
               gs0 = mx::reshape(gs, gsh);
             }
-            mx::array y_sel = proj_raw(softcap_swiglu_interleaved(w13_out, inter_, gate_softcap_, up_softcap_, gs0), 1);
+            mx::array y_sel = proj_raw(softcap_swiglu(w13_out, inter_, gate_softcap_, up_softcap_, w13_split_, gs0), 1);
             mx::array sc_sel = mx::reshape(mx::take(eff_scs[l], pair_arr, 0), {cnt_i, 1, 1});
             mx::array upd = mx::multiply(mx::reshape(y_sel, {cnt_i, 1, H}), sc_sel);
             accs[l] = mx::scatter_add(accs[l], tok_arr, upd, 0);
@@ -1137,7 +1181,7 @@ class Inkling2SigmoidMoe final : public Mlp {
         return outs;
       }
       auto t0 = std::chrono::steady_clock::now();
-      set = table_->fetch(wanted, decode1);
+      set = table_->fetch(wanted, small_batch);
       const double ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - t0)
                             .count();
@@ -1168,12 +1212,19 @@ class Inkling2SigmoidMoe final : public Mlp {
         sidx = mx::take(flat, order, 0);
       }
       auto proj_raw = [&](const mx::array& in, int p) -> mx::array {
+        if (set.s.empty()) {
+          return mx::gather_mm(in, mx::swapaxes(set.w[p], -1, -2), std::nullopt, sidx, do_sort);
+        }
+        const bool has_b = set.affine_override ? (static_cast<size_t>(p) < set.b.size())
+                                               : (P[p].has_b && static_cast<size_t>(p) < set.b.size());
         std::optional<mx::array> bias_opt =
-            (P[p].has_b && static_cast<size_t>(p) < set.b.size())
-                ? std::optional<mx::array>(set.b[p])
-                : std::nullopt;
+            has_b ? std::optional<mx::array>(set.b[p]) : std::nullopt;
+        const int gs = set.affine_override ? set.q_gs[p] : P[p].group_size;
+        const int bits = set.affine_override ? set.q_bits[p] : P[p].bits;
+        static const std::string kAffine = "affine";
+        const std::string& mode = set.affine_override ? kAffine : P[p].mode;
         return mx::gather_qmm(in, set.w[p], set.s[p], bias_opt, std::nullopt, sidx, true,
-                              P[p].group_size, P[p].bits, P[p].mode, do_sort);
+                              gs, bits, mode, do_sort);
       };
       mx::array w13_out = proj_raw(x, 0);
       std::optional<mx::array> gs0;
@@ -1189,7 +1240,7 @@ class Inkling2SigmoidMoe final : public Mlp {
         }
         gs0 = gs;
       }
-      mx::array y = proj_raw(softcap_swiglu_interleaved(w13_out, inter_, gate_softcap_, up_softcap_, gs0), 1);
+      mx::array y = proj_raw(softcap_swiglu(w13_out, inter_, gate_softcap_, up_softcap_, w13_split_, gs0), 1);
       if (do_sort) {
         y = mx::take(y, *inv_order, 0);
         mx::Shape un(ishape);
@@ -1241,7 +1292,8 @@ class Inkling2SigmoidMoe final : public Mlp {
         j->after = std::move(gate_after);
         j->f1 = sf_fetch;
         j->f2 = gate_fetch;
-        for (const auto* v2 : {&set.w, &set.s, &set.b}) j->keep.insert(j->keep.end(), v2->begin(), v2->end());
+        for (const auto* v2 : {&set.w, &set.s, &set.b, &raw_keep})
+          j->keep.insert(j->keep.end(), v2->begin(), v2->end());
         auto finish = [j](bool ok) {
           if (!ok) j->ok.store(false, std::memory_order_relaxed);
           if (j->left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -1279,6 +1331,7 @@ class Inkling2SigmoidMoe final : public Mlp {
     std::vector<rowfetch::Row> rows;
     ExpertSet set = table_->plan(wanted, rows, /*decode=*/true);
     const auto& P = table_->projs();
+    const bool gguf = table_->is_gguf();
     mx::array x = mx::expand_dims(x_in, {-2, -3});
     const uint32_t zero = 0;
     mx::array r0(&zero, mx::Shape{1, 1, 1}, mx::uint32);
@@ -1287,6 +1340,8 @@ class Inkling2SigmoidMoe final : public Mlp {
       const int N = static_cast<int>(wanted.size());
       auto f = std::make_shared<rowfetch::Fetch>(std::move(rows), N, read_lanes());
       auto build = [&](int g) {
+        std::vector<mx::array> dw_gguf;
+        if (gguf) dw_gguf = table_->dequantize_gguf_row(set, g);
         auto sl = [&](const mx::array& a) {
           mx::Shape lo(a.ndim(), 0), hi = a.shape();
           lo[0] = g;
@@ -1294,12 +1349,17 @@ class Inkling2SigmoidMoe final : public Mlp {
           return mx::slice(a, lo, hi);
         };
         auto proj = [&](const mx::array& in, int p) -> mx::array {
-          std::optional<mx::array> bias_opt =
-              (P[p].has_b && static_cast<size_t>(p) < set.b.size())
-                  ? std::optional<mx::array>(sl(set.b[p]))
-                  : std::nullopt;
-          mx::array y = mx::gather_qmm(in, sl(set.w[p]), sl(set.s[p]), bias_opt, std::nullopt, r0,
-                                       true, P[p].group_size, P[p].bits, P[p].mode, false);
+          mx::array y = mx::array(0.0f);
+          if (gguf) {
+            y = mx::gather_mm(in, mx::swapaxes(dw_gguf[static_cast<size_t>(p)], -1, -2), std::nullopt, r0, true);
+          } else {
+            std::optional<mx::array> bias_opt =
+                (P[p].has_b && static_cast<size_t>(p) < set.b.size())
+                    ? std::optional<mx::array>(sl(set.b[p]))
+                    : std::nullopt;
+            y = mx::gather_qmm(in, sl(set.w[p]), sl(set.s[p]), bias_opt, std::nullopt, r0,
+                               true, P[p].group_size, P[p].bits, P[p].mode, false);
+          }
           if (P[p].has_gs) {
             const int eid = wanted[static_cast<size_t>(g)];
             mx::array gs = mx::slice(P[p].global_scale, {eid}, {eid + 1});
@@ -1309,9 +1369,9 @@ class Inkling2SigmoidMoe final : public Mlp {
         };
         mx::array w13_out = proj(x, 0);
         per[static_cast<size_t>(g)].emplace(
-            proj(softcap_swiglu_interleaved(w13_out, inter_, gate_softcap_, up_softcap_), 1));
+            proj(softcap_swiglu(w13_out, inter_, gate_softcap_, up_softcap_, w13_split_), 1));
       };
-      const int tail = gpu_gate::tail();
+      const int tail = gguf ? 0 : gpu_gate::tail();
       int launched = 0;
       bool gated = false;
       for (;;) {
@@ -1425,6 +1485,7 @@ class Inkling2SigmoidMoe final : public Mlp {
   const Inkling2SigmoidMoe* next_ = nullptr;
   int layer_ = 0, experts_ = 128, top_k_ = 8, inter_ = 1152;
   float route_scale_ = 8.0f, gate_softcap_ = 4.0f, up_softcap_ = 25.0f;
+  bool w13_split_ = false;
   mx::array router_w_ = mx::array(0.0f);
   std::optional<mx::array> router_b_;
   std::unique_ptr<ExpertLayer> table_;

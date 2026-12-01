@@ -115,8 +115,13 @@ def translate_env() -> None:
 
 
 def _is_nemotron(model_dir) -> bool:
+    if not model_dir:
+        return False
+    p = Path(model_dir)
+    if not p.is_dir():
+        return False
     try:
-        config = json.loads((Path(model_dir) / "config.json").read_text())
+        config = json.loads((p / "config.json").read_text())
     except (OSError, ValueError, TypeError):
         return False
     return str(config.get("model_type", "")).lower() == "nemotron_h"
@@ -673,9 +678,11 @@ def _default_tokenizer(model_dir: str | None):
     if not model_dir:
         raise CppEngineError("a model_dir is required for the C++ engine")
     from transformers import AutoTokenizer
+    from veystrix.gguf import ensure_gguf_tokenizer, is_gguf_checkpoint
 
+    source = str(ensure_gguf_tokenizer(model_dir)) if is_gguf_checkpoint(model_dir) else model_dir
     # Same tokenizer construction as FlashNextBackend; parity depends on it.
-    return AutoTokenizer.from_pretrained(model_dir)
+    return AutoTokenizer.from_pretrained(source)
 
 
 class CppEngineBackend(Conversation):
@@ -906,8 +913,8 @@ class CppEngineBackend(Conversation):
         return len(hit[1]) if hit is not None else 0
 
     def _system_prefix_boundary(self, tokens) -> int | None:
-        """Return token index right after the static system+tools message when >= 512 tokens."""
-        if len(tokens) < 512:
+        """Return token index right after the static system+tools message when >= 128 tokens."""
+        if len(tokens) < 128:
             return None
         convert = getattr(self.tokenizer, "convert_tokens_to_ids", None)
         unk = getattr(self.tokenizer, "unk_token_id", None)
@@ -920,7 +927,7 @@ class CppEngineBackend(Conversation):
         if not markers:
             return None
         marker_set = set(markers)
-        for idx in range(512, len(tokens) - 1):
+        for idx in range(128, len(tokens) - 1):
             if int(tokens[idx]) in marker_set:
                 cut = idx + 1
                 if 512 <= cut < len(tokens):
@@ -1225,7 +1232,7 @@ class CppEngineBackend(Conversation):
                 and getattr(self._binding, "has_v2", False))
         if not live and getattr(self, "_live_at", None) is not None and getattr(self._binding, "has_v2", False):
             shared = self.common_prefix(prompt_tokens)
-            if shared >= 256 and shared < len(self.tape):
+            if shared >= 32 and shared < len(self.tape):
                 if self.truncate(shared):
                     self.pending = list(prompt_tokens[shared:])
                     live = True

@@ -18,7 +18,9 @@
 #include "cpp_profile.hpp"
 #include "engine.hpp"
 #include "generic/expert_stream.hpp"
+#include "generic/gguf_dequant.hpp"
 #include "gpu_gate.hpp"
+#include "memory_budget.hpp"
 #include "row_fetch.hpp"
 
 namespace veystrix::engine::generic {
@@ -858,11 +860,80 @@ std::string Loader::expand(const std::string& tmpl, int layer) {
   return out;
 }
 
+namespace {
+int gguf_env_bits(const char* name, int fallback) {
+  const char* e = std::getenv(name);
+  if (!e || !*e) return fallback;
+  int v = std::atoi(e);
+  if (v == 0 || v == 2 || v == 3 || v == 4 || v == 6 || v == 8) return v;
+  return fallback;
+}
+
+const TensorInfo* resolve_gguf_weight_info(const StIndex& idx, const std::string& weight_name) {
+  if (const TensorInfo* ti = idx.find(weight_name)) return ti;
+  if (!idx.is_gguf()) return nullptr;
+  const std::string pfx = "model.layers.";
+  if (weight_name.compare(0, pfx.size(), pfx) != 0) return nullptr;
+  const size_t dot = weight_name.find('.', pfx.size());
+  if (dot == std::string::npos) return nullptr;
+  const std::string bp = "blk." + weight_name.substr(pfx.size(), dot - pfx.size()) + ".";
+  const std::string suf = weight_name.substr(dot + 1);
+  if (suf == "attn.in_proj.weight" || suf == "attn.q_proj.weight") {
+    return idx.find(bp + "attn_q.weight");
+  }
+  if (suf == "attn.k_proj.weight") return idx.find(bp + "attn_k.weight");
+  if (suf == "attn.v_proj.weight") return idx.find(bp + "attn_v.weight");
+  return nullptr;
+}
+
+int gguf_dense_repack_bits(const StIndex& idx, const std::string& weight_name) {
+  int def_bits = 8;
+  if (const TensorInfo* ti = resolve_gguf_weight_info(idx, weight_name); ti && ti->is_gguf) {
+    const GgmlTypeInfo* info = ggml_type_info(static_cast<GgmlType>(ti->ggml_type));
+    if (!info || !info->quantized) {
+      def_bits = 0;  // keep unquantized F32/F16/BF16 as-is unless env forces repacking
+    } else {
+      def_bits = info->target_mlx_bits;
+    }
+  }
+  return gguf_env_bits("VEYSTRIX_GGUF_DENSE_BITS", def_bits);
+}
+
+int gguf_expert_repack_bits(const TensorInfo& ti) {
+  const GgmlTypeInfo* info = ggml_type_info(static_cast<GgmlType>(ti.ggml_type));
+  if (info && !info->quantized) {
+    const int bits = gguf_env_bits("VEYSTRIX_GGUF_EXPERT_BITS", 0);
+    return bits > 0 ? bits : 0;  // preserve unquantized BF16/F16/F32 unless env explicitly repacks
+  }
+  int def_bits = 4;
+  if (info) {
+    def_bits = info->target_mlx_bits;
+    // On <=24 GiB Macs, cap resident expert repacking at 4-bit unless explicitly overridden.
+    if (def_bits > 4 && membudget::physical_ram_bytes() <= (size_t{24} << 30)) def_bits = 4;
+  }
+  const int bits = gguf_env_bits("VEYSTRIX_GGUF_EXPERT_BITS", def_bits);
+  return bits > 0 ? bits : 4;
+}
+}  // namespace
+
 QuantSpec Loader::quant_for(const std::string& path) const {
   QuantSpec q;
   q.quantized = idx_.has(path + ".scales");
   const Json* quant = recipe_.find("quant");
-  if (!q.quantized) return q;
+  if (!q.quantized) {
+    if (idx_.is_gguf()) {
+      if (const TensorInfo* ti = idx_.find(path + ".weight"); ti && ti->is_gguf) {
+        if (ggml_type_info(static_cast<GgmlType>(ti->ggml_type)) != nullptr) {
+          q.quantized = true;
+          q.group_size = 64;
+          q.bits = gguf_expert_repack_bits(*ti);
+          q.mode = "gguf";
+          return q;
+        }
+      }
+    }
+    return q;
+  }
   if (!quant || quant->is_null())
     throw std::runtime_error("generic: " + path + " is quantized but the recipe has no quant block");
   auto apply = [&](const Json& j) {
@@ -880,6 +951,27 @@ mx::array Loader::tensor(const std::string& name) const { return idx_.load(name)
 
 QLinear Loader::linear(const std::string& path) const {
   QLinear L;
+  if (idx_.is_gguf() && !idx_.has(path + ".scales")) {
+    mx::array w = idx_.load(path + ".weight");
+    const int bits = gguf_dense_repack_bits(idx_, path + ".weight");
+    if (bits > 0 && w.ndim() == 2 && (w.shape(1) % 64) == 0 && w.shape(0) >= 64) {
+      auto qs = mx::quantize(w, /*group_size=*/64, bits, "affine");
+      L.w = qs[0];
+      L.scales = qs[1];
+      L.biases = qs[2];
+      L.q = QuantSpec{true, 64, bits, "affine"};
+      mx::eval(std::vector<mx::array>{*L.w, *L.scales, *L.biases});
+    } else {
+      L.w = (w.dtype() == mx::float32) ? mx::astype(w, mx::bfloat16) : std::move(w);
+      L.q.quantized = false;
+      mx::eval(*L.w);
+    }
+    if (idx_.has(path + ".bias")) {
+      L.bias = idx_.load(path + ".bias");
+      mx::eval(*L.bias);
+    }
+    return L;
+  }
   L.q = quant_for(path);
   L.w = idx_.load(path + ".weight");
   if (L.q.quantized) {
@@ -896,6 +988,23 @@ QLinear Loader::linear(const std::string& path) const {
 
 QEmbedding Loader::embedding(const std::string& path) const {
   QEmbedding E;
+  if (idx_.is_gguf() && !idx_.has(path + ".scales")) {
+    mx::array w = idx_.load(path + ".weight");
+    const int bits = gguf_dense_repack_bits(idx_, path + ".weight");
+    if (bits > 0 && w.ndim() == 2 && (w.shape(1) % 64) == 0 && w.shape(0) >= 64) {
+      auto qs = mx::quantize(w, /*group_size=*/64, bits, "affine");
+      E.w = qs[0];
+      E.scales = qs[1];
+      E.biases = qs[2];
+      E.q = QuantSpec{true, 64, bits, "affine"};
+      mx::eval(std::vector<mx::array>{*E.w, *E.scales, *E.biases});
+    } else {
+      E.w = (w.dtype() == mx::float32) ? mx::astype(w, mx::bfloat16) : std::move(w);
+      E.q.quantized = false;
+      mx::eval(*E.w);
+    }
+    return E;
+  }
   E.q = quant_for(path);
   E.w = idx_.load(path + ".weight");
   if (E.q.quantized) {
@@ -907,6 +1016,8 @@ QEmbedding Loader::embedding(const std::string& path) const {
 
 mx::array Loader::norm_weight(const std::string& path, bool shift) const {
   mx::array w = idx_.load(path + ".weight");
+  // GGUF stores 1-D norm weights in F32; match MLX BF16 weights so rms_norm stays in BF16.
+  if (idx_.is_gguf() && w.dtype() != mx::bfloat16) w = mx::astype(w, mx::bfloat16);
   // mlx_lm sanitize (qwen3_5): v + 1.0 for 1-D norm weights when shifting.
   if (shift && w.ndim() == 1) w = mx::add(w, weak(1.0, w.dtype()));
   return w;

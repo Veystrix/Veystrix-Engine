@@ -125,6 +125,10 @@ GenericModel::GenericModel(const std::string& model_dir, const std::string& reci
     loop_passes_ = static_cast<int>(lp->get_i64("passes", 3));
     loop_gate_rank_ = static_cast<int>(lp->get_i64("gate_rank", 64));
     loop_share_kv_ = lp->get_bool("share_kv", false);
+    if (loop_core_start_ < 0 || loop_core_start_ >= loop_core_end_ || loop_core_end_ > count || loop_passes_ < 1) {
+      throw std::runtime_error("generic: invalid loop range [" + std::to_string(loop_core_start_) + ", " +
+                               std::to_string(loop_core_end_) + ") for count=" + std::to_string(count));
+    }
     for (int l = 0; l < loop_core_start_; ++l) { visit_layer_.push_back(l); visit_pass_.push_back(0); }
     for (int p = 0; p < loop_passes_; ++p)
       for (int l = loop_core_start_; l < loop_core_end_; ++l) { visit_layer_.push_back(l); visit_pass_.push_back(p); }
@@ -164,7 +168,11 @@ GenericModel::GenericModel(const std::string& model_dir, const std::string& reci
   const size_t phys_ram = membudget::physical_ram_bytes();
   const bool tight_16g_load = phys_ram < (size_t{20} << 30);
   const bool live_load_guard = looped_ && !opt_.resident_experts && !explicit_res_core;
-  const size_t avail_floor = std::clamp(phys_ram / 10, (size_t{22} << 30) / 10, size_t{4} << 30);
+  const size_t avail_floor = std::clamp(phys_ram / 10, size_t{1536} << 20, size_t{4} << 30);
+  if (live_load_guard) {
+    rowfetch::evict_cached_files();
+    mx::clear_cache();
+  }
   const size_t load_swap_start = live_load_guard ? membudget::swap_used_bytes() : 0;
   bool load_pressure_stop = false;
 
@@ -320,6 +328,14 @@ GenericModel::GenericModel(const std::string& model_dir, const std::string& reci
   mx::eval(all);
   mx::clear_cache();
   if (opt_.enable_dspark && block_attn_res_) {
+    if (idx_->is_gguf()) {
+      if (const Json* mtp = recipe_.find("mtp"); mtp && mtp->is_object()) {
+        const std::string sidecar = mtp->get_str("weights_path", "");
+        if (!sidecar.empty() && !L.has("fuse_weight") && !L.has("mtp.fuse_weight")) {
+          idx_->attach_safetensors_file(sidecar);
+        }
+      }
+    }
     dspark_ = Inkling2DSpark::try_load(L, recipe_);
     if (dspark_) {
       dspark_->attach_lm_head([this](const mx::array& x) { return lm_head_raw(x); }, unpadded_vocab_);
@@ -592,20 +608,30 @@ VerifyResult GenericModel::prefill_stage_major(const std::vector<int32_t>& token
   size_t tid_cursor = 0;
 
   const bool tight_16g_pf = membudget::physical_ram_bytes() < (size_t{20} << 30);
+  static const bool gguf_prof = [] {
+    const char* e = std::getenv("VEYSTRIX_GGUF_PROF");
+    return e && std::strcmp(e, "1") == 0;
+  }();
+  const auto t_pf_start = std::chrono::steady_clock::now();
+  double t_load_res_ms = 0.0, t_moe_call_ms = 0.0, t_eval_ms = 0.0;
+  int n_temp_res = 0, n_res_visits = 0, n_stream_visits = 0;
   MlpStats ms;
   for (size_t v = 0; v < visit_layer_.size(); ++v) {
     if (cancel_check && cancel_check()) return VerifyResult{};
     const int l = visit_layer_[v];
     const int pass = visit_pass_[v];
     const bool is_core = (looped_ && l >= loop_core_start_ && l < loop_core_end_);
-    const bool allow_temp_res = !tight_16g_pf ||
-        (membudget::memory_pressure_level() < 2 &&
-         membudget::available_ram_bytes() >= (size_t{28} << 30) / 10);
+    const bool allow_temp_res = !tight_16g_pf;
     const bool need_temp_res = !is_core && !mlps_[l]->is_resident() && allow_temp_res;
 
     if (need_temp_res) {
+      auto tl0 = std::chrono::steady_clock::now();
       mlps_[l]->load_resident();
+      t_load_res_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
+      ++n_temp_res;
     }
+    if (mlps_[l]->is_resident()) ++n_res_visits;
+    else ++n_stream_visits;
 
     if (looped_ && l == loop_core_start_ && pass > 0) {
       const int base = prelude_banks->shape(0);
@@ -695,6 +721,7 @@ VerifyResult GenericModel::prefill_stage_major(const std::vector<int32_t>& token
     }
 
     mx::array mo = mx::array(0.0f);
+    auto tm0 = std::chrono::steady_clock::now();
     if (S <= 2048) {
       mo = mlps_[l]->forward({x_mlp}, ms)[0];
     } else {
@@ -708,6 +735,7 @@ VerifyResult GenericModel::prefill_stage_major(const std::vector<int32_t>& token
       }
       mo = mx::concatenate(mo_parts, 1);
     }
+    t_moe_call_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm0).count();
     if (mlp_sconv_[l]) {
       auto& pre_st = state[v].pre;
       std::optional<mx::array> st_m = pre_st.size() >= 2 ? std::optional<mx::array>(pre_st[1]) : std::nullopt;
@@ -729,7 +757,9 @@ VerifyResult GenericModel::prefill_stage_major(const std::vector<int32_t>& token
     for (auto& a : state[v].pre) ev.push_back(a);
     if (state[v].kv) state[v].kv->append_state_arrays(ev);
     if (!captured.empty()) ev.push_back(captured.back());
+    auto te0 = std::chrono::steady_clock::now();
     mx::eval(ev);
+    t_eval_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
 
     if (need_temp_res) {
       mlps_[l]->release_resident();
@@ -739,6 +769,16 @@ VerifyResult GenericModel::prefill_stage_major(const std::vector<int32_t>& token
     if (looped_ && l == loop_core_start_ - 1 && pass == 0) {
       prelude_banks = banks_norm;
     }
+  }
+
+  if (gguf_prof) {
+    const double total_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t_pf_start)
+                                .count();
+    std::fprintf(stderr,
+                 "[GGUF_PROF prefill S=%d] total=%.1fms load_res=%.1fms(n=%d) moe_call=%.1fms(read=%.1fms route=%.1fms) eval=%.1fms res_v=%d stream_v=%d bytes=%.2fGB\n",
+                 S, total_ms, t_load_res_ms, n_temp_res, t_moe_call_ms, ms.read_ms, ms.route_sync_ms,
+                 t_eval_ms, n_res_visits, n_stream_visits, static_cast<double>(ms.expert_bytes) / 1e9);
   }
 
   if (stats) {

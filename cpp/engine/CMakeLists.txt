@@ -243,8 +243,12 @@ target_include_directories(test_shared_expert_pool PRIVATE ${CMAKE_CURRENT_SOURC
 target_link_libraries(test_shared_expert_pool PRIVATE veystrix_engine)
 set_target_properties(test_shared_expert_pool PROPERTIES
   BUILD_RPATH "${MLX_ROOT}/lib" INSTALL_RPATH "${MLX_ROOT}/lib")
-add_test(NAME shared_expert_pool COMMAND test_shared_expert_pool
-         "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors_shared_expert_pool")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors_shared_expert_pool/records.bin")
+  add_test(NAME shared_expert_pool COMMAND test_shared_expert_pool
+           "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors_shared_expert_pool")
+else()
+  add_test(NAME shared_expert_pool COMMAND test_shared_expert_pool)
+endif()
 
 # Multi-session Phase 1 runtime: CPU-only fixtures, no MLX / checkpoint / SSD.
 # Compiled from the three new .cpp files directly so the test needs no engine
@@ -322,32 +326,46 @@ add_test(NAME memory_budget COMMAND test_memory_budget)
 add_executable(test_dense_manifest tests/test_dense_manifest.cpp)
 target_include_directories(test_dense_manifest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME dense_manifest COMMAND test_dense_manifest)
-add_test(NAME ple COMMAND test_ple ${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors_ple)
-add_test(NAME rope_fused_mrope COMMAND test_rope_fused_mrope
-         ${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors_rope_mrope)
-add_test(NAME prefill_modes COMMAND test_prefill_modes
-         ${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors_prefill_modes)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors_ple/meta.json")
+  add_test(NAME ple COMMAND test_ple ${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors_ple)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors_rope_mrope/cases.json")
+  add_test(NAME rope_fused_mrope COMMAND test_rope_fused_mrope
+           ${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors_rope_mrope)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors_prefill_modes/w_qkv.npy")
+  add_test(NAME prefill_modes COMMAND test_prefill_modes
+           ${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors_prefill_modes)
+endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors_quant_linear/meta.json")
   add_test(NAME linear_quantized COMMAND test_linear_quantized
            "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors_quant_linear")
 endif()
 add_test(NAME engine_smoke COMMAND test_engine_smoke)
-add_test(NAME engine_parity COMMAND test_engine_parity
-         "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/cases.json")
+  add_test(NAME engine_parity COMMAND test_engine_parity
+           "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors")
+endif()
 add_executable(test_nemo_snapshot tests/test_nemo_snapshot.cpp)
 target_link_libraries(test_nemo_snapshot PRIVATE veystrix_engine mlx)
 add_test(NAME nemo_snapshot COMMAND test_nemo_snapshot
          "${CMAKE_CURRENT_SOURCE_DIR}/../cpp/engine/build/nemo-snapshot-test")
-add_test(NAME engine_relu2 COMMAND test_relu2_parity
-         "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/case3_nemotron_relu2")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/case3_nemotron_relu2/x.npy")
+  add_test(NAME engine_relu2 COMMAND test_relu2_parity
+           "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/case3_nemotron_relu2")
+endif()
 # P5b: sorted relu2 MoE for S>1 chunks (real mlx_lm SwitchMLP sorted branch).
 add_executable(test_relu2_sorted tests/test_relu2_sorted.cpp)
 target_link_libraries(test_relu2_sorted PRIVATE veystrix_engine mlx)
-add_test(NAME relu2_sorted COMMAND test_relu2_sorted
-         "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors_relu2_sorted")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors_relu2_sorted/t16/up_w.npy")
+  add_test(NAME relu2_sorted COMMAND test_relu2_sorted
+           "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors_relu2_sorted")
+endif()
 # GDN delta-rule kernel vs the exact Python gated_delta_kernel (bit-for-bit).
-add_test(NAME gdn_delta COMMAND test_gdn_delta
-         "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/cases.json")
+  add_test(NAME gdn_delta COMMAND test_gdn_delta
+           "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors")
+endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/conv/meta.json")
   add_test(NAME gdn_conv COMMAND test_conv
            "${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/conv")
@@ -483,8 +501,8 @@ endif()
 # Kept in its own library and its own block at the end of this file so merges
 # with the hand-written runtimes stay clean.
 add_library(veystrix_generic STATIC
-  src/generic/json_lite.cpp src/generic/st_index.cpp src/generic/kv_store.cpp
-  src/generic/kv_snapshot_store.cpp
+  src/generic/json_lite.cpp src/generic/gguf_dequant.cpp src/generic/st_index.cpp
+  src/generic/kv_store.cpp src/generic/kv_snapshot_store.cpp
   src/generic/expert_stream.cpp src/generic/blocks.cpp src/generic/blocks_qwen4.cpp
   src/generic/blocks_inkling.cpp src/generic/inkling_dspark.cpp
   src/generic/generic_model.cpp src/generic/generic_engine_runtime.cpp)
@@ -508,3 +526,8 @@ add_executable(test_kv_snapshot_store tests/test_kv_snapshot_store.cpp)
 target_link_libraries(test_kv_snapshot_store PRIVATE veystrix_generic)
 set_target_properties(test_kv_snapshot_store PROPERTIES BUILD_RPATH "${MLX_ROOT}/lib")
 add_test(NAME kv_snapshot_store COMMAND test_kv_snapshot_store)
+
+# CPU-only GGUF parser + GGML block dequantizer test (no MLX needed).
+add_executable(test_gguf_dequant tests/test_gguf_dequant.cpp src/generic/gguf_dequant.cpp)
+target_include_directories(test_gguf_dequant PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_test(NAME gguf_dequant COMMAND test_gguf_dequant)

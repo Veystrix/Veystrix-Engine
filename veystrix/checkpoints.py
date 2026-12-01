@@ -16,19 +16,31 @@ TOKENIZER_IDENTITY_FILES = (*_TOKENIZER_FILES, "special_tokens_map.json", "added
 
 def tokenizer_fingerprint(path: Path) -> str | None:
     """Shared checkpoint identity for caches that depend on token IDs."""
+    path = Path(path)
     digest = hashlib.sha256(b"veystrix-tokenizer-v1")
     found = False
-    for name in TOKENIZER_IDENTITY_FILES:
-        file = path / name
-        if not file.is_file():
-            continue
-        digest.update(name.encode())
-        digest.update(str(file.stat().st_size).encode())
-        with file.open("rb") as handle:
-            for block in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(block)
-        found = True
-    return digest.hexdigest() if found else None
+    if path.is_dir():
+        for name in TOKENIZER_IDENTITY_FILES:
+            file = path / name
+            if not file.is_file():
+                continue
+            digest.update(name.encode())
+            digest.update(str(file.stat().st_size).encode())
+            with file.open("rb") as handle:
+                for block in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(block)
+            found = True
+    if found:
+        return digest.hexdigest()
+    from veystrix.gguf import GgufError, gguf_fingerprint, is_gguf_checkpoint
+    if is_gguf_checkpoint(path):
+        try:
+            return hashlib.sha256(
+                b"veystrix-gguf-tokenizer-v1" + gguf_fingerprint(path).encode("utf-8")
+            ).hexdigest()
+        except GgufError:
+            return None
+    return None
 
 
 def _sane_shard_name(value) -> bool:
@@ -92,7 +104,38 @@ def _declared_types(config: dict) -> set[str]:
 
 def generic_problems(path: Path, identity: model_identity.ModelIdentity) -> list[str]:
     """Why `path` is not a usable checkpoint for `identity`; empty when valid."""
+    from veystrix.gguf import (
+        GgufError,
+        gguf_has_embedded_tokenizer,
+        is_gguf_checkpoint,
+        missing_gguf_shards,
+        read_gguf_config,
+    )
+
     path = Path(path)
+    if is_gguf_checkpoint(path):
+        missing = missing_gguf_shards(path)
+        if missing:
+            return missing
+        try:
+            config = read_gguf_config(path)
+        except GgufError as exc:
+            return [f"gguf: {exc}"]
+        if identity.model_types and not (identity.model_types & _declared_types(config)):
+            expected = "|".join(sorted(identity.model_types))
+            return [f"model_type does not match {expected} ({sorted(_declared_types(config))})"]
+        unsupported = (config.get("quantization") or {}).get("unsupported_types") or []
+        if unsupported:
+            return [f"unsupported GGML quantization types: {', '.join(unsupported)}"]
+        if not gguf_has_embedded_tokenizer(path):
+            return ["tokenizer (embedded GGUF tokenizer or tokenizer.json)"]
+        try:
+            from veystrix.recipe import emit_recipe
+            emit_recipe(path)
+        except Exception as exc:
+            return [f"recipe: {exc}"]
+        return []
+
     config = _json(path / "config.json")
     if not config:
         return ["config.json"]
@@ -115,10 +158,14 @@ def generic_problems(path: Path, identity: model_identity.ModelIdentity) -> list
 
 
 def generic_compatible(path: Path, identity: model_identity.ModelIdentity) -> bool:
-    return path.is_dir() and not generic_problems(path, identity)
+    from veystrix.gguf import is_gguf_checkpoint
+    p = Path(path)
+    return (p.is_dir() or is_gguf_checkpoint(p)) and not generic_problems(p, identity)
 
 
 def installed_for_family(family: str, root: Path | None = None) -> list[Path]:
+    from veystrix.gguf import GgufError, _SPLIT_SHARD_RE, is_gguf_checkpoint, read_gguf_config
+
     identity = model_identity.IDENTITIES.get(family)
     if identity is None:
         return []
@@ -126,9 +173,25 @@ def installed_for_family(family: str, root: Path | None = None) -> list[Path]:
     children = root.iterdir() if root.is_dir() else ()
     found = []
     for path in sorted(children):
-        if not path.is_dir():
+        if path.is_dir():
+            if is_gguf_checkpoint(path):
+                try:
+                    config = read_gguf_config(path)
+                except GgufError:
+                    continue
+            else:
+                config = _json(path / "config.json")
+        elif is_gguf_checkpoint(path):
+            # For top-level split shards, only list shard 00001 so the set appears once.
+            match = _SPLIT_SHARD_RE.match(path.name)
+            if match and int(match.group("index")) != 1:
+                continue
+            try:
+                config = read_gguf_config(path)
+            except GgufError:
+                continue
+        else:
             continue
-        config = _json(path / "config.json")
         if identity.model_types & _declared_types(config) and generic_compatible(path, identity):
             found.append(path)
     return found
@@ -187,11 +250,3 @@ def installed_inkling2_mini(root: Path | None = None) -> list[Path]:
 
 def resolve_inkling2_mini(requested: str | os.PathLike[str] | None = None) -> Path:
     return resolve_for_family("inkling2-mini", requested)
-
-
-def resolve_flashnext(requested: str | os.PathLike[str] | None = None) -> Path:
-    return resolve_for_family("flashnext", requested)
-
-
-def resolve_nemotron35(requested: str | os.PathLike[str] | None = None) -> Path:
-    return resolve_for_family("nemotron35-lightning", requested)

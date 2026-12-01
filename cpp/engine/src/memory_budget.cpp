@@ -134,10 +134,12 @@ InklingResidencyPlan plan_inkling_residency(size_t phys_bytes, size_t avail_byte
     return plan;
   }
 
+  // Only tax stale macOS swap when VM pressure is elevated (>=2) or swap > 4 GiB,
+  // so idle encrypted swap on a healthy 16 GB Mac does not collapse core residency to 0..2 layers.
   const size_t swap_tax =
-      swap_bytes > 2 * kGiB
+      (pressure >= 2 && swap_bytes > 2 * kGiB)
           ? std::min<size_t>(swap_bytes - 2 * kGiB, 2 * kGiB)
-          : 0;
+          : (swap_bytes > 4 * kGiB ? std::min<size_t>(swap_bytes - 4 * kGiB, 2 * kGiB) : 0);
   const size_t effective_avail = avail_bytes > swap_tax ? (avail_bytes - swap_tax) : 0;
 
   // 32 / 48 / 64 / 96 / 128+ GB Macs: full 24-layer residency (15.10 GiB) whenever RAM allows.
@@ -178,11 +180,11 @@ InklingResidencyPlan plan_inkling_residency(size_t phys_bytes, size_t avail_byte
     return plan;
   }
 
-  // 16 GB Macs: keep ~2.0 GiB OS/KV/prefill headroom and cap core residency at 9 layers
-  // (~7.1 GiB total resident) so 2k+ prefill scratch + KV stays below the macOS paging cliff.
+  // 16 GB Macs: keep ~2.0 GiB OS/KV/prefill headroom and cap core residency at 10 layers
+  // (~7.3 GiB total resident for oQ4) so 2k+ prefill scratch + KV stays below the macOS paging cliff.
   const size_t base = 2 * kGiB;
   const int fit = effective_avail > base ? static_cast<int>((effective_avail - base) / kPerLayer) : 0;
-  plan.core = std::clamp(fit, 0, 9);
+  plan.core = std::clamp(fit, 0, 10);
   plan.extra = 0;
   return plan;
 }

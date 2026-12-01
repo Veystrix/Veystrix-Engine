@@ -879,18 +879,19 @@ class Inkling2SigmoidMoe final : public Mlp {
       sf = std::move(specf_);
       specf_.reset();
     }
-    if (sf && !(small_batch && !pipe_on)) sf.reset();
-
     const bool streamed_gguf = table_->is_gguf() && !table_->resident();
+    const bool streamed_gguf_cpu = streamed_gguf && !table_->supports_metal_repack();
+    if (sf && (streamed_gguf_cpu || !(small_batch && !pipe_on))) sf.reset();
     if (decode1 && pipe_on && !table_->resident()) {
       std::vector<mx::array> out{pipelined(xs[0], to_eval[0], scores[0], stats)};
       if (spec && spec_top_n > 0) prefetch_guess(*guess_ix, *guess_sc, spec_top_n);
       return out;
     }
 
-    const bool gate = small_batch && !table_->resident() && !streamed_gguf && gpu_gate::enabled();
+    const bool gate = small_batch && !table_->resident() && !streamed_gguf_cpu && gpu_gate::enabled();
     std::shared_ptr<rowfetch::Fetch> gate_fetch, sf_fetch;
     std::function<void()> gate_after;
+    std::vector<mx::array> raw_keep;
     ExpertSet set;
     if (table_->resident()) {
       set = table_->fetch({});
@@ -935,6 +936,10 @@ class Inkling2SigmoidMoe final : public Mlp {
                                                          read_lanes());
         }
         set = std::move(sf->set);
+        if (set.gguf_raw) {
+          raw_keep = set.w;
+          table_->dequantize_gguf_set(set, G + static_cast<int>(missing.size()));
+        }
         set.remap = mx::array(remap.data(), mx::Shape{experts_}, mx::uint32);
         set.bytes = static_cast<int64_t>(missing.size()) * table_->bytes_per_expert();
         stats.expert_bytes += set.bytes;
@@ -985,6 +990,10 @@ class Inkling2SigmoidMoe final : public Mlp {
       set = table_->plan(wanted, rows, /*decode=*/true);
       gate_fetch = std::make_shared<rowfetch::Fetch>(std::move(rows), static_cast<int>(wanted.size()),
                                                      read_lanes());
+      if (set.gguf_raw) {
+        raw_keep = set.w;
+        table_->dequantize_gguf_set(set);
+      }
       stats.expert_bytes += set.bytes;
       stats.distinct_experts += static_cast<int>(wanted.size());
       pf.add_read(0.0, static_cast<uint64_t>(set.bytes));
@@ -1036,7 +1045,7 @@ class Inkling2SigmoidMoe final : public Mlp {
         const bool overlap_slices =
             slices.size() > 1 && rows_enabled() &&
             membudget::memory_pressure_level() < 4 &&
-            membudget::available_ram_bytes() >= (size_t{22} << 30) / 10;
+            membudget::available_ram_bytes() >= (size_t{15} << 30) / 10;
         struct AsyncSlice {
           ExpertSet set;
           std::unique_ptr<rowfetch::Fetch> fetch;
@@ -1138,12 +1147,16 @@ class Inkling2SigmoidMoe final : public Mlp {
                 return mx::gather_mm(in, mx::swapaxes(sset.w[p], -1, -2), std::nullopt, sidx,
                                      /*sorted_indices=*/true);
               }
+              const bool has_b = sset.affine_override ? (static_cast<size_t>(p) < sset.b.size())
+                                                      : (P[p].has_b && static_cast<size_t>(p) < sset.b.size());
               std::optional<mx::array> bias_opt =
-                  (P[p].has_b && static_cast<size_t>(p) < sset.b.size())
-                      ? std::optional<mx::array>(sset.b[p])
-                      : std::nullopt;
+                  has_b ? std::optional<mx::array>(sset.b[p]) : std::nullopt;
+              const int gs = sset.affine_override ? sset.q_gs[p] : P[p].group_size;
+              const int bits = sset.affine_override ? sset.q_bits[p] : P[p].bits;
+              static const std::string kAffine = "affine";
+              const std::string& mode = sset.affine_override ? kAffine : P[p].mode;
               return mx::gather_qmm(in, sset.w[p], sset.s[p], bias_opt, std::nullopt, sidx, true,
-                                    P[p].group_size, P[p].bits, P[p].mode, /*sorted_indices=*/true);
+                                    gs, bits, mode, /*sorted_indices=*/true);
             };
             mx::array w13_out = proj_raw(x_sel, 0);
             std::optional<mx::array> gs0;
@@ -1168,7 +1181,7 @@ class Inkling2SigmoidMoe final : public Mlp {
         return outs;
       }
       auto t0 = std::chrono::steady_clock::now();
-      set = table_->fetch(wanted, decode1);
+      set = table_->fetch(wanted, small_batch);
       const double ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - t0)
                             .count();
@@ -1202,12 +1215,16 @@ class Inkling2SigmoidMoe final : public Mlp {
         if (set.s.empty()) {
           return mx::gather_mm(in, mx::swapaxes(set.w[p], -1, -2), std::nullopt, sidx, do_sort);
         }
+        const bool has_b = set.affine_override ? (static_cast<size_t>(p) < set.b.size())
+                                               : (P[p].has_b && static_cast<size_t>(p) < set.b.size());
         std::optional<mx::array> bias_opt =
-            (P[p].has_b && static_cast<size_t>(p) < set.b.size())
-                ? std::optional<mx::array>(set.b[p])
-                : std::nullopt;
+            has_b ? std::optional<mx::array>(set.b[p]) : std::nullopt;
+        const int gs = set.affine_override ? set.q_gs[p] : P[p].group_size;
+        const int bits = set.affine_override ? set.q_bits[p] : P[p].bits;
+        static const std::string kAffine = "affine";
+        const std::string& mode = set.affine_override ? kAffine : P[p].mode;
         return mx::gather_qmm(in, set.w[p], set.s[p], bias_opt, std::nullopt, sidx, true,
-                              P[p].group_size, P[p].bits, P[p].mode, do_sort);
+                              gs, bits, mode, do_sort);
       };
       mx::array w13_out = proj_raw(x, 0);
       std::optional<mx::array> gs0;
@@ -1275,7 +1292,8 @@ class Inkling2SigmoidMoe final : public Mlp {
         j->after = std::move(gate_after);
         j->f1 = sf_fetch;
         j->f2 = gate_fetch;
-        for (const auto* v2 : {&set.w, &set.s, &set.b}) j->keep.insert(j->keep.end(), v2->begin(), v2->end());
+        for (const auto* v2 : {&set.w, &set.s, &set.b, &raw_keep})
+          j->keep.insert(j->keep.end(), v2->begin(), v2->end());
         auto finish = [j](bool ok) {
           if (!ok) j->ok.store(false, std::memory_order_relaxed);
           if (j->left.fetch_sub(1, std::memory_order_acq_rel) == 1) {

@@ -33,9 +33,9 @@ Veystrix v0.1.0 ships with support for **Inkling 2 Mini** (`inkling2-mini`) on t
   ```sh
   veystrix models pull inkling2-mini
   ```
-- Or download a GGUF checkpoint (e.g., `AtomicChat/Inkling-2-Mini-Uncensored-GGUF`, supporting `--quant Q4_K`, `IQ3_S`, `IQ2_M`):
+- Or download a GGUF checkpoint (`nokeepai/Inkling-2-Mini-Unbound-GGUF` or `AtomicChat/Inkling-2-Mini-Uncensored-GGUF`, supporting `--quant Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ3_M`, `IQ2_M`, `BF16`, `Q4_K`):
   ```sh
-  veystrix models pull inkling2-mini-uncensored-gguf --quant Q4_K
+  veystrix models pull inkling2-mini-unbound --quant Q4_K_M
   ```
 - Or register an existing local checkpoint folder or `.gguf` file without downloading:
   ```sh

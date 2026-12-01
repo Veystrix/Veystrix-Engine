@@ -231,6 +231,7 @@ void StIndex::register_inkling2_gguf_aliases() {
   add_alias("model.norm.weight", "output_norm.weight");
   add_alias("model.final_input.query", "output_res_query.weight");
   add_alias("lm_head.weight", "output.weight");
+  add_alias("model.lm_head.weight", "output.weight");
 
   // Discover all block indices present in blk.{L}.*
   int max_layer = -1;

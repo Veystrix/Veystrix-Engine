@@ -505,7 +505,7 @@ vx_engine* vx_engine_open(const char* model_dir, const char* profile_json) {
                 "resident", "max_sessions",
                 // generic (recipe-driven) runtime keys
                 "recipe", "kv_window", "kv_prefix", "kv_hist_k_bits",
-                "kv_hist_v_bits", "prefill_chunk"
+                "kv_hist_v_bits", "prefill_chunk", "dspark", "dspark_draft"
             };
             for (const std::string& key : json_top_keys(prof)) {
                 bool found = false;

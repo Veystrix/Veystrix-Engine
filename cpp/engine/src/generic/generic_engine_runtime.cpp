@@ -342,7 +342,7 @@ struct GenericEngineRuntime::Impl {
     const int default_chunk = 2048;
     prefill_chunk = static_cast<int>(prof.get_i64("prefill_chunk", env_int("VEYSTRIX_GENERIC_PREFILL_CHUNK", default_chunk)));
     if (prefill_chunk < 1) throw std::runtime_error("generic runtime: prefill_chunk must be >= 1");
-    digests = !cppprof::profiler().no_digest;
+    digests = prof.find("digests") ? prof.get_bool("digests", true) : !cppprof::profiler().no_digest;
     model = std::make_unique<GenericModel>(dir, recipe_json.dump(), opt);
     if (!explicit_draft && model->resident_experts()) dspark_draft = 7;
     model_dir = dir;

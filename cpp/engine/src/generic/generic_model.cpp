@@ -125,6 +125,10 @@ GenericModel::GenericModel(const std::string& model_dir, const std::string& reci
     loop_passes_ = static_cast<int>(lp->get_i64("passes", 3));
     loop_gate_rank_ = static_cast<int>(lp->get_i64("gate_rank", 64));
     loop_share_kv_ = lp->get_bool("share_kv", false);
+    if (loop_core_start_ < 0 || loop_core_start_ >= loop_core_end_ || loop_core_end_ > count || loop_passes_ < 1) {
+      throw std::runtime_error("generic: invalid loop range [" + std::to_string(loop_core_start_) + ", " +
+                               std::to_string(loop_core_end_) + ") for count=" + std::to_string(count));
+    }
     for (int l = 0; l < loop_core_start_; ++l) { visit_layer_.push_back(l); visit_pass_.push_back(0); }
     for (int p = 0; p < loop_passes_; ++p)
       for (int l = loop_core_start_; l < loop_core_end_; ++l) { visit_layer_.push_back(l); visit_pass_.push_back(p); }

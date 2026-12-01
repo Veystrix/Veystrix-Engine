@@ -18,43 +18,50 @@ source "$HERE/runtime.pin"
 [[ "$(uname -m)" == "arm64" ]] || { echo "ERROR: Apple silicon build host required" >&2; exit 1; }
 rm -rf "$OUT"; mkdir -p "$OUT/lib" "$OUT/licenses"
 
-echo "==> Python runtime $PBS_FILE"
-CACHE="${VEYSTRIX_DOWNLOAD_CACHE:-$ROOT/dist/downloads}"; mkdir -p "$CACHE"
-if [[ ! -f "$CACHE/$PBS_FILE" ]]; then
-  curl -fsSL -o "$CACHE/$PBS_FILE" "https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_TAG/${PBS_FILE//+/%2B}"
-fi
-echo "$PBS_SHA256  $CACHE/$PBS_FILE" | shasum -a 256 -c - || { echo "ERROR: runtime checksum mismatch" >&2; rm -f "$CACHE/$PBS_FILE"; exit 1; }
-tar -xzf "$CACHE/$PBS_FILE" -C "$WORK" && mv "$WORK/python" "$OUT/python"
-PY="$OUT/python/bin/python3"
+if [[ -n "${VEYSTRIX_REUSE_PYTHON:-}" && -d "${VEYSTRIX_REUSE_PYTHON}" ]]; then
+  echo "==> Reusing prebuilt pinned Python runtime from $VEYSTRIX_REUSE_PYTHON"
+  ditto "$VEYSTRIX_REUSE_PYTHON" "$OUT/python"
+  PY="$OUT/python/bin/python3"
+  SP="$OUT/python/lib/python3.12/site-packages"
+else
+  echo "==> Python runtime $PBS_FILE"
+  CACHE="${VEYSTRIX_DOWNLOAD_CACHE:-$ROOT/dist/downloads}"; mkdir -p "$CACHE"
+  if [[ ! -f "$CACHE/$PBS_FILE" ]]; then
+    curl -fsSL -o "$CACHE/$PBS_FILE" "https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_TAG/${PBS_FILE//+/%2B}"
+  fi
+  echo "$PBS_SHA256  $CACHE/$PBS_FILE" | shasum -a 256 -c - || { echo "ERROR: runtime checksum mismatch" >&2; rm -f "$CACHE/$PBS_FILE"; exit 1; }
+  tar -xzf "$CACHE/$PBS_FILE" -C "$WORK" && mv "$WORK/python" "$OUT/python"
+  PY="$OUT/python/bin/python3"
 
-echo "==> Pinned dependencies (opencv excluded)"
-"$PY" - "$ROOT/pyproject.toml" > "$WORK/requirements.txt" <<'PYEOF'
+  echo "==> Pinned dependencies (opencv excluded)"
+  "$PY" - "$ROOT/pyproject.toml" > "$WORK/requirements.txt" <<'PYEOF'
 import sys, tomllib
 deps = tomllib.load(open(sys.argv[1], "rb"))["project"]["dependencies"]
 bad = [d for d in deps if "==" not in d]
 if bad: sys.exit(f"unpinned dependency in pyproject.toml: {bad}")
 print("\n".join(d for d in deps if not d.lower().startswith(("opencv", "cv2"))))
 PYEOF
-"$PY" -m pip install --no-cache-dir --disable-pip-version-check --only-binary=:all: -r "$WORK/requirements.txt"
-# opencv arrives transitively (mlx-vlm). Its wheels carry an LGPL FFmpeg build, so it is removed from the bundle and
-# the smoke test asserts it is gone. Features that need it (video input) are unavailable in the packaged app.
-"$PY" -m pip uninstall -y opencv-python opencv-python-headless opencv-contrib-python >/dev/null 2>&1 || true
-SP="$OUT/python/lib/python3.12/site-packages"
-rm -rf "$SP/cv2"
-# Text-only engine: mlx-vlm pulls in an audio stack (mlx-audio -> scipy, sounddevice, miniaudio)
-# that no shipped runtime module imports. Drop it here; when adding a model that needs audio or
-# SciPy, add its package back to this list and to smoke_import.py's import closure.
-"$PY" -m pip uninstall -y scipy mlx-audio sounddevice miniaudio >/dev/null 2>&1 || true
-rm -rf "$SP"/{scipy,mlx_audio,_sounddevice.py,_sounddevice_data,miniaudio.py,_miniaudio.abi3.so} \
-       "$SP"/{scipy-*,mlx_audio-*,sounddevice-*,miniaudio-*}.dist-info 2>/dev/null || true
-# C/Python headers and cmake files are build-time only; the compiled extensions link the dylibs.
-rm -rf "$SP/mlx/include" "$SP/mlx/lib/cmake"
-# Bytecode caches are only regenerated when PYTHONDONTWRITEBYTECODE is unset. LaunchPlan and the
-# smoke test both set it, so the caches shipped by pip are dead weight in the bundle.
-find "$SP" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
-# The engine never opens a window: drop Tcl/Tk, IDLE and the stdlib test suite (smaller bundle, fewer files to sign).
-rm -rf "$OUT"/python/lib/python3.12/{test,idlelib,tkinter,turtledemo,turtle.py} "$OUT"/python/lib/python3.12/lib-dynload/_tkinter*.so \
-       "$OUT"/python/lib/{tcl*,tk*,itcl*,thread*,Tix*,sqlite3*} "$OUT"/python/bin/{idle*,2to3*,pydoc*} 2>/dev/null || true
+  "$PY" -m pip install --no-cache-dir --disable-pip-version-check --only-binary=:all: -r "$WORK/requirements.txt"
+  # opencv arrives transitively (mlx-vlm). Its wheels carry an LGPL FFmpeg build, so it is removed from the bundle and
+  # the smoke test asserts it is gone. Features that need it (video input) are unavailable in the packaged app.
+  "$PY" -m pip uninstall -y opencv-python opencv-python-headless opencv-contrib-python >/dev/null 2>&1 || true
+  SP="$OUT/python/lib/python3.12/site-packages"
+  rm -rf "$SP/cv2"
+  # Text-only engine: mlx-vlm pulls in an audio stack (mlx-audio -> scipy, sounddevice, miniaudio)
+  # that no shipped runtime module imports. Drop it here; when adding a model that needs audio or
+  # SciPy, add its package back to this list and to smoke_import.py's import closure.
+  "$PY" -m pip uninstall -y scipy mlx-audio sounddevice miniaudio >/dev/null 2>&1 || true
+  rm -rf "$SP"/{scipy,mlx_audio,_sounddevice.py,_sounddevice_data,miniaudio.py,_miniaudio.abi3.so} \
+         "$SP"/{scipy-*,mlx_audio-*,sounddevice-*,miniaudio-*}.dist-info 2>/dev/null || true
+  # C/Python headers and cmake files are build-time only; the compiled extensions link the dylibs.
+  rm -rf "$SP/mlx/include" "$SP/mlx/lib/cmake"
+  # Bytecode caches are only regenerated when PYTHONDONTWRITEBYTECODE is unset. LaunchPlan and the
+  # smoke test both set it, so the caches shipped by pip are dead weight in the bundle.
+  find "$SP" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
+  # The engine never opens a window: drop Tcl/Tk, IDLE and the stdlib test suite (smaller bundle, fewer files to sign).
+  rm -rf "$OUT"/python/lib/python3.12/{test,idlelib,tkinter,turtledemo,turtle.py} "$OUT"/python/lib/python3.12/lib-dynload/_tkinter*.so \
+         "$OUT"/python/lib/{tcl*,tk*,itcl*,thread*,Tix*,sqlite3*} "$OUT"/python/bin/{idle*,2to3*,pydoc*} 2>/dev/null || true
+fi
 
 echo "==> Engine sources -> compiled lib"
 for pkg in veystrix; do

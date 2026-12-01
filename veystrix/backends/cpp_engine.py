@@ -115,8 +115,13 @@ def translate_env() -> None:
 
 
 def _is_nemotron(model_dir) -> bool:
+    if not model_dir:
+        return False
+    p = Path(model_dir)
+    if not p.is_dir():
+        return False
     try:
-        config = json.loads((Path(model_dir) / "config.json").read_text())
+        config = json.loads((p / "config.json").read_text())
     except (OSError, ValueError, TypeError):
         return False
     return str(config.get("model_type", "")).lower() == "nemotron_h"
@@ -673,9 +678,11 @@ def _default_tokenizer(model_dir: str | None):
     if not model_dir:
         raise CppEngineError("a model_dir is required for the C++ engine")
     from transformers import AutoTokenizer
+    from veystrix.gguf import ensure_gguf_tokenizer, is_gguf_checkpoint
 
+    source = str(ensure_gguf_tokenizer(model_dir)) if is_gguf_checkpoint(model_dir) else model_dir
     # Same tokenizer construction as FlashNextBackend; parity depends on it.
-    return AutoTokenizer.from_pretrained(model_dir)
+    return AutoTokenizer.from_pretrained(source)
 
 
 class CppEngineBackend(Conversation):

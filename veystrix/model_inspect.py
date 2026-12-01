@@ -52,6 +52,7 @@ PRIMITIVES = {
     "mla-attention": (True, False, "multi-head latent attention (DeepSeek style): not ported"),
     "sigmoid-router-bias": (True, False, "DeepSeek-style sigmoid router with correction bias: not ported"),
     "dense-swiglu-mlp": (True, True, "non-MoE gated MLP layer: generic mlp.swiglu"),
+    "gguf-quant": (False, True, "GGUF quantized weights (dequantized/repacked in C++ generic runtime)"),
 }
 
 
@@ -123,7 +124,12 @@ def _needs(config: dict, text: dict) -> tuple[list[str], list[str]]:
     quant = config.get("quantization") or config.get("quantization_config") or {}
     bits, group = quant.get("bits"), quant.get("group_size")
     mode = str(quant.get("mode") or ("affine" if bits else "")).lower()
-    if mode in ("mxfp4", "nvfp4", "mxfp8"):
+    if mode == "gguf" or quant.get("format") == "gguf":
+        needs.append("gguf-quant")
+        unsupported = quant.get("unsupported_types") or []
+        if unsupported:
+            notes.append(f"GGUF contains unsupported GGML types: {', '.join(unsupported)}")
+    elif mode in ("mxfp4", "nvfp4", "mxfp8"):
         needs.append("mxfp4-nvfp4")
     elif bits == 4 and group == 32:
         needs.append("affine-q4-g32")
@@ -181,11 +187,19 @@ def fit_table(memory: ModelMemory | None, kv_bytes: int, sizes=(16, 24, 32, 48, 
 
 
 def inspect(path: str | Path) -> Inspection:
+    from veystrix.gguf import GgufError, is_gguf_checkpoint, read_gguf_config
+
     root = Path(path).expanduser()
-    try:
-        config = json.loads((root / "config.json").read_text())
-    except (OSError, ValueError) as exc:
-        raise SystemExit(f"veystrix: cannot read {root / 'config.json'}: {exc}") from exc
+    if is_gguf_checkpoint(root):
+        try:
+            config = read_gguf_config(root)
+        except GgufError as exc:
+            raise SystemExit(f"veystrix: cannot read GGUF checkpoint {root}: {exc}") from exc
+    else:
+        try:
+            config = json.loads((root / "config.json").read_text())
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"veystrix: cannot read {root / 'config.json'}: {exc}") from exc
     text = _text_config(config)
     model_type = str(config.get("model_type") or text.get("model_type") or "unknown")
     known = KNOWN_FAMILIES.get(model_type) or KNOWN_FAMILIES.get(str(text.get("model_type")))
@@ -213,7 +227,7 @@ def inspect(path: str | Path) -> Inspection:
             result.notes.append("checkpoint is larger than any single Mac's RAM: it can only run by "
                                 "streaming experts from SSD; needs a fast internal disk.")
     else:
-        result.notes.append("no safetensors found: memory fit unavailable")
+        result.notes.append("no safetensors or GGUF shards found: memory fit unavailable")
     result.generic = generic_report(root)
     if known is None and not missing_cpp:
         result.notes.append("every needed primitive exists, but the model has no validated adapter yet: "

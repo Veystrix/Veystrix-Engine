@@ -102,9 +102,10 @@ def resolve_model_and_checkpoint(
     model = normalized
 
     if checkpoint:
+        from veystrix.gguf import is_gguf_checkpoint
         ckpt_path = Path(checkpoint).expanduser()
-        if not ckpt_path.is_dir():
-            raise SystemExit(f"veystrix: checkpoint directory does not exist: {checkpoint}")
+        if not ckpt_path.is_dir() and not is_gguf_checkpoint(ckpt_path):
+            raise SystemExit(f"veystrix: checkpoint directory or GGUF file does not exist: {checkpoint}")
         return model, str(ckpt_path.resolve())
 
     try:

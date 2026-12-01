@@ -396,6 +396,17 @@ def slash(command: str, *, home: Path, port: int) -> list[str]:
         config.values["kv"] = target
         config.save()
         return [f"  ◆ Veystrix · KV policy saved: {target} (restart the endpoint to apply: /stop then /start)"]
+    if name in ("/dspark", "dspark"):
+        from veystrix.tool.config import DSPARK_MODES
+        target = rest.strip().lower()
+        if not target:
+            return [f"  ◆ Veystrix · DSpark drafter {config.get('dspark')} (modes: {', '.join(DSPARK_MODES)}); "
+                    "set with /dspark auto|on|off, applies at the next start"]
+        if target not in DSPARK_MODES:
+            return [f"  ◆ Veystrix · unknown DSpark mode {target}; use {', '.join(DSPARK_MODES)}"]
+        config.values["dspark"] = target
+        config.save()
+        return [f"  ◆ Veystrix · DSpark saved: {target} (restart the endpoint to apply: /stop then /start)"]
     if name in ("/reasoning", "reasoning"):
         return ["  ◇ Veystrix · reasoning pane toggled (D6 renderer)"]
     if name in ("/compact", "compact"):
@@ -459,7 +470,7 @@ def slash(command: str, *, home: Path, port: int) -> list[str]:
     if name in ("/quit", "quit", "/exit", "exit"):
         return ["bye"]
     return [f"  ◆ Veystrix · unknown command {name}; use /settings, /start, /stop, /model, /download, "
-            "/effort, /harness, /config, /cache, /doctor, /kv, /endpoint, /theme, /status, /speed, /update, /quit"]
+            "/effort, /harness, /config, /cache, /doctor, /kv, /dspark, /endpoint, /theme, /status, /speed, /update, /quit"]
 
 
 # =====================================================================================
@@ -485,7 +496,7 @@ _CTRL = {"\r": "enter", "\n": "enter", "\x7f": "backspace", "\x08": "backspace",
          "\x15": "ctrl-u", "\t": "tab"}
 SLASH_COMMANDS = (
     "/new", "/restart", "/settings", "/start", "/stop", "/update", "/speed", "/port-check", "/model", "/models", "/effort", "/download", "/harness",
-    "/kv", "/status",
+    "/kv", "/dspark", "/status",
     "/endpoint", "/config", "/cache", "/doctor", "/resume", "/reasoning",
     "/tools", "/compact", "/clear", "/theme", "/help", "/quit",
 )
@@ -700,6 +711,11 @@ KV_DESCRIPTIONS = {
     "tiered4": "Exact recent window + 4-bit history",
     "tiered4+": "Exact recent window + 4-bit history (extended)",
     "sparse-paged": "Exact prefix/recent + Quest top-32 sparse INT4 history",
+}
+DSPARK_DESCRIPTIONS = {
+    "auto": "Use automatically when mtp.safetensors is present (default)",
+    "on": "Enable DSpark speculative drafter (needs mtp.safetensors)",
+    "off": "Disable DSpark speculative drafter (lower RAM, baseline decode)",
 }
 EFFORT_DESCRIPTIONS = {
     "auto": "Let the harness / model decide",
@@ -1124,6 +1140,10 @@ class UILoop:
             if key == "enter" and st.picker:
                 self._choose_kv(st.picker[st.index % len(st.picker)]["key"])
             return
+        if ov == "dspark":
+            if key == "enter" and st.picker:
+                self._choose_dspark(st.picker[st.index % len(st.picker)]["key"])
+            return
         if ov == "effort":
             if key == "enter" and st.picker:
                 self._set_effort(st.picker[st.index % len(st.picker)]["key"])
@@ -1246,6 +1266,11 @@ class UILoop:
                 self._choose_kv(rest.lower(), from_overlay=False)
             else:
                 self._open_kv_picker(back=None)
+        elif name == "/dspark":
+            if rest:
+                self._choose_dspark(rest.lower(), from_overlay=False)
+            else:
+                self._open_dspark_picker(back=None)
         elif name == "/tools":
             self._toggle_tools()
             st.notice = f"tool output {'collapsed' if st.tools_collapsed else 'expanded'}"
@@ -1474,6 +1499,7 @@ class UILoop:
             pass
         label = HARNESS_LABELS.get(harness, harness)
         effort = config.get("effort")
+        dspark = config.get("dspark") or "auto"
         thinking = "shown" if self.state.show_reasoning else "hidden"
         items = [
             (f"Model     {mod}", "model", "Runtime", "Enter: choose"),
@@ -1482,6 +1508,7 @@ class UILoop:
             (f"KV cache  {kv}", "kv", "Runtime", "Enter: choose"),
             (f"Harness   {label}" + ("  (connected)" if connected else ""), "harness", "Harness",
              "Enter: connect"),
+            (f"DSpark    {dspark}", "dspark", "Engine", "Enter: choose"),
             (f"{'Restart' if running else 'Load'} model  {mod}{eng_badge}  [{state_txt}]", "start", "Engine", ""),
         ]
         if needs_pc:
@@ -1530,6 +1557,39 @@ class UILoop:
             if self._engine_running and mode != previous:
                 self._ask("Restart to apply KV cache?",
                           [f"KV cache mode changed to {mode}.", "", "Restart the running model now to apply it?"],
+                          ("restart",), yes="restart now", no="later", back=back)
+                return
+            self._overlay_return = back
+            self._close_overlay()
+        elif st.overlay == "settings":
+            self._refresh_settings()
+
+    def _open_dspark_picker(self, *, back: str | None) -> None:
+        from veystrix.tool.config import DSPARK_MODES
+        st = self.state
+        cur = Config(self._home()).get("dspark") or "auto"
+        st.picker = [{"key": m, "label": m, "desc": DSPARK_DESCRIPTIONS.get(m, ""),
+                      "active": m == cur} for m in DSPARK_MODES]
+        self._open_overlay("dspark", back=back)
+        st.index = next((i for i, item in enumerate(st.picker) if item["active"]), 0)
+
+    def _choose_dspark(self, mode: str, *, from_overlay: bool = True) -> None:
+        from veystrix.tool.config import DSPARK_MODES
+        st = self.state
+        if mode not in DSPARK_MODES:
+            st.notice = f"unknown DSpark mode {mode}; use {', '.join(DSPARK_MODES)}"
+            return
+        config = Config(self._home())
+        previous = config.get("dspark") or "auto"
+        config.values["dspark"] = mode
+        config.save()
+        st.notice = f"DSpark set to {mode}" + (" — restart to apply" if self._engine_running else "")
+        if from_overlay:
+            back = self._overlay_return
+            if self._engine_running and mode != previous:
+                self._ask("Restart to apply DSpark?",
+                          [f"DSpark speculative drafter changed to {mode}.", "",
+                           "Restart the running model now to apply it?"],
                           ("restart",), yes="restart now", no="later", back=back)
                 return
             self._overlay_return = back
@@ -1594,6 +1654,8 @@ class UILoop:
             self._open_models(manager=False, back="settings")
         elif action == "kv":
             self._open_kv_picker(back="settings")
+        elif action == "dspark":
+            self._open_dspark_picker(back="settings")
         elif action == "harness":
             self._open_harness_picker(back="settings")
         elif action == "download":

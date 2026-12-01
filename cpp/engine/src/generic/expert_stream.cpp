@@ -1,5 +1,6 @@
 #include "generic/expert_stream.hpp"
 
+#include "generic/gguf_dequant.hpp"
 #include "generic/st_index.hpp"
 #include "memory_budget.hpp"
 
@@ -68,7 +69,9 @@ ExpertTensorLoc locate(const StIndex& idx, const std::string& name) {
   if (l.row_bytes * t.shape[0] != t.nbytes)
     throw std::runtime_error("generic: uneven expert rows in " + name);
   for (size_t i = 1; i < t.shape.size(); ++i) l.row_shape.push_back(static_cast<int>(t.shape[i]));
-  l.dtype = dtype_from_st(t.dtype);
+  l.is_gguf = t.is_gguf;
+  l.ggml_type = t.ggml_type;
+  l.dtype = t.is_gguf ? mx::uint8 : dtype_from_st(t.dtype);
   return l;
 }
 
@@ -89,12 +92,31 @@ ExpertLayer::ExpertLayer(const StIndex& idx, const std::vector<std::string>& pro
     const std::string& path = proj_paths[p];
     ExpertProjLoc pl;
     pl.w = locate(idx, path + ".weight");
+    pl.is_gguf = pl.w.is_gguf;
+    pl.has_s = !pl.is_gguf;
+    pl.group_size = quant[p].first;
+    pl.bits = quant[p].second;
+    pl.mode = (p < modes.size() && !modes[p].empty()) ? modes[p] : (pl.is_gguf ? "gguf" : "affine");
+    if (pl.is_gguf) {
+      is_gguf_ = true;
+      pl.has_b = false;
+      pl.has_gs = idx.has(path + ".global_scale");
+      if (pl.has_gs) {
+        // GGUF NVFP4 outer_scale is already amax / denominator (do not divide by 2688 again).
+        pl.global_scale = mx::astype(idx.load(path + ".global_scale"), mx::float32);
+        mx::eval(pl.global_scale);
+      }
+      if (pl.w.row_shape.size() != 2)
+        throw std::runtime_error("generic: GGUF expert tensor must be 3-D [E, out, in]: " + path);
+      if (experts_ == 0) experts_ = static_cast<int>(pl.w.experts);
+      if (pl.w.experts != experts_)
+        throw std::runtime_error("generic: expert count mismatch at " + path);
+      projs_.push_back(pl);
+      continue;
+    }
     pl.s = locate(idx, path + ".scales");
     pl.has_b = idx.has(path + ".biases");
     if (pl.has_b) pl.b = locate(idx, path + ".biases");
-    pl.group_size = quant[p].first;
-    pl.bits = quant[p].second;
-    pl.mode = (p < modes.size() && !modes[p].empty()) ? modes[p] : "affine";
     pl.has_gs = idx.has(path + ".global_scale");
     if (pl.has_gs) {
       // NVFP4 checkpoints store per-expert global_amax in global_scale; MLX's nvfp4
@@ -118,22 +140,124 @@ ExpertLayer::ExpertLayer(const StIndex& idx, const std::vector<std::string>& pro
     projs_.push_back(pl);
   }
   if (resident_) {
-    for (const auto& pl : projs_) {
-      res_w_.push_back(idx.load(pl.w.name));
-      res_s_.push_back(idx.load(pl.s.name));
-      if (pl.has_b) res_b_.push_back(idx.load(pl.b.name));
+    if (is_gguf_) {
+      resident_ = false;  // load_gguf_resident() will populate and flip to true
+      load_gguf_resident();
+    } else {
+      for (const auto& pl : projs_) {
+        res_w_.push_back(idx.load(pl.w.name));
+        res_s_.push_back(idx.load(pl.s.name));
+        if (pl.has_b) res_b_.push_back(idx.load(pl.b.name));
+      }
+      std::vector<mx::array> all(res_w_);
+      all.insert(all.end(), res_s_.begin(), res_s_.end());
+      all.insert(all.end(), res_b_.begin(), res_b_.end());
+      mx::eval(all);
+      mx::clear_cache();
     }
-    std::vector<mx::array> all(res_w_);
-    all.insert(all.end(), res_s_.begin(), res_s_.end());
-    all.insert(all.end(), res_b_.begin(), res_b_.end());
-    mx::eval(all);
-    mx::clear_cache();
   }
 }
 
+void ExpertLayer::load_gguf_resident() {
+  res_w_.clear();
+  res_s_.clear();
+  res_b_.clear();
+  // Stream experts from disk in small batches of 16, dequantize to BF16, and repack
+  // to MLX affine quantization so peak RAM stays small and Metal gather_qmm runs at
+  // full native speed.
+  constexpr int kBatch = 16;
+  for (auto& pl : projs_) {
+    const int64_t out_dim = pl.w.row_shape[0];
+    const int64_t in_dim = pl.w.row_shape[1];
+    const int64_t elems_per_expert = out_dim * in_dim;
+    const int bits = (pl.bits == 2 || pl.bits == 3 || pl.bits == 4 || pl.bits == 6 || pl.bits == 8) ? pl.bits : 4;
+    const int gs = pl.group_size > 0 ? pl.group_size : 64;
+    std::vector<mx::array> ws, ss, bs;
+    std::vector<uint8_t> raw_buf(static_cast<size_t>(pl.w.row_bytes * std::min(kBatch, experts_)));
+    for (int e0 = 0; e0 < experts_; e0 += kBatch) {
+      const int cnt = std::min(kBatch, experts_ - e0);
+      const int64_t read_bytes = pl.w.row_bytes * cnt;
+      pread_full(pl.w.nocache_fd, raw_buf.data(), read_bytes, pl.w.base + static_cast<int64_t>(e0) * pl.w.row_bytes);
+      mx::allocator::Buffer bf16_buf =
+          mx::allocator::malloc(static_cast<size_t>(cnt * elems_per_expert) * sizeof(uint16_t));
+      auto* dst16 = static_cast<uint16_t*>(bf16_buf.raw_ptr());
+      const uint8_t* src_base = raw_buf.data();
+      const int64_t rb = pl.w.row_bytes;
+      const GgmlType gtype = static_cast<GgmlType>(pl.w.ggml_type);
+      dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+      dispatch_apply(static_cast<size_t>(cnt), q, ^(size_t j) {
+        dequantize_rows_bf16(gtype, src_base + static_cast<int64_t>(j) * rb,
+                             dst16 + static_cast<int64_t>(j) * elems_per_expert,
+                             out_dim, in_dim);
+      });
+      mx::array bf16(bf16_buf, mx::Shape{cnt, static_cast<int>(out_dim), static_cast<int>(in_dim)}, mx::bfloat16);
+      auto qs = mx::quantize(bf16, gs, bits, "affine");
+      mx::eval(qs);
+      ws.push_back(std::move(qs[0]));
+      ss.push_back(std::move(qs[1]));
+      bs.push_back(std::move(qs[2]));
+    }
+    mx::array fw = ws.size() == 1 ? ws[0] : mx::concatenate(ws, 0);
+    mx::array fs = ss.size() == 1 ? ss[0] : mx::concatenate(ss, 0);
+    mx::array fb = bs.size() == 1 ? bs[0] : mx::concatenate(bs, 0);
+    mx::eval(std::vector<mx::array>{fw, fs, fb});
+    res_w_.push_back(std::move(fw));
+    res_s_.push_back(std::move(fs));
+    res_b_.push_back(std::move(fb));
+    pl.group_size = gs;
+    pl.bits = bits;
+    pl.mode = "affine";
+    pl.has_b = true;
+    mx::clear_cache();
+  }
+  resident_ = true;
+}
+
+void ExpertLayer::dequantize_gguf_set(ExpertSet& set, int n_active) const {
+  if (!is_gguf_ || !set.gguf_raw) return;
+  for (size_t p = 0; p < projs_.size(); ++p) {
+    const auto& pl = projs_[p];
+    const mx::array& raw = set.w[p];
+    const int n_total = raw.shape(0);
+    const int n_deq = (n_active > 0 && n_active < n_total) ? n_active : n_total;
+    const int64_t out_dim = pl.w.row_shape[0];
+    const int64_t in_dim = pl.w.row_shape[1];
+    const int64_t elems_per_expert = out_dim * in_dim;
+    mx::allocator::Buffer bf16_buf =
+        mx::allocator::malloc(static_cast<size_t>(n_deq * elems_per_expert) * sizeof(uint16_t));
+    auto* dst16 = static_cast<uint16_t*>(bf16_buf.raw_ptr());
+    const uint8_t* src_base = raw.data<uint8_t>();
+    const int64_t rb = pl.w.row_bytes;
+    const GgmlType gtype = static_cast<GgmlType>(pl.w.ggml_type);
+    if (n_deq == 1) {
+      dequantize_rows_bf16(gtype, src_base, dst16, out_dim, in_dim);
+    } else {
+      dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+      dispatch_apply(static_cast<size_t>(n_deq), q, ^(size_t j) {
+        dequantize_rows_bf16(gtype, src_base + static_cast<int64_t>(j) * rb,
+                             dst16 + static_cast<int64_t>(j) * elems_per_expert,
+                             out_dim, in_dim);
+      });
+    }
+    set.w[p] = mx::array(bf16_buf, mx::Shape{n_deq, static_cast<int>(out_dim), static_cast<int>(in_dim)}, mx::bfloat16);
+  }
+  set.s.clear();
+  set.b.clear();
+  set.gguf_raw = false;
+}
+
 int64_t ExpertLayer::bytes_per_expert() const {
+  if (resident_ && is_gguf_) {
+    int64_t t = 0;
+    for (size_t i = 0; i < res_w_.size(); ++i) {
+      t += (res_w_[i].nbytes() + res_s_[i].nbytes() + (i < res_b_.size() ? res_b_[i].nbytes() : 0)) / experts_;
+    }
+    return t;
+  }
   int64_t t = 0;
-  for (const auto& p : projs_) t += p.w.row_bytes + p.s.row_bytes + (p.has_b ? p.b.row_bytes : 0);
+  for (const auto& p : projs_) {
+    t += p.w.row_bytes + (p.has_s ? p.s.row_bytes : 0) + ((!p.is_gguf && p.has_b) ? p.b.row_bytes : 0);
+  }
   return t;
 }
 
@@ -142,6 +266,7 @@ ExpertSet ExpertLayer::plan(const std::vector<int>& wanted, std::vector<rowfetch
   if (wanted.empty()) throw std::runtime_error("generic: empty expert fetch");
   ExpertSet set;
   set.wanted = wanted;
+  set.gguf_raw = is_gguf_;
   const int n = static_cast<int>(wanted.size());
   // Full-layer prefill reads (>=64 cold experts) bypass mmap and the OS page cache
   // via F_NOCACHE on every Mac tier so streaming multi-GiB cold weights never bloats
@@ -156,14 +281,17 @@ ExpertSet ExpertLayer::plan(const std::vector<int>& wanted, std::vector<rowfetch
     locs.push_back(&l);
     bases.push_back(static_cast<uint8_t*>(buf.raw_ptr()));
     set.bytes += bytes;
+    if (l.is_gguf) {
+      return mx::array(buf, mx::Shape{n, static_cast<int>(l.row_bytes)}, mx::uint8);
+    }
     mx::Shape shape{n};
     shape.insert(shape.end(), l.row_shape.begin(), l.row_shape.end());
     return mx::array(buf, shape, l.dtype);
   };
   for (const auto& p : projs_) {
     set.w.push_back(alloc(p.w));
-    set.s.push_back(alloc(p.s));
-    if (p.has_b) set.b.push_back(alloc(p.b));
+    if (p.has_s) set.s.push_back(alloc(p.s));
+    if (!p.is_gguf && p.has_b) set.b.push_back(alloc(p.b));
   }
   rows.reserve(rows.size() + locs.size() * static_cast<size_t>(n));
   for (int j = 0; j < n; ++j) {
@@ -196,17 +324,21 @@ ExpertSet ExpertLayer::plan(const std::vector<int>& wanted, std::vector<rowfetch
 ExpertSet ExpertLayer::alloc_stacks(int capacity) const {
   if (resident_) throw std::runtime_error("generic: alloc_stacks() on resident experts");
   ExpertSet set;
+  set.gguf_raw = is_gguf_;
   auto alloc = [&](const ExpertTensorLoc& l) -> mx::array {
     mx::allocator::Buffer buf = mx::allocator::malloc(static_cast<size_t>(l.row_bytes * capacity));
     set.bases.push_back(static_cast<uint8_t*>(buf.raw_ptr()));
+    if (l.is_gguf) {
+      return mx::array(buf, mx::Shape{capacity, static_cast<int>(l.row_bytes)}, mx::uint8);
+    }
     mx::Shape shape{capacity};
     shape.insert(shape.end(), l.row_shape.begin(), l.row_shape.end());
     return mx::array(buf, shape, l.dtype);
   };
   for (const auto& p : projs_) {
     set.w.push_back(alloc(p.w));
-    set.s.push_back(alloc(p.s));
-    if (p.has_b) set.b.push_back(alloc(p.b));
+    if (p.has_s) set.s.push_back(alloc(p.s));
+    if (!p.is_gguf && p.has_b) set.b.push_back(alloc(p.b));
   }
   return set;
 }
@@ -231,8 +363,8 @@ void ExpertLayer::add_rows(const ExpertSet& set, const std::vector<int>& experts
   };
   for (const auto& p : projs_) {
     one(p.w);
-    one(p.s);
-    if (p.has_b) one(p.b);
+    if (p.has_s) one(p.s);
+    if (!p.is_gguf && p.has_b) one(p.b);
   }
 }
 
@@ -240,7 +372,7 @@ std::vector<rowfetch::Row> ExpertLayer::prefetch_rows(const std::vector<int>& ex
   std::vector<rowfetch::Row> rows;
   if (resident_) return rows;
   for (const auto& p : projs_) {
-    for (const ExpertTensorLoc* l : {&p.w, &p.s, p.has_b ? &p.b : nullptr}) {
+    for (const ExpertTensorLoc* l : {&p.w, p.has_s ? &p.s : nullptr, (!p.is_gguf && p.has_b) ? &p.b : nullptr}) {
       if (!l) continue;
       const uint8_t* map = rowfetch::shard_map(l->fd);
       for (int e : experts) {
@@ -278,9 +410,11 @@ ExpertSet ExpertLayer::fetch(const std::vector<int>& wanted, bool decode) const 
     const rowfetch::Stats st = f.stats();
     set.rows_memcpy = st.memcpy_rows;
     set.rows_pread = st.pread_rows;
+    if (is_gguf_) dequantize_gguf_set(set);
     return set;
   }
   set.wanted = wanted;
+  set.gguf_raw = is_gguf_;
   const int n = static_cast<int>(wanted.size());
   // Runs of consecutive expert ids -> one read per tensor per run.
   std::vector<std::pair<int, int>> runs;  // (first expert, count) ; compact row = sum of previous counts
@@ -291,7 +425,7 @@ ExpertSet ExpertLayer::fetch(const std::vector<int>& wanted, bool decode) const 
     i = j;
   }
   std::vector<ReadJob> jobs;
-  auto plan = [&](const ExpertTensorLoc& l) -> mx::array {
+  auto plan_one = [&](const ExpertTensorLoc& l) -> mx::array {
     const int64_t bytes = l.row_bytes * n;
     mx::allocator::Buffer buf = mx::allocator::malloc(static_cast<size_t>(bytes));
     auto* dst = static_cast<uint8_t*>(buf.raw_ptr());
@@ -305,14 +439,17 @@ ExpertSet ExpertLayer::fetch(const std::vector<int>& wanted, bool decode) const 
                         dst + static_cast<int64_t>(r.first) * l.row_bytes + at});
     }
     set.bytes += bytes;
+    if (l.is_gguf) {
+      return mx::array(buf, mx::Shape{n, static_cast<int>(l.row_bytes)}, mx::uint8);
+    }
     mx::Shape shape{n};
     shape.insert(shape.end(), l.row_shape.begin(), l.row_shape.end());
     return mx::array(buf, shape, l.dtype);
   };
   for (const auto& p : projs_) {
-    set.w.push_back(plan(p.w));
-    set.s.push_back(plan(p.s));
-    if (p.has_b) set.b.push_back(plan(p.b));
+    set.w.push_back(plan_one(p.w));
+    if (p.has_s) set.s.push_back(plan_one(p.s));
+    if (!p.is_gguf && p.has_b) set.b.push_back(plan_one(p.b));
   }
   // Largest first, so the long reads start early.
   std::sort(jobs.begin(), jobs.end(), [](const ReadJob& a, const ReadJob& b) { return a.len > b.len; });
@@ -355,13 +492,14 @@ ExpertSet ExpertLayer::fetch(const std::vector<int>& wanted, bool decode) const 
   std::vector<uint32_t> remap(static_cast<size_t>(experts_), 0u);
   for (int i = 0; i < n; ++i) remap[static_cast<size_t>(wanted[i])] = static_cast<uint32_t>(i);
   set.remap = mx::array(remap.data(), mx::Shape{experts_}, mx::uint32);
+  if (is_gguf_) dequantize_gguf_set(set);
   return set;
 }
 
 void ExpertLayer::advise_all() const {
   if (resident_) return;
   for (const auto& p : projs_) {
-    for (const ExpertTensorLoc* l : {&p.w, &p.s, p.has_b ? &p.b : nullptr}) {
+    for (const ExpertTensorLoc* l : {&p.w, p.has_s ? &p.s : nullptr, (!p.is_gguf && p.has_b) ? &p.b : nullptr}) {
       if (!l) continue;
       struct radvisory ra;
       ra.ra_offset = static_cast<off_t>(l->base);
@@ -373,6 +511,10 @@ void ExpertLayer::advise_all() const {
 
 void ExpertLayer::load_resident() {
   if (resident_) return;
+  if (is_gguf_) {
+    load_gguf_resident();
+    return;
+  }
   std::vector<int> all(static_cast<size_t>(experts_));
   for (int i = 0; i < experts_; ++i) all[static_cast<size_t>(i)] = i;
   ExpertSet set = fetch(all, false);
@@ -392,6 +534,12 @@ void ExpertLayer::release_resident() {
   res_w_.clear();
   res_s_.clear();
   res_b_.clear();
+  if (is_gguf_) {
+    for (auto& pl : projs_) {
+      pl.mode = "gguf";
+      pl.has_b = false;
+    }
+  }
   resident_ = false;
   mx::clear_cache();
 }

@@ -55,6 +55,7 @@ class StartOptions:
     timeout: float = 30.0
     from_bundle: bool = False
     kv: str = ""                 # generic runtime KV mode ("" = config / auto)
+    dspark: str = ""             # Inkling 2 DSpark drafter ("auto" | "on" | "off", "" = config)
     context: int = 0             # context ceiling (0 = the model's own)
     host: str = "127.0.0.1"      # 0.0.0.0 exposes the endpoint on the LAN (API key required)
     on_ready: object = None      # callable(status dict) once /health is ready (prints the endpoint block)
@@ -247,7 +248,13 @@ def engine_env_for(engine: str, environ: dict) -> dict:
         return {}
     env = {"VEYSTRIX_ENGINE": "cpp"}
     from veystrix.speed import KNOBS
-    for name in ("VEYSTRIX_KV_MODE", "VEYSTRIX_CONTEXT_LIMIT", *KNOBS.values()):
+    for name in (
+        "VEYSTRIX_KV_MODE",
+        "VEYSTRIX_CONTEXT_LIMIT",
+        "VEYSTRIX_INKLING_DSPARK",
+        "VEYSTRIX_INKLING_DSPARK_PATH",
+        *KNOBS.values(),
+    ):
         value = environ.get(name)
         if value:
             env[name] = str(value)
@@ -334,9 +341,14 @@ def start(options: StartOptions) -> dict:
     if not options.command:
         check_engine(engine, home, options.model, options.engine_profile)
     kv = options.kv or (config.get("kv") if config.get("kv") != "auto" else "")
+    dspark = (options.dspark or config.get("dspark") or "auto").strip().lower()
     context = options.context or config.get("context")
     if kv:
         options.environ["VEYSTRIX_KV_MODE"] = kv
+    if dspark == "off":
+        options.environ["VEYSTRIX_INKLING_DSPARK"] = "0"
+    elif dspark == "on":
+        options.environ["VEYSTRIX_INKLING_DSPARK"] = "1"
     if context:
         options.environ["VEYSTRIX_CONTEXT_LIMIT"] = str(context)
     # Maximum-speed switches (benchmark settings) are process-level: forward
@@ -387,7 +399,7 @@ def start(options: StartOptions) -> dict:
         stop_marker(home).unlink(missing_ok=True)
         process = subprocess.Popen(command, cwd=str(Path(__file__).resolve().parents[2]), env=command_env)
         state = {"port": port, "engine": engine, "model": options.model, "command": command,
-                 "host": host, "kv": kv or "auto", "context": context or 0,
+                 "host": host, "kv": kv or "auto", "dspark": dspark, "context": context or 0,
                  "engine_env": engine_env_for(engine, options.environ),
                  "pin_model": command_env["VEYSTRIX_MODEL_PIN"] == "1",
                  "started_at": time.time(), "restarts": 0, "status": "starting",
@@ -437,7 +449,7 @@ def start(options: StartOptions) -> dict:
     log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     stop_marker(home).unlink(missing_ok=True)
     state = {"port": port, "engine": engine, "model": options.model, "command": command,
-             "host": host, "kv": kv or "auto", "context": context or 0,
+             "host": host, "kv": kv or "auto", "dspark": dspark, "context": context or 0,
              "engine_env": engine_env_for(engine, options.environ),
              "pin_model": command_env["VEYSTRIX_MODEL_PIN"] == "1",
              "started_at": time.time(), "restarts": 0, "status": "starting",
@@ -573,7 +585,7 @@ def status(home: Path | None = None) -> dict:
         if kv:
             state["kv"] = kv.get("mode")
             state["kv_plan"] = kv.get("plan")
-        for key in ("kv_bytes_per_token", "context_in_use", "context_ceiling"):
+        for key in ("kv_bytes_per_token", "context_in_use", "context_ceiling", "dspark"):
             if runtime.get(key) is not None:
                 state[key] = runtime[key]
         stats = runtime.get("stats") if isinstance(runtime.get("stats"), dict) else {}

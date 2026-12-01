@@ -320,6 +320,14 @@ GenericModel::GenericModel(const std::string& model_dir, const std::string& reci
   mx::eval(all);
   mx::clear_cache();
   if (opt_.enable_dspark && block_attn_res_) {
+    if (idx_->is_gguf()) {
+      if (const Json* mtp = recipe_.find("mtp"); mtp && mtp->is_object()) {
+        const std::string sidecar = mtp->get_str("weights_path", "");
+        if (!sidecar.empty() && !L.has("fuse_weight") && !L.has("mtp.fuse_weight")) {
+          idx_->attach_safetensors_file(sidecar);
+        }
+      }
+    }
     dspark_ = Inkling2DSpark::try_load(L, recipe_);
     if (dspark_) {
       dspark_->attach_lm_head([this](const mx::array& x) { return lm_head_raw(x); }, unpadded_vocab_);

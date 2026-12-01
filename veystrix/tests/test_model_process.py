@@ -17,7 +17,10 @@ import socketserver
 class S(HTTPServer):
  def server_bind(self):
   socketserver.TCPServer.server_bind(self); self.server_name='127.0.0.1'; self.server_port=self.server_address[1]
-S(('127.0.0.1',int(sys.argv[1])),H).serve_forever()
+try:
+ S(('127.0.0.1',int(sys.argv[1])),H).serve_forever()
+except KeyboardInterrupt:
+ pass
 '''
 
 class ModelProcessTests(unittest.TestCase):

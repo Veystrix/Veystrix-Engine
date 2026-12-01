@@ -28,7 +28,7 @@ TOOL_COMMANDS = {
     "install", "uninstall",
     "models", "start", "stop", "restart", "status", "logs",
     "config", "cache", "storage", "doctor", "diagnostics", "update",
-    "connect", "run", "harnesses", "tui", "engine", "model", "endpoint", "kv",
+    "connect", "run", "harnesses", "tui", "engine", "model", "endpoint", "kv", "dspark",
 }
 
 
@@ -44,6 +44,7 @@ DESCRIPTIONS = {
     "engine": "Show the engine, or switch it (python | cpp) and restart the endpoint.",
     "model": "Show the model, or switch it and restart the endpoint.",
     "kv": "Show the KV precision policy, or save one (applied at the next start).",
+    "dspark": "Show or toggle the DSpark speculative drafter (auto | on | off) for Inkling 2.",
     "storage": "Show SSD prompt-cache storage usage and reclaim space (e.g. veystrix storage claim 1GB).",
 }
 JSON_HELP = "machine-readable output"
@@ -58,12 +59,17 @@ def _parser(command: str) -> argparse.ArgumentParser:
                             help="cpp parity profile to gate (default: agent, the only attested profile)")
         from veystrix.model_identity import MODEL_CHOICES
         from veystrix.kv_policy import CHOICES as KV_CHOICES
+        from veystrix.tool.config import DSPARK_MODES
         parser.add_argument("--model", choices=MODEL_CHOICES, help="model family (default: the saved one)")
-        parser.add_argument("--checkpoint", default="", help="checkpoint directory (default: the installed one)")
+        parser.add_argument("--checkpoint", default="", help="checkpoint directory or .gguf file (default: the installed one)")
         parser.add_argument("--port", type=int, help=PORT_HELP)
         parser.add_argument("--context", type=int, help="context ceiling in tokens (default: the model's own)")
         parser.add_argument("--kv", choices=KV_CHOICES,
                             help="KV precision (generic runtime); auto = chosen by the memory plan")
+        parser.add_argument("--dspark", choices=DSPARK_MODES,
+                            help="DSpark speculative drafter for Inkling 2 (auto | on | off)")
+        parser.add_argument("--no-dspark", action="store_true",
+                            help="disable the DSpark speculative drafter for this start")
         parser.add_argument("--host", choices=("127.0.0.1", "0.0.0.0"),
                             help="listen address; 0.0.0.0 (LAN) requires require-api-key")
         parser.add_argument("--json", action="store_true", help="print the status as JSON instead of the endpoint block")
@@ -181,6 +187,41 @@ def _cmd_kv(rest: list[str], home: Path, config: Config) -> int:
     return 0
 
 
+def _cmd_dspark(rest: list[str], home: Path, config: Config) -> int:
+    """``veystrix dspark [auto|on|off]`` shows or saves the Inkling 2 DSpark speculative drafter setting."""
+    from veystrix.tool.config import DSPARK_MODES
+    parser = argparse.ArgumentParser(prog="veystrix dspark", description=DESCRIPTIONS["dspark"])
+    parser.add_argument("mode", nargs="?", choices=DSPARK_MODES)
+    parser.add_argument("--json", action="store_true", help=JSON_HELP)
+    args = parser.parse_args(rest)
+    if args.mode:
+        config.values["dspark"] = args.mode
+        config.save()
+    report: dict[str, object] = {"dspark": config.get("dspark"), "modes": list(DSPARK_MODES)}
+    running = health(config.get("port"), api_key=LocalKeyStore(home).load())
+    if running and isinstance(running.get("runtime"), dict) and "dspark" in running["runtime"]:
+        report["active"] = bool(running["runtime"]["dspark"])
+    try:
+        from veystrix.gguf import find_dspark_sidecar
+        ckpt = _default_checkpoint("inkling2-mini")
+        if ckpt:
+            sidecar = find_dspark_sidecar(ckpt)
+            if sidecar is not None:
+                report["weights_path"] = str(sidecar)
+    except (Exception, SystemExit):
+        pass
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(f"dspark:  {report['dspark']}" + (" (saved; restart the endpoint to apply)" if args.mode else ""))
+        if "active" in report:
+            print(f"active:  {'on' if report['active'] else 'off'}")
+        if report.get("weights_path"):
+            print(f"weights: {report['weights_path']}")
+        print("modes:   " + ", ".join(DSPARK_MODES))
+    return 0
+
+
 def status_line(result: dict) -> str:
     """``veystrix status`` for people: one line, the facts a harness user needs."""
     state = result.get("status") or "stopped"
@@ -249,6 +290,8 @@ def dispatch_tool(argv: list[str]) -> int:
         return endpoint_main(rest, home)
     if command == "kv":
         return _cmd_kv(rest, home, config)
+    if command == "dspark":
+        return _cmd_dspark(rest, home, config)
     if command == "storage":
         from veystrix.tool.storage import cmd_storage
         return cmd_storage(rest, home, config)
@@ -378,12 +421,13 @@ def dispatch_tool(argv: list[str]) -> int:
         port = args.port or config.get("port")
         foreground = bool(args.foreground or (not args.background and not args.json and sys.stdin.isatty()))
         announce = None if args.json else (lambda _state: _print_ready_block(home, port, foreground=foreground))
+        dspark_opt = "off" if args.no_dspark else (args.dspark or "")
         options = StartOptions(
             home=home, port=port, engine=engine,
             model=model, checkpoint=checkpoint,
             command=shlex.split(args.command) if args.command else None,
             foreground=foreground, timeout=args.timeout, from_bundle=args.from_bundle,
-            engine_profile=engine_profile, kv=args.kv or "", context=args.context or 0,
+            engine_profile=engine_profile, kv=args.kv or "", dspark=dspark_opt, context=args.context or 0,
             host=args.host or config.get("host"), on_ready=announce)
         result = start(options)
         if args.json:

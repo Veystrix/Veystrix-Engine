@@ -102,13 +102,17 @@ def native_context_window(model_path) -> int | None:
     """``max_position_embeddings`` of the checkpoint's text config, or None when it cannot be read."""
     import json
     import os
+    from veystrix.gguf import GgufError, is_gguf_checkpoint, read_gguf_config
 
     try:
-        with open(os.path.join(str(model_path), "config.json")) as handle:
-            config = json.load(handle)
+        if is_gguf_checkpoint(model_path):
+            config = read_gguf_config(model_path)
+        else:
+            with open(os.path.join(str(model_path), "config.json")) as handle:
+                config = json.load(handle)
         value = (config.get("text_config") or config).get("max_position_embeddings")
         return int(value) if isinstance(value, int) and value > 0 else None
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, GgufError):
         return None
 
 

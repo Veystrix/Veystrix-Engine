@@ -35,6 +35,15 @@ def _read_header(path: Path) -> dict:
 
 def checkpoint_tensors(root: Path) -> dict[str, dict]:
     """name -> {dtype, shape} for every tensor in every shard (headers only)."""
+    from veystrix.gguf import GgufError, gguf_tensors, is_gguf_checkpoint
+    if is_gguf_checkpoint(root):
+        try:
+            tensors = gguf_tensors(root)
+        except GgufError as exc:
+            raise RecipeError(str(exc)) from exc
+        if not tensors:
+            raise RecipeError(f"no tensors found in GGUF checkpoint {root}")
+        return tensors
     out: dict[str, dict] = {}
     for shard in sorted(Path(root).glob("*.safetensors")):
         if shard.name.startswith(".") or shard.name == "mtp.safetensors":
@@ -75,6 +84,12 @@ def _quant_block(config: dict, tensors: dict) -> dict | None:
         if any(n.endswith(".scales") for n in tensors):
             raise RecipeError("tensors are quantized but config.json has no quantization block")
         return None
+    if quant.get("format") == "gguf" or quant.get("mode") == "gguf":
+        default = {"mode": "gguf", "format": "gguf"}
+        for k in ("file_type", "primary_type"):
+            if k in quant:
+                default[k] = quant[k]
+        return {"default": default, "overrides": {}}
     default = {k: quant[k] for k in ("group_size", "bits", "mode") if k in quant and not isinstance(quant[k], dict)}
     default.setdefault("mode", "affine")
     overrides: dict[str, dict] = {}
@@ -375,10 +390,18 @@ def _inkling2_loop(config: dict, tensors: dict) -> dict:
     local_ids = set(int(i) for i in (t.get("local_layer_ids") or []))
     sw_size = int(t.get("sliding_window_size", 1024))
 
-    embed = _find_suffix(tensors, "embed.weight")[: -len(".weight")]
-    prefix = embed[: -len("embed")]  # e.g. "model."
+    is_gguf = config.get("source_format") == "gguf" or "token_embd.weight" in tensors
     tied = bool(t.get("tie_word_embeddings", config.get("tie_word_embeddings", False)))
-    head = None if tied else _find_suffix(tensors, "lm_head.weight")[: -len(".weight")]
+    if is_gguf:
+        if "token_embd.weight" not in tensors:
+            raise RecipeError("GGUF inkling2_loop checkpoint has no token_embd.weight tensor")
+        embed = "model.embed"
+        prefix = "model."
+        head = None if tied else "model.lm_head"
+    else:
+        embed = _find_suffix(tensors, "embed.weight")[: -len(".weight")]
+        prefix = embed[: -len("embed")]  # e.g. "model."
+        head = None if tied else _find_suffix(tensors, "lm_head.weight")[: -len(".weight")]
     L = prefix + "layers.{L}."
 
     attn_common = {
@@ -396,23 +419,26 @@ def _inkling2_loop(config: dict, tensors: dict) -> dict:
         "rel_l2_clip_threshold": float(t.get("rel_l2_clip_threshold", 8.0)),
         "eps": eps,
     }
+    moe_block = {
+        "type": "moe.inkling2_sigmoid",
+        "tensors": L + "mlp",
+        "num_experts": int(t.get("n_routed_experts", 128)),
+        "top_k": int(t.get("num_experts_per_tok", 8)),
+        "intermediate_size": int(t.get("intermediate_size", 1152)),
+        "route_scale": float(t.get("route_scale", 8.0)),
+        "use_gate_bias": bool(t.get("use_gate_bias", True)),
+        "gate_softcap": float(t.get("mlp_gate_softcap", 4.0)),
+        "up_softcap": float(t.get("mlp_up_softcap", 25.0)),
+        "experts": ["experts.w13", "experts.w2"],
+        "fused_gate_up": True,
+        "streamed": True,
+    }
+    if is_gguf:
+        moe_block["w13_layout"] = "split"
     blocks = {
         "attn_local": {"type": "attn.inkling2_local", "sliding_window": sw_size, **attn_common},
         "attn_full": {"type": "attn.inkling2_full", "sliding_window": 0, **attn_common},
-        "moe": {
-            "type": "moe.inkling2_sigmoid",
-            "tensors": L + "mlp",
-            "num_experts": int(t.get("n_routed_experts", 128)),
-            "top_k": int(t.get("num_experts_per_tok", 8)),
-            "intermediate_size": int(t.get("intermediate_size", 1152)),
-            "route_scale": float(t.get("route_scale", 8.0)),
-            "use_gate_bias": bool(t.get("use_gate_bias", True)),
-            "gate_softcap": float(t.get("mlp_gate_softcap", 4.0)),
-            "up_softcap": float(t.get("mlp_up_softcap", 25.0)),
-            "experts": ["experts.w13", "experts.w2"],
-            "fused_gate_up": True,
-            "streamed": True,
-        },
+        "moe": moe_block,
     }
     pattern = [{"mixer": "attn_local" if i in local_ids else "attn_full", "mlp": "moe"} for i in range(layers)]
     mtp_cfg = config.get("mtp_config")
@@ -490,11 +516,36 @@ DEFAULT_KV = {"mode": "bf16", "policy": "auto",
 
 
 def emit_recipe(checkpoint: str | Path) -> dict:
+    from veystrix.gguf import (
+        GgufError, find_dspark_sidecar, gguf_fingerprint, is_gguf_checkpoint, read_gguf_config,
+    )
+
     root = Path(checkpoint).expanduser()
-    try:
-        config = json.loads((root / "config.json").read_text())
-    except (OSError, ValueError) as exc:
-        raise RecipeError(f"cannot read {root / 'config.json'}: {exc}") from exc
+    gguf_mode = is_gguf_checkpoint(root)
+    sidecar: Path | None = None
+    if gguf_mode:
+        try:
+            config = read_gguf_config(root)
+        except GgufError as exc:
+            raise RecipeError(f"cannot read GGUF checkpoint {root}: {exc}") from exc
+        if str(config.get("model_type") or "") in ("inkling2_loop", "inkling2_loop_text"):
+            sidecar = find_dspark_sidecar(root)
+            if sidecar is not None:
+                mtp_cfg: dict | None = None
+                sidecar_cfg = sidecar.parent / "config.json"
+                if sidecar_cfg.is_file():
+                    try:
+                        parsed = json.loads(sidecar_cfg.read_text(encoding="utf-8"))
+                        if isinstance(parsed, dict) and isinstance(parsed.get("mtp_config"), dict):
+                            mtp_cfg = dict(parsed["mtp_config"])
+                    except (OSError, ValueError):
+                        pass
+                config["mtp_config"] = mtp_cfg or {"target_layer_ids": [5, 23, 41, 48]}
+    else:
+        try:
+            config = json.loads((root / "config.json").read_text())
+        except (OSError, ValueError) as exc:
+            raise RecipeError(f"cannot read {root / 'config.json'}: {exc}") from exc
     model_type = str(config.get("model_type") or _text_config(config).get("model_type") or "")
     builder = MODEL_TYPES.get(model_type)
     if builder is None:
@@ -502,21 +553,36 @@ def emit_recipe(checkpoint: str | Path) -> dict:
                           f"(known: {', '.join(sorted(MODEL_TYPES))})")
     tensors = checkpoint_tensors(root)
     body = builder(config, tensors)
+    if sidecar is not None and isinstance(body.get("mtp"), dict):
+        body["mtp"]["present"] = True
+        body["mtp"]["weights_path"] = str(sidecar)
+        if not body["mtp"].get("target_layer_ids"):
+            body["mtp"]["target_layer_ids"] = [5, 23, 41, 48]
     quant = _quant_block(config, tensors)
     problems = verify_quantization(tensors, quant)
     if problems:
         raise RecipeError("quantization does not match the checkpoint: " + "; ".join(problems[:5]))
     recipe = {"format": FORMAT, "model_type": model_type, "quant": quant, **body,
               "cache": {"kv": dict(DEFAULT_KV)}}
-    recipe["source"] = {"checkpoint": str(root), "config_sha256": hashlib.sha256(
-        (root / "config.json").read_bytes()).hexdigest()}
+    if gguf_mode:
+        recipe["source"] = {"checkpoint": str(root), "format": "gguf",
+                            "config_sha256": gguf_fingerprint(root)}
+    else:
+        recipe["source"] = {"checkpoint": str(root), "config_sha256": hashlib.sha256(
+            (root / "config.json").read_bytes()).hexdigest()}
     return recipe
 
 
 def recipe_cache_path(checkpoint: str | Path, cache_root: str | Path | None = None) -> Path:
     """Deterministic cache location for a checkpoint's generated recipe."""
+    from veystrix.gguf import find_dspark_sidecar, gguf_fingerprint, is_gguf_checkpoint
+
     root = Path(checkpoint).expanduser().resolve()
-    cfg = (root / "config.json").read_bytes()
+    if is_gguf_checkpoint(root):
+        sidecar = find_dspark_sidecar(root)
+        cfg = (gguf_fingerprint(root) + "|dspark=" + str(sidecar or "")).encode("utf-8")
+    else:
+        cfg = (root / "config.json").read_bytes()
     # The builder source is part of the key: a builder fix must not be shadowed by a recipe cached before it.
     builder = Path(__file__).read_bytes()
     key = hashlib.sha256(str(root).encode() + b"\0" + cfg + b"\0" + builder).hexdigest()[:16]

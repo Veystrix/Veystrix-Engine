@@ -67,6 +67,9 @@ struct ExpertSet {
   int rows_memcpy = 0, rows_pread = 0;  // rowfetch: page-cache hits copied vs rows read
   std::vector<uint8_t*> bases;     // destination of row 0 per stacked array (w,s,b per proj), alloc_stacks only
   bool gguf_raw = false;           // true when w[] holds raw GGML uint8 bytes awaiting dequantize_gguf_set()
+  bool affine_override = false;    // true when streamed GGUF was repacked/cached to MLX affine
+  std::vector<int> q_bits;
+  std::vector<int> q_gs;
 };
 
 class ExpertLayer {
@@ -74,10 +77,12 @@ class ExpertLayer {
   ExpertLayer(const StIndex& idx, const std::vector<std::string>& proj_paths,
               const std::vector<std::pair<int, int>>& quant /* (gs,bits) per proj */,
               bool resident, const std::vector<std::string>& modes = {});
+  ~ExpertLayer();
 
   int experts() const { return experts_; }
   bool resident() const { return resident_; }
   bool is_gguf() const { return is_gguf_; }
+  bool supports_metal_repack() const;
   const std::vector<ExpertProjLoc>& projs() const { return projs_; }
   int64_t bytes_per_expert() const;
 

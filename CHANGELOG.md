@@ -1,5 +1,16 @@
 # Changelog
 
+## Veystrix 0.1.1
+
+- **GGUF support & zero-loss Metal repacking (`cpp/engine/src/generic/`, `veystrix/gguf.py`):**
+  - Native GGUF v2/v3 loading for `inkling2_loop` checkpoints (`nokeepai/Inkling-2-Mini-Unbound-GGUF`, `AtomicChat/Inkling-2-Mini-Uncensored-GGUF`) with automatic DSpark (`mtp.safetensors`) sidecar detection and embedded BPE tokenizer extraction.
+  - Direct zero-loss Metal GPU repacking for `Q4_K` -> `affine(4-bit, gs=32)`, `Q5_0` -> `affine(5-bit, gs=32)`, and `Q8_0` -> `affine(8-bit, gs=32)` enabling native `gather_qmm`, `gpu_gate`, and `spec_fetch` pipelining.
+  - Added `scripts/convert_inkling_gguf_to_mlx.py` to convert `inkling2_loop` GGUF checkpoints into native MLX safetensors checkpoints on Metal GPU (~22s on Apple M4) for 10+ tok/s decode and 160+ tok/s prefill on 16 GB Macs.
+- **16 GB memory budgeting & prompt caching reliability (`memory_budget.cpp`, `generic_model.cpp`, `cpp_engine.py`, `kv_snapshot_store.cpp`):**
+  - Fixed `load_vxkv2_snapshot` raw-byte `mx::array` reconstruction so compressed SSD prompt-cache restores work reliably.
+  - Prevented stale idle macOS swap from collapsing 16 GB dynamic core residency to 0–2 layers, capping cleanly at 10 core layers (~7.34 GiB resident) without 6 GB swap spikes.
+  - Lowered prompt-cache system-anchor threshold (`128` tokens) and live RAM truncation threshold (`32` tokens) so short and long multi-turn chats reuse cached prefixes automatically.
+
 ## Veystrix 0.1.0
 
 Initial public release of Veystrix for Apple Silicon Macs (`arm64`, macOS 14+):

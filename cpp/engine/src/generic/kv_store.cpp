@@ -1,21 +1,91 @@
 #include "generic/kv_store.hpp"
 
+#include "memory_budget.hpp"
+
 #include <mlx/compile.h>
 #include <mlx/fast.h>
 
+#include <fcntl.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
+
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <list>
 #include <map>
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 
 namespace veystrix::engine::generic {
 
 namespace {
 
-constexpr int kStep = 256;  // capacity growth, same as mlx_lm KVCache.step
+constexpr int kStep = 256;           // capacity growth, same as mlx_lm KVCache.step
+constexpr int kPageIndexStep = 256;  // page summary capacity growth (256 pages = 64K tokens)
+
+bool pwrite_all(int fd, const uint8_t* src, size_t n, off_t off) {
+  size_t done = 0;
+  while (done < n) {
+    const ssize_t w = ::pwrite(fd, src + done, n - done, off + static_cast<off_t>(done));
+    if (w > 0) done += static_cast<size_t>(w);
+    else if (w < 0 && errno == EINTR) continue;
+    else return false;
+  }
+  return true;
+}
+
+bool pread_all(int fd, uint8_t* dst, size_t n, off_t off) {
+  size_t done = 0;
+  while (done < n) {
+    const ssize_t r = ::pread(fd, dst + done, n - done, off + static_cast<off_t>(done));
+    if (r > 0) done += static_cast<size_t>(r);
+    else if (r < 0 && errno == EINTR) continue;
+    else return false;
+  }
+  return true;
+}
+
+void extract_4d_slice(const uint8_t* base, int64_t bh, int64_t T, int64_t row_bytes,
+                      int64_t t_lo, int64_t t_len, uint8_t* out) {
+  const size_t slice_bytes = static_cast<size_t>(t_len * row_bytes);
+  const size_t head_stride = static_cast<size_t>(T * row_bytes);
+  const size_t t_off = static_cast<size_t>(t_lo * row_bytes);
+  for (int64_t i = 0; i < bh; ++i) {
+    std::memcpy(out + static_cast<size_t>(i) * slice_bytes,
+                base + static_cast<size_t>(i) * head_stride + t_off, slice_bytes);
+  }
+}
+
+void scatter_4d_slice(const uint8_t* in, int64_t bh, int64_t T, int64_t row_bytes,
+                      int64_t t_lo, int64_t t_len, uint8_t* base) {
+  const size_t slice_bytes = static_cast<size_t>(t_len * row_bytes);
+  const size_t head_stride = static_cast<size_t>(T * row_bytes);
+  const size_t t_off = static_cast<size_t>(t_lo * row_bytes);
+  for (int64_t i = 0; i < bh; ++i) {
+    std::memcpy(base + static_cast<size_t>(i) * head_stride + t_off,
+                in + static_cast<size_t>(i) * slice_bytes, slice_bytes);
+  }
+}
+
+size_t cold_lru_cap() {
+  static const size_t cap = []() -> size_t {
+    const char* e = std::getenv("VEYSTRIX_KV_COLD_LRU_PAGES");
+    if (e && *e) {
+      const long v = std::atol(e);
+      if (v > 0) return static_cast<size_t>(v);
+    }
+    return 64;  // 64 pages = 16K cold tokens (~18 MiB per visit, ~144 MiB across 8 visits)
+  }();
+  return cap;
+}
 
 bool valid_bits(int b) { return b == 16 || b == 8 || b == 4 || b == 3 || b == 2; }
 
@@ -48,6 +118,227 @@ std::vector<mx::array> zeros_like_rows(const std::vector<mx::array>& enc, int64_
 }
 
 }  // namespace
+
+struct KVStore::ColdPageSpill {
+  struct TensorSpec {
+    int64_t B = 0, H = 0, D = 0;
+    mx::Dtype dtype = mx::uint32;
+    size_t elem_size = 0;
+    size_t page_bytes = 0;  // B * H * pg * D * elem_size
+  };
+
+  int fd = -1;
+  int64_t pg = 256;
+  int nk = 0;
+  int nv = 0;
+  std::vector<TensorSpec> specs;  // [0..nk) = K, [nk..nk+nv) = V
+  size_t total_page_bytes = 0;
+  int64_t spilled_pages = 0;
+
+  // Bounded RAM LRU cache of recently accessed cold pages (raw page bytes).
+  size_t lru_max = 64;
+  std::list<std::pair<int64_t, std::vector<uint8_t>>> lru;
+  std::unordered_map<int64_t, std::list<std::pair<int64_t, std::vector<uint8_t>>>::iterator> lru_map;
+
+  ColdPageSpill() : lru_max(cold_lru_cap()) {}
+  ~ColdPageSpill() {
+    if (fd >= 0) ::close(fd);
+  }
+  ColdPageSpill(const ColdPageSpill&) = delete;
+  ColdPageSpill& operator=(const ColdPageSpill&) = delete;
+
+  void ensure_open(const KVSeg& mid, int64_t page_toks) {
+    if (fd >= 0) return;
+    pg = page_toks;
+    nk = static_cast<int>(mid.k.size());
+    nv = static_cast<int>(mid.v.size());
+    specs.clear();
+    total_page_bytes = 0;
+    auto add_spec = [&](const mx::array& a) {
+      TensorSpec s;
+      s.B = a.shape(0);
+      s.H = a.shape(1);
+      s.D = a.shape(3);
+      s.dtype = a.dtype();
+      s.elem_size = mx::size_of(a.dtype());
+      s.page_bytes = static_cast<size_t>(s.B * s.H * pg * s.D) * s.elem_size;
+      total_page_bytes += s.page_bytes;
+      specs.push_back(s);
+    };
+    for (const auto& a : mid.k) add_spec(a);
+    for (const auto& a : mid.v) add_spec(a);
+
+    const char* tmpdir = std::getenv("VEYSTRIX_KV_SPILL_DIR");
+    if (!tmpdir || !*tmpdir) tmpdir = std::getenv("TMPDIR");
+    if (!tmpdir || !*tmpdir) tmpdir = "/tmp";
+    std::string tmpl = std::string(tmpdir);
+    if (!tmpl.empty() && tmpl.back() != '/') tmpl.push_back('/');
+    tmpl += "veystrix_kv_spill_XXXXXX";
+    std::vector<char> path(tmpl.begin(), tmpl.end());
+    path.push_back('\0');
+    fd = ::mkstemp(path.data());
+    if (fd < 0) throw std::runtime_error("kv spill: mkstemp failed");
+    // Unlink immediately so macOS reclaims SSD space even on unexpected termination.
+    ::unlink(path.data());
+#ifdef F_NOCACHE
+    // Avoid polluting macOS OS page cache with cold KV pages.
+    ::fcntl(fd, F_NOCACHE, 1);
+#endif
+  }
+
+  void append_middle_pages(const KVSeg& mid, int64_t n_pages) {
+    if (n_pages <= 0) return;
+    ensure_open(mid, pg);
+    const int64_t T = n_pages * pg;
+    std::vector<mx::array> evals;
+    evals.reserve(static_cast<size_t>(nk + nv));
+    for (int i = 0; i < nk; ++i) evals.push_back(mx::contiguous(rows(mid.k[i], 0, T)));
+    for (int i = 0; i < nv; ++i) evals.push_back(mx::contiguous(rows(mid.v[i], 0, T)));
+    mx::eval(evals);
+
+    std::vector<uint8_t> page_buf(total_page_bytes);
+    for (int64_t p = 0; p < n_pages; ++p) {
+      size_t off = 0;
+      for (size_t si = 0; si < specs.size(); ++si) {
+        const TensorSpec& s = specs[si];
+        const auto* src = static_cast<const uint8_t*>(evals[si].data<void>());
+        extract_4d_slice(src, s.B * s.H, T, s.D * static_cast<int64_t>(s.elem_size),
+                         p * pg, pg, page_buf.data() + off);
+        off += s.page_bytes;
+      }
+      const off_t foff = static_cast<off_t>(spilled_pages + p) * static_cast<off_t>(total_page_bytes);
+      if (!pwrite_all(fd, page_buf.data(), total_page_bytes, foff)) {
+        throw std::runtime_error("kv spill: pwrite failed");
+      }
+    }
+    spilled_pages += n_pages;
+  }
+
+  const std::vector<uint8_t>& get_page_bytes(int64_t cold_p) {
+    auto it = lru_map.find(cold_p);
+    if (it != lru_map.end()) {
+      lru.splice(lru.begin(), lru, it->second);
+      return it->second->second;
+    }
+    std::vector<uint8_t> buf(total_page_bytes);
+    const off_t foff = static_cast<off_t>(cold_p) * static_cast<off_t>(total_page_bytes);
+    if (!pread_all(fd, buf.data(), total_page_bytes, foff)) {
+      throw std::runtime_error("kv spill: pread failed");
+    }
+    lru.emplace_front(cold_p, std::move(buf));
+    lru_map[cold_p] = lru.begin();
+    while (lru.size() > lru_max) {
+      lru_map.erase(lru.back().first);
+      lru.pop_back();
+    }
+    return lru.front().second;
+  }
+
+  std::pair<std::vector<mx::array>, std::vector<mx::array>> fetch_pages(const std::vector<int64_t>& pids) {
+    const int64_t np = static_cast<int64_t>(pids.size());
+    const int64_t T = np * pg;
+    // Prefetch all cache-missed cold pages in parallel across NVMe lanes before scattering.
+    std::vector<int64_t> misses;
+    misses.reserve(static_cast<size_t>(np));
+    for (int64_t cp : pids) {
+      if (lru_map.find(cp) == lru_map.end()) misses.push_back(cp);
+    }
+    if (misses.size() > 1) {
+      std::vector<std::vector<uint8_t>> loaded(misses.size());
+      std::atomic<bool> io_ok{true};
+      const int f = fd;
+      const size_t pbytes = total_page_bytes;
+#ifdef __APPLE__
+      dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+      std::atomic<bool>* ok_p = &io_ok;
+      std::vector<std::vector<uint8_t>>* loaded_p = &loaded;
+      const std::vector<int64_t>* misses_p = &misses;
+      dispatch_apply(misses.size(), q, ^(size_t i) {
+        std::vector<uint8_t> buf(pbytes);
+        const off_t foff = static_cast<off_t>((*misses_p)[i]) * static_cast<off_t>(pbytes);
+        if (!pread_all(f, buf.data(), pbytes, foff)) {
+          ok_p->store(false, std::memory_order_relaxed);
+          return;
+        }
+        (*loaded_p)[i] = std::move(buf);
+      });
+#else
+      for (size_t i = 0; i < misses.size(); ++i) {
+        loaded[i].resize(pbytes);
+        const off_t foff = static_cast<off_t>(misses[i]) * static_cast<off_t>(pbytes);
+        if (!pread_all(f, loaded[i].data(), pbytes, foff)) io_ok.store(false);
+      }
+#endif
+      if (!io_ok.load(std::memory_order_relaxed)) {
+        throw std::runtime_error("kv spill: parallel pread failed");
+      }
+      for (size_t i = 0; i < misses.size(); ++i) {
+        const int64_t cp = misses[i];
+        if (lru_map.find(cp) == lru_map.end()) {
+          lru.emplace_front(cp, std::move(loaded[i]));
+          lru_map[cp] = lru.begin();
+          while (lru.size() > lru_max) {
+            lru_map.erase(lru.back().first);
+            lru.pop_back();
+          }
+        }
+      }
+    }
+
+    std::vector<mx::allocator::Buffer> bufs;
+    bufs.reserve(specs.size());
+    std::vector<uint8_t*> ptrs;
+    ptrs.reserve(specs.size());
+    for (const TensorSpec& s : specs) {
+      mx::allocator::Buffer b = mx::allocator::malloc(s.page_bytes * static_cast<size_t>(np));
+      ptrs.push_back(static_cast<uint8_t*>(b.raw_ptr()));
+      bufs.push_back(std::move(b));
+    }
+    for (int64_t idx = 0; idx < np; ++idx) {
+      const std::vector<uint8_t>& pbuf = get_page_bytes(pids[static_cast<size_t>(idx)]);
+      size_t off = 0;
+      for (size_t si = 0; si < specs.size(); ++si) {
+        const TensorSpec& s = specs[si];
+        scatter_4d_slice(pbuf.data() + off, s.B * s.H, T, s.D * static_cast<int64_t>(s.elem_size),
+                         idx * pg, pg, ptrs[si]);
+        off += s.page_bytes;
+      }
+    }
+    std::vector<mx::array> ks, vs;
+    ks.reserve(static_cast<size_t>(nk));
+    vs.reserve(static_cast<size_t>(nv));
+    for (size_t si = 0; si < specs.size(); ++si) {
+      const TensorSpec& s = specs[si];
+      mx::array arr(bufs[si], mx::Shape{static_cast<int>(s.B), static_cast<int>(s.H),
+                                        static_cast<int>(T), static_cast<int>(s.D)},
+                    s.dtype);
+      if (static_cast<int>(si) < nk) ks.push_back(std::move(arr));
+      else vs.push_back(std::move(arr));
+    }
+    return {std::move(ks), std::move(vs)};
+  }
+
+  void truncate_pages(int64_t keep_pages) {
+    if (keep_pages >= spilled_pages) return;
+    spilled_pages = std::max<int64_t>(0, keep_pages);
+    for (auto it = lru.begin(); it != lru.end();) {
+      if (it->first >= spilled_pages) {
+        lru_map.erase(it->first);
+        it = lru.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  int64_t ram_bytes() const {
+    return static_cast<int64_t>(lru.size() * total_page_bytes);
+  }
+
+  int64_t disk_bytes() const {
+    return spilled_pages * static_cast<int64_t>(total_page_bytes);
+  }
+};
 
 KVPolicy KVPolicy::from_mode(const std::string& mode, int64_t window, int prefix,
                              int hist_k_bits, int hist_v_bits) {
@@ -189,6 +480,96 @@ int64_t KVStore::history_end() const {
   return std::max<int64_t>(std::min<int64_t>(n_, P), h);
 }
 
+int64_t KVStore::max_cold_ram_pages(size_t page_bytes) const {
+  if (const char* e = std::getenv("VEYSTRIX_KV_MAX_RAM_PAGES"); e && *e) {
+    const long long v = std::atoll(e);
+    if (v >= 0) return static_cast<int64_t>(v);
+  }
+  if (page_bytes == 0) return 1024;
+  const size_t phys = membudget::physical_ram_bytes();
+  // Estimate non-KV resident baseline (~7.5 GiB on 16 GB, else active memory).
+  const size_t active = mx::get_active_memory();
+  const size_t budget = membudget::kv_ram_budget_bytes(phys, std::min(active, phys / 2));
+  // Divide across up to 8 full-attention visits (Inkling 2 Mini has 8).
+  constexpr size_t kFullVisits = 8;
+  size_t per_store = budget / kFullVisits;
+  const int pressure = membudget::memory_pressure_level();
+  const size_t avail = membudget::available_ram_bytes();
+  if (pressure >= 4 || avail < (size_t{1} << 30)) {
+    per_store = std::min<size_t>(per_store / 4, size_t{16} << 20);
+  } else if (pressure >= 2 && avail < (size_t{2} << 30)) {
+    per_store /= 2;
+  }
+  return std::max<int64_t>(policy_.sparse_top_pages, static_cast<int64_t>(per_store / page_bytes));
+}
+
+void KVStore::spill_cold_if_needed(bool force) {
+  if (!policy_.sparse_paged || policy_.sliding_window > 0) return;
+  if (middle_.k.empty() || middle_.len < policy_.page) return;
+  const int64_t pg = policy_.page;
+  const int64_t full_pages = middle_.len / pg;
+  if (full_pages <= 0) return;
+  // Estimate per-page byte size of middle_.
+  size_t page_bytes = 0;
+  for (const auto& a : middle_.k)
+    page_bytes += static_cast<size_t>(a.shape(0) * a.shape(1) * pg * a.shape(3)) * mx::size_of(a.dtype());
+  for (const auto& a : middle_.v)
+    page_bytes += static_cast<size_t>(a.shape(0) * a.shape(1) * pg * a.shape(3)) * mx::size_of(a.dtype());
+
+  const bool already_spilling = (spill_ != nullptr && spill_->spilled_pages > 0);
+  const int64_t cap_pages = max_cold_ram_pages(page_bytes);
+  if (!force && !already_spilling && full_pages <= cap_pages) return;
+
+  if (!spill_) {
+    spill_ = std::make_shared<ColdPageSpill>();
+  } else if (spill_.use_count() > 1) {
+    // Copy-on-write fork safety: keep original spill immutable if shared.
+    auto fresh = std::make_shared<ColdPageSpill>();
+    if (spill_->spilled_pages > 0) {
+      std::vector<int64_t> all_ids(static_cast<size_t>(spill_->spilled_pages));
+      for (int64_t i = 0; i < spill_->spilled_pages; ++i) all_ids[static_cast<size_t>(i)] = i;
+      auto kv = spill_->fetch_pages(all_ids);
+      KVSeg tmp;
+      tmp.k = std::move(kv.first);
+      tmp.v = std::move(kv.second);
+      tmp.len = spill_->spilled_pages * pg;
+      fresh->pg = pg;
+      fresh->append_middle_pages(tmp, spill_->spilled_pages);
+    }
+    spill_ = std::move(fresh);
+  }
+  spill_->pg = pg;
+  spill_->append_middle_pages(middle_, full_pages);
+  const int64_t rem = middle_.len - full_pages * pg;
+  if (rem == 0) {
+    middle_.k.clear();
+    middle_.v.clear();
+    middle_.start += full_pages * pg;
+    middle_.len = 0;
+    middle_.cap = 0;
+  } else {
+    const int64_t drop = full_pages * pg;
+    const int64_t new_cap = ((rem + kStep - 1) / kStep) * kStep;
+    auto trim = [&](std::vector<mx::array>& buf) {
+      for (auto& a : buf) {
+        mx::array keep = mx::contiguous(rows(a, drop, middle_.len));
+        if (new_cap > rem) {
+          mx::Shape s(a.shape());
+          s[2] = static_cast<int>(new_cap - rem);
+          a = mx::concatenate({keep, mx::zeros(s, a.dtype())}, 2);
+        } else {
+          a = std::move(keep);
+        }
+      }
+    };
+    trim(middle_.k);
+    trim(middle_.v);
+    middle_.start += drop;
+    middle_.len = rem;
+    middle_.cap = new_cap;
+  }
+}
+
 void KVStore::compact_recent(int64_t keep_from) {
   // Drop recent rows before `keep_from` once enough are dead (bounded copy).
   KVSeg& r = recent_;
@@ -200,7 +581,8 @@ void KVStore::compact_recent(int64_t keep_from) {
   // every single decode step.
   const bool defer_middle = policy_.sparse_paged && policy_.sliding_window == 0 && r.kbits == 16 && r.vbits == 16;
   if (defer_middle && keep_from > r.start) {
-    const int64_t mid_written = middle_.cap > 0 ? (middle_.start + middle_.len) : policy_.prefix_tokens;
+    const int64_t spill_end = spill_ ? (policy_.prefix_tokens + spill_->spilled_pages * policy_.page) : policy_.prefix_tokens;
+    const int64_t mid_written = middle_.cap > 0 ? (middle_.start + middle_.len) : spill_end;
     if (keep_from > mid_written) {
       const int64_t src_lo = std::max<int64_t>(0, mid_written - r.start);
       const int64_t src_hi = keep_from - r.start;
@@ -208,6 +590,7 @@ void KVStore::compact_recent(int64_t keep_from) {
         mx::array k_age = rows(r.k[0], src_lo, src_hi);
         mx::array v_age = rows(r.v[0], src_lo, src_hi);
         append_seg(middle_, k_age, v_age, r.start + src_lo);
+        spill_cold_if_needed(false);
       }
     }
   }
@@ -262,12 +645,11 @@ void KVStore::compact_if_needed() {
 }
 
 int attention_query_block(int L, int kL, int Hq) {
-  // VEYSTRIX_KV_SCORE_TILE overrides the tile (tests force small blocks; port_check reads the same variable).
-  static const int64_t tile = [] {
-    const char* e = std::getenv("VEYSTRIX_KV_SCORE_TILE");
-    const long long v = e ? std::atoll(e) : 0;
-    return v > 0 ? static_cast<int64_t>(v) : kScoreTile;
-  }();
+  // Dynamically size the attention score tile by RAM tier, live free RAM, and VM pressure
+  // (VEYSTRIX_KV_SCORE_TILE overrides for tests / port_check).
+  const int64_t tile = membudget::dynamic_score_tile(
+      membudget::physical_ram_bytes(), membudget::available_ram_bytes(),
+      membudget::memory_pressure_level());
   const int64_t per_row = static_cast<int64_t>(Hq) * std::max(kL, 1);
   int64_t qb = tile / per_row;
   if (qb >= L) return L;
@@ -465,24 +847,66 @@ void KVStore::update_page_index(const mx::array& k, int64_t first_pos) {
   // pages eliminates per-token min/max graph chaining and truncate() recomputation.
   const int64_t new_n = first_pos + S;
   const int64_t complete_pages = new_n / pg;
+  if (complete_pages <= indexed_pages_) return;
   const int64_t P = policy_.prefix_tokens;
-  for (int64_t p = static_cast<int64_t>(page_k_min_.size()); p < complete_pages; ++p) {
+  std::vector<mx::array> new_mins, new_maxs;
+  int64_t p = indexed_pages_;
+  // Fast batch path when multiple consecutive full pages lie inside `k` (prefill chunks).
+  while (p < complete_pages) {
     const int64_t p_lo = p * pg;
     const int64_t p_hi = (p + 1) * pg;
-    mx::array sub = mx::array(0.0f);
     if (p_lo >= first_pos && p_hi <= new_n) {
-      sub = rows(k, p_lo - first_pos, p_hi - first_pos);
-    } else if (p_hi <= P && !prefix_.k.empty() && prefix_.kbits == 16 && p_hi <= prefix_.start + prefix_.len) {
+      int64_t batch_end = complete_pages;
+      while (batch_end > p && batch_end * pg > new_n) --batch_end;
+      const int64_t n_batch = batch_end - p;
+      mx::array sub = rows(k, p_lo - first_pos, batch_end * pg - first_pos);
+      mx::array reshaped = mx::reshape(
+          sub, {sub.shape(0), sub.shape(1), static_cast<int>(n_batch), static_cast<int>(pg), sub.shape(3)});
+      new_mins.push_back(mx::min(reshaped, 3));
+      new_maxs.push_back(mx::max(reshaped, 3));
+      p = batch_end;
+      continue;
+    }
+    mx::array sub = mx::array(0.0f);
+    if (p_hi <= P && !prefix_.k.empty() && prefix_.kbits == 16 && p_hi <= prefix_.start + prefix_.len) {
       sub = rows(prefix_.k[0], p_lo - prefix_.start, p_hi - prefix_.start);
     } else if (!recent_.k.empty() && recent_.kbits == 16 && p_lo >= recent_.start && p_hi <= recent_.start + recent_.len) {
       sub = rows(recent_.k[0], p_lo - recent_.start, p_hi - recent_.start);
     } else {
       break;
     }
-    page_k_min_.push_back(mx::min(sub, 2, /*keepdims=*/true));
-    page_k_max_.push_back(mx::max(sub, 2, /*keepdims=*/true));
-    indexed_to_ = p_hi;
+    new_mins.push_back(mx::min(sub, 2, /*keepdims=*/true));
+    new_maxs.push_back(mx::max(sub, 2, /*keepdims=*/true));
+    ++p;
   }
+  const int64_t added = p - indexed_pages_;
+  if (added <= 0) return;
+  mx::array add_min = new_mins.size() == 1 ? new_mins[0] : mx::concatenate(new_mins, 2);
+  mx::array add_max = new_maxs.size() == 1 ? new_maxs[0] : mx::concatenate(new_maxs, 2);
+
+  if (!page_k_min_buf_ || indexed_pages_ + added > indexed_cap_) {
+    const int64_t need = indexed_pages_ + added;
+    const int64_t new_cap = ((need + kPageIndexStep - 1) / kPageIndexStep) * kPageIndexStep;
+    const int64_t grow = new_cap - (page_k_min_buf_ ? indexed_cap_ : 0);
+    mx::Shape zshape(add_min.shape());
+    zshape[2] = static_cast<int>(grow);
+    mx::array z = mx::zeros(zshape, add_min.dtype());
+    if (page_k_min_buf_) {
+      page_k_min_buf_ = mx::concatenate({*page_k_min_buf_, z}, 2);
+      page_k_max_buf_ = mx::concatenate({*page_k_max_buf_, z}, 2);
+    } else {
+      page_k_min_buf_ = z;
+      page_k_max_buf_ = mx::zeros(zshape, add_max.dtype());
+    }
+    indexed_cap_ = new_cap;
+  }
+  mx::Shape s0(page_k_min_buf_->ndim(), 0), s1(page_k_min_buf_->shape());
+  s0[2] = static_cast<int>(indexed_pages_);
+  s1[2] = static_cast<int>(indexed_pages_ + added);
+  page_k_min_buf_ = mx::slice_update(*page_k_min_buf_, add_min, s0, s1);
+  page_k_max_buf_ = mx::slice_update(*page_k_max_buf_, add_max, s0, s1);
+  indexed_pages_ += added;
+  indexed_to_ = indexed_pages_ * pg;
 }
 
 mx::array KVStore::update_and_attend_rel_sink(const mx::array& queries, const mx::array& keys,
@@ -573,23 +997,37 @@ mx::array KVStore::update_and_attend_rel_sink(const mx::array& queries, const mx
   if (pre_n > 0) push_seg(prefix_, 0, pre_n, 0);
 
   // Cold history: full dense scan when small, or Quest-style top-K page selection in sparse-paged mode.
-  const int64_t H_read = defer_middle ? std::min<int64_t>(H, recent_.cap > 0 ? recent_.start : P) : H;
+  // In defer_middle mode, compact_recent() maintains the exact partition:
+  //   [P, recent_.start) in middle_/spill_, and [recent_.start, n_) in recent_.
+  // Using recent_.start directly keeps the partition gap-free even after truncate()
+  // moves history_end() earlier than recent_.start.
+  const int64_t H_read = defer_middle ? (recent_.cap > 0 ? std::min<int64_t>(n_, recent_.start) : P) : H;
   if (use_middle && H_read > P) {
     const int64_t pg = policy_.page;
     const int64_t p_start = P / pg;
     const int64_t p_end = H_read / pg;
     const int64_t n_cold = p_end - p_start;
-    if (policy_.sparse_paged && n_cold > policy_.sparse_top_pages &&
-        static_cast<int64_t>(page_k_min_.size()) >= p_end) {
-      std::vector<mx::array> cmin, cmax;
-      cmin.reserve(static_cast<size_t>(n_cold));
-      cmax.reserve(static_cast<size_t>(n_cold));
-      for (int64_t p = p_start; p < p_end; ++p) {
-        cmin.push_back(page_k_min_[p]);
-        cmax.push_back(page_k_max_[p]);
+    const int64_t n_spilled = spill_ ? spill_->spilled_pages : 0;
+    auto push_direct = [&](std::vector<mx::array> ks, std::vector<mx::array> vs,
+                           int len_toks, mx::array abs_pos) {
+      Part p;
+      p.kbits = middle_.kbits;
+      p.vbits = middle_.vbits;
+      p.k = std::move(ks);
+      p.v = std::move(vs);
+      if (rep > 1) {
+        for (auto& a : p.k) a = mx::expand_dims(a, -3);
+        for (auto& a : p.v) a = mx::expand_dims(a, -3);
       }
-      mx::array kmin_all = mx::concatenate(cmin, 2);  // [B, Hkv, n_cold, D]
-      mx::array kmax_all = mx::concatenate(cmax, 2);  // [B, Hkv, n_cold, D]
+      p.len = len_toks;
+      parts.push_back(std::move(p));
+      abs_pos_parts.push_back(std::move(abs_pos));
+    };
+    if (policy_.sparse_paged && n_cold > policy_.sparse_top_pages &&
+        page_k_min_buf_ && indexed_pages_ >= p_end) {
+      // O(1) slice of contiguous page summary buffers (zero per-token concatenate).
+      mx::array kmin_all = rows(*page_k_min_buf_, p_start, p_end);  // [B, Hkv, n_cold, D]
+      mx::array kmax_all = rows(*page_k_max_buf_, p_start, p_end);  // [B, Hkv, n_cold, D]
       mx::array q_sum = L == 1 ? queries : mx::mean(queries, 2, /*keepdims=*/true);  // [B, Hq, 1, D]
       if (rep > 1) {
         q_sum = mx::reshape(q_sum, {B, Hkv, rep, 1, D});
@@ -606,22 +1044,80 @@ mx::array KVStore::update_and_attend_rel_sink(const mx::array& queries, const mx
       mx::array top_idx = mx::argpartition(pscores, static_cast<int>(n_cold - topk), 0);
       top_idx = mx::slice(top_idx, {static_cast<int>(n_cold - topk)}, {static_cast<int>(n_cold)});
       top_idx = mx::sort(top_idx, 0);
-      mx::eval(top_idx);
-      const uint32_t* pids = top_idx.data<uint32_t>();
-      for (int i = 0; i < topk; ++i) {
-        const int64_t cold_p = static_cast<int64_t>(pids[i]);
-        const int64_t mid_lo = cold_p * pg;
-        const int64_t mid_hi = std::min<int64_t>(mid_lo + pg, H_read - P);
-        push_seg(middle_, mid_lo, mid_hi, P + mid_lo);
+
+      if (n_spilled == 0 && (n_cold * pg == H_read - P) && !middle_.k.empty()) {
+        // Pure GPU batched gather of all top-K pages into ONE contiguous Part:
+        // zero CPU sync stall and 2 quantized_matmul calls instead of 2*topk (64).
+        auto gather_bufs = [&](const std::vector<mx::array>& bufs) {
+          std::vector<mx::array> out;
+          out.reserve(bufs.size());
+          for (const auto& a : bufs) {
+            mx::array sl = rows(a, 0, n_cold * pg);
+            mx::array rs = mx::reshape(sl, {a.shape(0), a.shape(1), static_cast<int>(n_cold),
+                                            static_cast<int>(pg), a.shape(3)});
+            mx::array tk = mx::take(rs, top_idx, 2);
+            out.push_back(mx::reshape(tk, {a.shape(0), a.shape(1), static_cast<int>(topk * pg), a.shape(3)}));
+          }
+          return out;
+        };
+        mx::array page_starts = mx::add(
+            mx::multiply(mx::astype(top_idx, mx::int32), mx::array(static_cast<int>(pg), mx::int32)),
+            mx::array(static_cast<int>(P), mx::int32));
+        mx::array abs_pos = mx::reshape(
+            mx::add(mx::expand_dims(page_starts, 1), mx::arange(static_cast<int>(pg), mx::int32)),
+            {static_cast<int>(topk * pg)});
+        push_direct(gather_bufs(middle_.k), gather_bufs(middle_.v), static_cast<int>(topk * pg), abs_pos);
+      } else {
+        mx::eval(top_idx);
+        const uint32_t* pids = top_idx.data<uint32_t>();
+        std::vector<int64_t> spill_pids;
+        std::vector<int64_t> ram_pids;
+        for (int i = 0; i < topk; ++i) {
+          const int64_t cold_p = static_cast<int64_t>(pids[i]);
+          if (cold_p < n_spilled) spill_pids.push_back(cold_p);
+          else ram_pids.push_back(cold_p);
+        }
+        if (!spill_pids.empty()) {
+          auto kv = spill_->fetch_pages(spill_pids);
+          std::vector<int32_t> pos_vec;
+          pos_vec.reserve(spill_pids.size() * static_cast<size_t>(pg));
+          for (int64_t cp : spill_pids) {
+            const int32_t base = static_cast<int32_t>(P + cp * pg);
+            for (int64_t t = 0; t < pg; ++t) pos_vec.push_back(base + static_cast<int32_t>(t));
+          }
+          mx::array abs_pos(pos_vec.data(), mx::Shape{static_cast<int>(pos_vec.size())}, mx::int32);
+          push_direct(std::move(kv.first), std::move(kv.second), static_cast<int>(pos_vec.size()), abs_pos);
+        }
+        for (int64_t cp : ram_pids) {
+          const int64_t abs_lo = P + cp * pg;
+          const int64_t mid_lo = abs_lo - middle_.start;
+          const int64_t mid_hi = std::min<int64_t>(mid_lo + pg, H_read - middle_.start);
+          if (mid_hi > mid_lo) push_seg(middle_, mid_lo, mid_hi, abs_lo);
+        }
       }
     } else {
-      push_seg(middle_, 0, H_read - P, P);
+      if (n_spilled > 0) {
+        const int64_t take_p = std::min(n_spilled, n_cold);
+        if (take_p > 0) {
+          std::vector<int64_t> spill_pids(static_cast<size_t>(take_p));
+          for (int64_t i = 0; i < take_p; ++i) spill_pids[static_cast<size_t>(i)] = i;
+          auto kv = spill_->fetch_pages(spill_pids);
+          mx::array abs_pos = mx::arange(static_cast<int>(P), static_cast<int>(P + take_p * pg), mx::int32);
+          push_direct(std::move(kv.first), std::move(kv.second), static_cast<int>(take_p * pg), abs_pos);
+        }
+      }
+      const int64_t ram_abs_lo = P + n_spilled * pg;
+      if (H_read > ram_abs_lo && !middle_.k.empty()) {
+        push_seg(middle_, ram_abs_lo - middle_.start, H_read - middle_.start, ram_abs_lo);
+      }
     }
   }
 
   if (use_recent && n_ > std::max(H_read, P)) {
-    const int64_t abs_from = std::max(H_read, P);
-    push_seg(recent_, abs_from - recent_.start, n_ - recent_.start, abs_from);
+    const int64_t abs_from = std::max<int64_t>(std::max(H_read, P), recent_.start);
+    if (n_ > abs_from) {
+      push_seg(recent_, abs_from - recent_.start, n_ - recent_.start, abs_from);
+    }
   }
   }
   if (parts.empty()) throw std::runtime_error("kv: empty rel_sink attention");
@@ -1007,9 +1503,12 @@ bool KVStore::truncate(int64_t new_n) {
     recent_.len = 0;
     recent_.start = (!dense_recent_ && policy_.sliding_window == 0 && policy_.prefix_tokens > 0 ? policy_.prefix_tokens : 0);
     n_ = 0;
+    indexed_pages_ = 0;
+    indexed_cap_ = 0;
     indexed_to_ = 0;
-    page_k_min_.clear();
-    page_k_max_.clear();
+    page_k_min_buf_.reset();
+    page_k_max_buf_.reset();
+    spill_.reset();
     return true;
   }
   const int64_t SW = policy_.sliding_window;
@@ -1057,14 +1556,38 @@ bool KVStore::truncate(int64_t new_n) {
   recent_.len = rec_len_new;
   n_ = new_n;
 
+  if (spill_ && SW == 0) {
+    const int64_t pg = policy_.page;
+    const int64_t max_spill_pages = std::max<int64_t>(0, (new_n - P) / pg);
+    if (max_spill_pages < spill_->spilled_pages) {
+      if (spill_.use_count() > 1) {
+        auto fresh = std::make_shared<ColdPageSpill>();
+        if (max_spill_pages > 0) {
+          std::vector<int64_t> keep_ids(static_cast<size_t>(max_spill_pages));
+          for (int64_t i = 0; i < max_spill_pages; ++i) keep_ids[static_cast<size_t>(i)] = i;
+          auto kv = spill_->fetch_pages(keep_ids);
+          KVSeg tmp;
+          tmp.k = std::move(kv.first);
+          tmp.v = std::move(kv.second);
+          tmp.len = max_spill_pages * pg;
+          fresh->pg = pg;
+          fresh->append_middle_pages(tmp, max_spill_pages);
+        }
+        spill_ = std::move(fresh);
+      } else {
+        spill_->truncate_pages(max_spill_pages);
+      }
+      if (middle_.k.empty()) middle_.start = P + max_spill_pages * pg;
+    }
+  }
+
   if (policy_.sparse_paged && SW == 0 && new_n < indexed_to_) {
     const int64_t pg = policy_.page;
     const int64_t keep_pages = new_n / pg;
-    if (static_cast<size_t>(keep_pages) < page_k_min_.size()) {
-      page_k_min_.erase(page_k_min_.begin() + static_cast<std::ptrdiff_t>(keep_pages), page_k_min_.end());
-      page_k_max_.erase(page_k_max_.begin() + static_cast<std::ptrdiff_t>(keep_pages), page_k_max_.end());
+    if (keep_pages < indexed_pages_) {
+      indexed_pages_ = keep_pages;
     }
-    indexed_to_ = keep_pages * pg;
+    indexed_to_ = indexed_pages_ * pg;
   }
   return true;
 }
@@ -1075,9 +1598,14 @@ int64_t KVStore::nbytes() const {
     for (const auto& a : s->k) t += a.nbytes();
     for (const auto& a : s->v) t += a.nbytes();
   }
-  for (const auto& a : page_k_min_) t += a.nbytes();
-  for (const auto& a : page_k_max_) t += a.nbytes();
+  if (page_k_min_buf_) t += page_k_min_buf_->nbytes();
+  if (page_k_max_buf_) t += page_k_max_buf_->nbytes();
+  if (spill_) t += spill_->ram_bytes();
   return t;
+}
+
+int64_t KVStore::ssd_bytes() const {
+  return spill_ ? spill_->disk_bytes() : 0;
 }
 
 void KVStore::append_state_arrays(std::vector<mx::array>& out) const {
@@ -1085,8 +1613,8 @@ void KVStore::append_state_arrays(std::vector<mx::array>& out) const {
     for (const auto& a : s->k) out.push_back(a);
     for (const auto& a : s->v) out.push_back(a);
   }
-  for (const auto& a : page_k_min_) out.push_back(a);
-  for (const auto& a : page_k_max_) out.push_back(a);
+  if (page_k_min_buf_) out.push_back(*page_k_min_buf_);
+  if (page_k_max_buf_) out.push_back(*page_k_max_buf_);
 }
 
 std::vector<std::pair<std::string, mx::array>> KVStore::save(const std::string& pfx) const {
@@ -1095,8 +1623,33 @@ std::vector<std::pair<std::string, mx::array>> KVStore::save(const std::string& 
   const KVSeg* segs[3] = {&prefix_, &middle_, &recent_};
   for (int s = 0; s < 3; ++s) {
     const KVSeg& g = *segs[s];
-    if (g.k.empty()) continue;
     const std::string base = pfx + "." + names[s];
+    if (s == 1 && spill_ && spill_->spilled_pages > 0) {
+      // Materialize spilled cold pages + any in-RAM middle tail into the snapshot.
+      const int64_t sp = spill_->spilled_pages;
+      std::vector<int64_t> all_ids(static_cast<size_t>(sp));
+      for (int64_t i = 0; i < sp; ++i) all_ids[static_cast<size_t>(i)] = i;
+      auto kv = spill_->fetch_pages(all_ids);
+      const int64_t sp_toks = sp * policy_.page;
+      const int64_t total_len = sp_toks + g.len;
+      out.emplace_back(base + ".meta",
+                       mx::array({static_cast<int64_t>(policy_.prefix_tokens), static_cast<int64_t>(total_len)},
+                                 mx::Shape{2}, mx::int64));
+      for (size_t i = 0; i < kv.first.size(); ++i) {
+        mx::array arr = (!g.k.empty() && g.len > 0)
+                            ? mx::contiguous(mx::concatenate({kv.first[i], rows(g.k[i], 0, g.len)}, 2))
+                            : mx::contiguous(kv.first[i]);
+        out.emplace_back(base + ".k" + std::to_string(i), std::move(arr));
+      }
+      for (size_t i = 0; i < kv.second.size(); ++i) {
+        mx::array arr = (!g.v.empty() && g.len > 0)
+                            ? mx::contiguous(mx::concatenate({kv.second[i], rows(g.v[i], 0, g.len)}, 2))
+                            : mx::contiguous(kv.second[i]);
+        out.emplace_back(base + ".v" + std::to_string(i), std::move(arr));
+      }
+      continue;
+    }
+    if (g.k.empty()) continue;
     out.emplace_back(base + ".meta",
                      mx::array({static_cast<int64_t>(g.start), static_cast<int64_t>(g.len)},
                                mx::Shape{2}, mx::int64));
@@ -1104,6 +1657,10 @@ std::vector<std::pair<std::string, mx::array>> KVStore::save(const std::string& 
       out.emplace_back(base + ".k" + std::to_string(i), mx::contiguous(rows(g.k[i], 0, g.len)));
     for (size_t i = 0; i < g.v.size(); ++i)
       out.emplace_back(base + ".v" + std::to_string(i), mx::contiguous(rows(g.v[i], 0, g.len)));
+  }
+  if (page_k_min_buf_ && page_k_max_buf_ && indexed_pages_ > 0) {
+    out.emplace_back(pfx + ".page_k_min", mx::contiguous(rows(*page_k_min_buf_, 0, indexed_pages_)));
+    out.emplace_back(pfx + ".page_k_max", mx::contiguous(rows(*page_k_max_buf_, 0, indexed_pages_)));
   }
   return out;
 }
@@ -1116,6 +1673,12 @@ void KVStore::load(const std::string& pfx,
     return nullptr;
   };
   prefix_ = KVSeg{}; middle_ = KVSeg{}; recent_ = KVSeg{};
+  page_k_min_buf_.reset();
+  page_k_max_buf_.reset();
+  indexed_pages_ = 0;
+  indexed_cap_ = 0;
+  indexed_to_ = 0;
+  spill_.reset();
   prefix_.kbits = prefix_.vbits = policy_.prefix_bits;
   middle_.kbits = policy_.hist_k_bits;
   middle_.vbits = policy_.hist_v_bits;
@@ -1154,12 +1717,22 @@ void KVStore::load(const std::string& pfx,
         }
     }
   }
+  if (const mx::array* pmin = get(pfx + ".page_k_min")) {
+    if (const mx::array* pmax = get(pfx + ".page_k_max")) {
+      indexed_pages_ = pmin->shape(2);
+      indexed_cap_ = indexed_pages_;
+      indexed_to_ = indexed_pages_ * policy_.page;
+      page_k_min_buf_ = *pmin;
+      page_k_max_buf_ = *pmax;
+    }
+  }
   n_ = n_tokens;
   // A restored snapshot that already split prefix_ (or has recent_.start > 0 or n_ > P+W)
   // must NOT re-enter dense_recent_ mode, otherwise the next append calls split_dense_prefix()
   // and tries to append pos 0 into a non-empty prefix_ (throwing non-contiguous segment append).
   dense_recent_ = use_dense_recent() && prefix_.k.empty() && recent_.start == 0 &&
                   n_ <= policy_.prefix_tokens + policy_.recent_tokens;
+  spill_cold_if_needed(false);
 }
 
 }  // namespace veystrix::engine::generic

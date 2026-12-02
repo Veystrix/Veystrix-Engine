@@ -79,13 +79,16 @@ SCHEMA = {
     # with argmax, which is temperature 0 and none of the rest, and greedy
     # decoding resolves a tie the same way every time. Set temperature to 0
     # for greedy, which the benchmarks need to compare token IDs.
-    "temperature": _number(1.0, 0.0, 2.0),
-    "top_p": _number(0.95, 0.0, 1.0),
+    "temperature": _number(0.65, 0.0, 2.0),
+    "top_p": _number(0.9, 0.0, 1.0),
     "top_k": _whole(20),
     "min_p": _number(0.0, 0.0, 1.0),
     # "adjust between 0 and 2 to reduce endless repetition. However, using a
     # higher value may occasionally result in language mixing"
-    "presence_penalty": _number(0.0, 0.0, 2.0),
+    "presence_penalty": _number(0.2, 0.0, 2.0),
+    "frequency_penalty": _number(0.1, 0.0, 2.0),
+    "repetition_penalty": _number(1.12, 0.0, 4.0),
+    "repetition_context_size": _whole(512),
     # how the chat behaves
     "stream_answers": _boolean(True),
     "animate": _boolean(True),

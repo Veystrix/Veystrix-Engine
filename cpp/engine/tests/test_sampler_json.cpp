@@ -61,9 +61,13 @@ int main() {
         "temperature > 0 is non-greedy");
   ok(R"({ "greedy" : false , "temperature" : 1.0 })", "whitespace");
 
-  // Unknown keys (the exact features Python does NOT have).
-  refused(R"({"frequency_penalty":0.5})", "frequency_penalty", "frequency penalty");
-  refused(R"({"repetition_penalty":1.1})", "repetition_penalty", "repetition penalty");
+  // Repetition, frequency, and context size keys are now supported.
+  SamplerSettings rep = parse_sampler_json(
+      R"({"temperature":0.65,"top_p":0.9,"presence_penalty":0.2,"frequency_penalty":0.1,"repetition_penalty":1.12,"repetition_context_size":512})");
+  check(!rep.greedy && std::fabs(rep.frequency_penalty - 0.1f) < 1e-6f &&
+        std::fabs(rep.repetition_penalty - 1.12f) < 1e-6f &&
+        rep.repetition_context_size == 512, "anti-repetition values");
+  refused(R"({"repetition_context_size":-1})", "non-negative integer", "negative repetition_context_size");
   refused(R"({"seed":7})", "seed", "seed");
   refused(R"({"stop":["END"]})", "stop", "stop strings");
   refused(R"({"grammar":"x"})", "grammar", "grammar");

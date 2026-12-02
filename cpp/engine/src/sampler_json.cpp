@@ -128,8 +128,9 @@ class Parser {
 
 SamplerSettings parse_sampler_json(const std::string& text) {
   static const std::set<std::string> allowed = {
-      "greedy", "temperature", "top_p", "top_k", "min_p", "presence_penalty",
-      "force", "probe", "logprob"};
+      "greedy", "temperature", "top_p", "top_k", "min_p",
+      "presence_penalty", "frequency_penalty", "repetition_penalty",
+      "repetition_context_size", "force", "probe", "logprob"};
   Parser parser(text, allowed);
   parser.parse();
 
@@ -147,6 +148,14 @@ SamplerSettings parse_sampler_json(const std::string& text) {
   out.min_p = static_cast<float>(parser.number_value("min_p", out.min_p));
   out.presence_penalty =
       static_cast<float>(parser.number_value("presence_penalty", out.presence_penalty));
+  out.frequency_penalty =
+      static_cast<float>(parser.number_value("frequency_penalty", out.frequency_penalty));
+  out.repetition_penalty =
+      static_cast<float>(parser.number_value("repetition_penalty", out.repetition_penalty));
+  double rep_ctx = parser.number_value("repetition_context_size", out.repetition_context_size);
+  if (rep_ctx < 0 || rep_ctx != std::floor(rep_ctx) || rep_ctx > 2147483647.0)
+    fail("repetition_context_size must be a non-negative integer");
+  out.repetition_context_size = static_cast<int>(rep_ctx);
   double top_k = parser.number_value("top_k", out.top_k);
   if (top_k < 0 || top_k != std::floor(top_k))
     fail("top_k must be a non-negative integer");

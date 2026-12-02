@@ -260,7 +260,15 @@ def run_mode(lib, ckpt, recipe, mode, window, prefix, ids, facts, forced, answer
     if watcher:
         watcher.start()
     s = cpp.session()
-    stop = {t for t in (tokenizer.convert_tokens_to_ids("<|im_end|>"), tokenizer.eos_token_id) if t is not None}
+    stop = {
+        t
+        for t in (
+            tokenizer.convert_tokens_to_ids("<|im_end|>"),
+            tokenizer.convert_tokens_to_ids("<|eot_id|>"),
+            tokenizer.eos_token_id,
+        )
+        if t is not None
+    }
     body, tail = ids[:-forced], ids[-forced:]
     b.prefill(s, body[:chunk])
     for at in range(chunk, len(body), chunk):

@@ -30,6 +30,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -121,6 +122,7 @@ class KVStore {
   void load(const std::string& prefix, const std::vector<std::pair<std::string, mx::array>>& arrays,
             int64_t n_tokens);
   int64_t nbytes() const;
+  int64_t ssd_bytes() const;
   void append_state_arrays(std::vector<mx::array>& out) const;
 
   // Roll back the tail of the KV cache to `new_n <= n_` (used by speculative verification).
@@ -128,24 +130,33 @@ class KVStore {
   bool truncate(int64_t new_n);
   // Run deferred recent-window compaction (and lazy INT4 aging in sparse-paged mode).
   void compact_if_needed();
+  // Proactively spill cold middle pages to SSD when memory pressure is elevated.
+  void spill_cold_if_needed(bool force = false);
 
   // Region boundaries for the current length (for tests/telemetry).
   int64_t history_end() const;
-  int64_t indexed_pages() const { return static_cast<int64_t>(page_k_min_.size()); }
+  int64_t indexed_pages() const { return indexed_pages_; }
 
  private:
+  struct ColdPageSpill;
   KVPolicy policy_;
   int64_t n_ = 0;
   KVSeg prefix_, middle_, recent_;
   bool init_ = false;
   bool dense_recent_ = false;
-  // Quest-style per-page min/max key summaries for sparse-paged 1M context (1 entry per 256-tok page).
-  std::vector<mx::array> page_k_min_, page_k_max_;
+  // Quest-style contiguous per-page min/max key summaries for sparse-paged 1M context:
+  // [B, Hkv, indexed_cap_, D], valid rows [0, indexed_pages_).
+  std::optional<mx::array> page_k_min_buf_, page_k_max_buf_;
+  int64_t indexed_pages_ = 0;
+  int64_t indexed_cap_ = 0;
   int64_t indexed_to_ = 0;
+  // Proactive SSD spill store for cold sparse-paged middle_ history (unlinked temp file + bounded RAM LRU).
+  std::shared_ptr<ColdPageSpill> spill_;
 
   void append_seg(KVSeg& seg, const mx::array& k, const mx::array& v, int64_t first_pos);
   void compact_recent(int64_t keep_from);
   void update_page_index(const mx::array& k, int64_t first_pos);
+  int64_t max_cold_ram_pages(size_t page_bytes) const;
   // Sparse-paged BF16 prefix + BF16 recent form one adjacent region. Keep them
   // in a single contiguous buffer until history ages past P + W, then split the
   // protected prefix back out and hand aged pages to the existing INT4 middle.

@@ -79,11 +79,11 @@ def default_cold_prefill(kv_cache=None):
     return 65536 if kv_cache == "tiered4" else 32768
 
 
-MAX_BODY = 16 * 1024 * 1024
+MAX_BODY = 32 * 1024 * 1024
 # Tokens always kept free for the answer. A prompt that leaves less is refused rather than answered with a stub.
 MIN_OUTPUT_RESERVE = context_budget.MIN_OUTPUT_RESERVE
 GONE_CHECK_SECONDS = 1.0
-SSE_KEEPALIVE_SECONDS = float(os.environ.get("VEYSTRIX_SSE_KEEPALIVE_SECONDS", "15"))
+SSE_KEEPALIVE_SECONDS = float(os.environ.get("VEYSTRIX_SSE_KEEPALIVE_SECONDS", "10"))
 RESPONSE_BUFFER_BYTES = 4 * 1024 * 1024
 RESPONSE_WRITE_TIMEOUT = 5.0
 TOOL_CALL = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
@@ -98,10 +98,12 @@ XML_PARAMETER = re.compile(
 class RequestError(ValueError):
     kind: str | None = None             # explicit OpenAI error type; None derives it from the status
 
-    def __init__(self, message: str, status: int = 400, code: str | None = None):
+    def __init__(self, message: str, status: int = 400, code: str | None = None,
+                 retry_after: int | None = None):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.retry_after = retry_after
 
 
 class ContextLimitError(RequestError):
@@ -1247,13 +1249,20 @@ class ModelService:
             except Exception:
                 pass
 
+        cpp_cache = None
+        if store is None and backend is not None and callable(getattr(backend, "prefix_cache_diagnostics", None)):
+            try:
+                cpp_cache = backend.prefix_cache_diagnostics()
+            except Exception:
+                cpp_cache = None
+
         ram_bytes = store._ram_bytes if store else 0
-        ram_entries = len(store._ram) if store else 0
+        ram_entries = len(store._ram) if store else (cpp_cache.get("ram_cache_entries", 0) if cpp_cache else 0)
         ram_budget = store.ram_budget if store else 0
-        ssd_bytes = sum(m["bytes"] for m in store._disk.values()) if store else 0
-        ssd_entries = len(store._disk) if store else 0
-        ssd_budget = store.disk_budget if store else 0
-        ssd_dir = str(store.directory) if store and store.directory else None
+        ssd_bytes = sum(m["bytes"] for m in store._disk.values()) if store else (cpp_cache.get("ssd_cache_bytes", 0) if cpp_cache else 0)
+        ssd_entries = len(store._disk) if store else (cpp_cache.get("ssd_cache_entries", 0) if cpp_cache else 0)
+        ssd_budget = store.disk_budget if store else (cpp_cache.get("ssd_cache_budget_bytes", 0) if cpp_cache else 0)
+        ssd_dir = str(store.directory) if store and store.directory else (cpp_cache.get("ssd_cache_directory") if cpp_cache else None)
 
         swap_growth_mb = 0.0
         swap_base_mb = 0.0
@@ -1272,8 +1281,9 @@ class ModelService:
             except Exception:
                 pass  # a diagnostics read must not fail the endpoint
 
+        cache_enabled = (store is not None) or bool(cpp_cache and cpp_cache.get("cache_enabled"))
         return {
-            "cache_enabled": store is not None,
+            "cache_enabled": cache_enabled,
             "ram_cache_bytes": ram_bytes,
             "ram_cache_entries": ram_entries,
             "ram_cache_budget_bytes": ram_budget,
@@ -1284,9 +1294,9 @@ class ModelService:
             "active_model_state_bytes": active_bytes,
             **({"flashnext_kv": kv_details} if kv_details is not None else {}),
             "matched_prefix_tokens": matched_prefix_tok,
-            "reused_tokens": st.reused_tokens if st else 0,
-            "ram_hits": st.ram_hits if st else 0,
-            "ssd_hits": st.ssd_hits if st else 0,
+            "reused_tokens": st.reused_tokens if st else (cpp_cache.get("reused_tokens", 0) if cpp_cache else 0),
+            "ram_hits": st.ram_hits if st else (cpp_cache.get("ram_hits", 0) if cpp_cache else 0),
+            "ssd_hits": st.ssd_hits if st else (cpp_cache.get("ssd_hits", 0) if cpp_cache else 0),
             # Stored entries are not hits. Static-prefix hits are not tracked
             # independently, so expose unknown rather than fabricate a count.
             "static_prefix_hits": None,
@@ -1295,18 +1305,18 @@ class ModelService:
             "prefix_mismatches": getattr(st, "prefix_mismatches", 0) if st else 0,
             "state_invalids": getattr(st, "state_invalids", 0) if st else 0,
             "evicted_hits": getattr(st, "evicted_hits", 0) if st else 0,
-            "restore_failures": getattr(st, "restore_failures", 0) if st else 0,
+            "restore_failures": getattr(st, "restore_failures", 0) if st else (cpp_cache.get("restore_failures", 0) if cpp_cache else 0),
             "cold_lookups": getattr(st, "cold_lookups", 0) if st else 0,
             "evictions_ram": getattr(st, "evicted_ram", 0) if st else 0,
             "evictions_ssd": getattr(st, "evicted_ssd", 0) if st else 0,
-            "ssd_writes": getattr(st, "ssd_writes", 0) if st else 0,
+            "ssd_writes": getattr(st, "ssd_writes", 0) if st else (cpp_cache.get("ssd_writes", 0) if cpp_cache else 0),
             "ssd_bytes_written": getattr(st, "ssd_bytes_written", 0) if st else 0,
             "ssd_bytes_read": getattr(st, "ssd_bytes_read", 0) if st else 0,
             "writes_skipped": getattr(st, "writes_skipped", 0) if st else 0,
             "pressure_invalidated_snapshots": getattr(st, "pressure_invalidated", 0) if st else 0,
             "pressure_invalidated_bytes": getattr(st, "pressure_invalidated_bytes", 0) if st else 0,
-            "restore_seconds": getattr(st, "restore_seconds", 0.0) if st else 0.0,
-            "snapshot_seconds": getattr(last_prefix, "snapshot_seconds", 0.0) if last_prefix else 0.0,
+            "restore_seconds": getattr(st, "restore_seconds", 0.0) if st else (cpp_cache.get("restore_seconds", 0.0) if cpp_cache else 0.0),
+            "snapshot_seconds": getattr(last_prefix, "snapshot_seconds", 0.0) if last_prefix else (cpp_cache.get("snapshot_seconds", 0.0) if cpp_cache else 0.0),
             "newly_computed_prefill_tokens": last_prefill_tok,
             "actual_prefill_seconds": last_prefill_sec,
             "decode_tokens_per_second": last_decode_rate,
@@ -1488,6 +1498,47 @@ class ModelService:
         flight_recorder.record("effort_turn_not_inserted", reason="no system end marker in the prompt")
         return ids
 
+    def _check_memory_backpressure(self, backend) -> None:
+        """Reclaim inactive caches under memory pressure; return 503 + Retry-After if still critical."""
+        if os.environ.get("VEYSTRIX_DISABLE_MEMORY_BACKPRESSURE") == "1":
+            return
+        reclaim = getattr(type(backend), "reclaim_memory", None)
+        if not callable(reclaim):
+            return
+        try:
+            from veystrix.memory_budget_runtime import read_machine
+            from veystrix.memory_tiers import GIB, swap_ceiling_bytes
+            _total, avail, swap_used, pressure = read_machine()
+        except Exception:
+            return
+        under_pressure = (
+            pressure >= 4
+            or avail < GIB
+            or (pressure >= 2 and swap_used >= swap_ceiling_bytes() and avail < int(1.5 * GIB))
+        )
+        if not under_pressure:
+            return
+        # Step 1: proactively flush parked sessions to SSD and reclaim Python/MLX buffers.
+        try:
+            backend.reclaim_memory()
+            import gc
+            gc.collect()
+        except Exception:
+            pass
+        try:
+            _total, avail, swap_used, pressure = read_machine()
+        except Exception:
+            return
+        still_critical = (
+            (pressure >= 4 and avail < int(0.75 * GIB))
+            or (pressure >= 2 and swap_used >= swap_ceiling_bytes() and avail < int(1.5 * GIB))
+        )
+        if still_critical:
+            raise RequestError(
+                f"server is under memory pressure (available {avail / GIB:.2f} GiB, "
+                f"swap {swap_used / GIB:.2f} GiB, pressure={pressure}); retry shortly",
+                503, "memory_pressure_busy", retry_after=10)
+
     def _adopt(self, rendered: str, ids=None, effort_text: str = "") -> bool:
         """Feed the prompt, keeping the cache when it holds a prefix.
 
@@ -1499,6 +1550,7 @@ class ModelService:
         """
         session = self.session
         backend = session.backend
+        self._check_memory_backpressure(backend)
         encode = getattr(backend, "encode", None)
         common_prefix = getattr(backend, "common_prefix", None)
         if encode is None or common_prefix is None:
@@ -1971,17 +2023,22 @@ class ModelService:
 # IGNORED ones are sampling controls the server fixes per process (see
 # --temperature), so they are listed in the X-Veystrix-Ignored-Fields header
 # instead of vanishing. Everything else is refused by name.
-CHAT_HONOURED = {"model", "messages", "stream", "stream_options", "max_tokens",
-                 "max_completion_tokens", "tools",
-                 # per-request reasoning controls, see veystrix/reasoning.py (applied to this request only)
-                 "reasoning", "reasoning_effort", "chat_template_kwargs", "enable_thinking"}
+CHAT_HONOURED = {
+    "model", "messages", "stream", "stream_options", "max_tokens",
+    "max_completion_tokens", "tools",
+    # per-request sampling controls
+    "temperature", "top_p", "top_k", "min_p",
+    "presence_penalty", "frequency_penalty", "repetition_penalty",
+    "repetition_context_size",
+    # per-request reasoning controls, see veystrix/reasoning.py (applied to this request only)
+    "reasoning", "reasoning_effort", "chat_template_kwargs", "enable_thinking",
+}
 CHAT_ACCEPTED = {"store", "user", "metadata",
                  # OpenAI request metadata: prompt_cache_key routes the provider's own cache and
                  # safety_identifier tags a request for provider-side accounting. This engine keeps
                  # its own prefix cache, so neither reaches the model (Kimi Code sends the first).
                  "prompt_cache_key", "safety_identifier"}
-CHAT_IGNORED = {"temperature", "top_p", "top_k", "presence_penalty", "frequency_penalty",
-                "seed", "parallel_tool_calls"}
+CHAT_IGNORED = {"seed", "parallel_tool_calls"}
 
 
 def _check_chat_fields(payload: dict) -> list[str]:
@@ -2157,6 +2214,9 @@ class VeystrixHandler(BaseHTTPRequestHandler):
     def _error(self, message, status=400, code=None, headers=None, kind=None):
         """OpenAI error object: message, type, param and code are always present."""
         kind = kind or self.ERROR_TYPES.get(status, "server_error" if status >= 500 else "invalid_request_error")
+        retry_after = getattr(message, "retry_after", None)
+        if retry_after is not None and not (headers and "Retry-After" in headers):
+            headers = {**(headers or {}), "Retry-After": str(retry_after)}
         if code == "memory_critical_stop":
             # OpenAI-style SDKs honour this: a safety stop is never retried automatically, whatever maxRetries says.
             headers = {**(headers or {}), "x-should-retry": "false"}
@@ -2657,17 +2717,68 @@ class VeystrixHandler(BaseHTTPRequestHandler):
         local.reasoning = reasoning
         return lambda: setattr(local, "reasoning", None)
 
+    def _set_request_sampling(self, payload, service=None):
+        """Apply per-request sampling parameters, inheriting anti-repetition defaults."""
+        from veystrix.sampling import Sampling
+        import warnings
+
+        service = service or self._inference_service()
+        backend = getattr(getattr(service, "session", None), "backend", None)
+        if backend is None or not hasattr(backend, "sampling"):
+            return lambda: None
+        prev = backend.sampling
+        base = prev if isinstance(prev, Sampling) and not prev.greedy else Sampling()
+
+        def _num(name, default, low, high, is_int=False):
+            raw = payload.get(name)
+            if raw is None:
+                return default
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                raise RequestError(f"{name} must be a number", 400, "invalid_request_error")
+            val = int(raw) if is_int else float(raw)
+            if is_int and raw != val:
+                raise RequestError(f"{name} must be an integer", 400, "invalid_request_error")
+            if not (low <= val <= high):
+                raise RequestError(f"{name} must be between {low} and {high}", 400, "invalid_request_error")
+            return val
+
+        temp = _num("temperature", base.temperature, 0.0, 2.0)
+        has_explicit_rep = payload.get("repetition_penalty") is not None
+        rep = _num("repetition_penalty", base.repetition_penalty, 0.01, 4.0)
+        if temp < 0.1 and not has_explicit_rep:
+            warnings.warn(
+                f"temperature={temp} < 0.1 without explicit repetition_penalty; "
+                f"applying default repetition_penalty={rep}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        backend.sampling = Sampling(
+            temperature=temp,
+            top_p=_num("top_p", base.top_p, 0.0, 1.0),
+            top_k=_num("top_k", base.top_k, 0, 1000000, is_int=True),
+            min_p=_num("min_p", base.min_p, 0.0, 1.0),
+            presence_penalty=_num("presence_penalty", base.presence_penalty, -2.0, 2.0),
+            frequency_penalty=_num("frequency_penalty", base.frequency_penalty, -2.0, 2.0),
+            repetition_penalty=rep,
+            repetition_context_size=_num(
+                "repetition_context_size", base.repetition_context_size, 0, 1000000, is_int=True
+            ),
+        )
+        return lambda: setattr(backend, "sampling", prev)
+
     def _run_endpoint(self, payload, body_fn, *, check_chat=False):
         service = self._inference_service()
         if check_chat:
             self._ignored_fields = _check_chat_fields(payload)
-        reset = self._set_request_reasoning(payload, service)
+        reset_reasoning = self._set_request_reasoning(payload, service)
+        reset_sampling = self._set_request_sampling(payload, service)
         if check_chat:
             self._reasoning = service._request.reasoning
         try:
             return body_fn(payload, service)
         finally:
-            reset()
+            reset_sampling()
+            reset_reasoning()
 
     def _chat(self, payload):
         return self._run_endpoint(payload, self._chat_body, check_chat=True)

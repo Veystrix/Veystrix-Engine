@@ -535,8 +535,13 @@ def _apply_backend_limits(backend) -> None:
     os.environ["VEYSTRIX_CONTEXT_LIMIT"] = str(min(context, int(current)) if current and current.isdigit() else context)
     # Size single-request prefill admission from the Mac's unified memory tier
     # (32K on 16 GB, 64K on 24 GB, 128K on 32 GB, 256K on 48 GB, 512K on 64 GB,
-    # 1M on 96-128 GB) so larger Macs use their RAM without jeopardizing 16 GB.
-    tier_prefill = current_tier().prefill_limit
+    # 1M on 96-128 GB). Generic sparse-paged Inkling 2 Mini uses bounded chunked
+    # prefill + proactive SSD KV spilling, so it safely admits up to `context` (1M).
+    kv_mode = getattr(getattr(backend, "kv_plan", None), "mode", "") or ""
+    if getattr(backend, "family", "") == "inkling2-mini" and kv_mode.startswith("sparse-paged"):
+        tier_prefill = context
+    else:
+        tier_prefill = current_tier().prefill_limit
     for name in ("VEYSTRIX_MAX_COLD_PREFILL", "VEYSTRIX_MAX_INCREMENTAL_PREFILL"):
         backend_limit = getattr(backend, name.removeprefix("VEYSTRIX_").lower(), None) or context
         limit = min(context, backend_limit, tier_prefill)
@@ -610,9 +615,20 @@ def main() -> int:
     parser.add_argument("--fusion-margin-tokens", type=int, default=0)
     parser.add_argument("--fusion-max-prompt", type=int, default=0)
     parser.add_argument("--fusion-model", default=None)
-    parser.add_argument("--temperature", type=float, default=0.0)
-    parser.add_argument("--repetition-penalty", type=float, default=1.12)
-    parser.add_argument("--repetition-context-size", type=int, default=512)
+    parser.add_argument("--temperature", type=float, default=None,
+                        help="sampling temperature (default: 0.65)")
+    parser.add_argument("--top-p", type=float, default=None,
+                        help="nucleus sampling top-p (default: 0.9)")
+    parser.add_argument("--top-k", type=int, default=None,
+                        help="top-k sampling cutoff (default: 20)")
+    parser.add_argument("--presence-penalty", type=float, default=None,
+                        help="presence penalty (default: 0.2)")
+    parser.add_argument("--frequency-penalty", type=float, default=None,
+                        help="frequency penalty (default: 0.1)")
+    parser.add_argument("--repetition-penalty", type=float, default=None,
+                        help="repetition penalty (default: 1.12)")
+    parser.add_argument("--repetition-context-size", type=int, default=None,
+                        help="recent token window for repetition penalties (default: 512)")
     parser.add_argument("--backtrack-bias", type=float, default=0.0)
     parser.add_argument("--session-dir", default=None)
     parser.add_argument("--workspace", default=None)
@@ -698,6 +714,29 @@ def main() -> int:
             prefs["show_thinking"] = True
     if args.show_thinking is not None:
         prefs["show_thinking"] = args.show_thinking
+    for key, env_name, cast in (
+        ("temperature", "VEYSTRIX_TEMPERATURE", float),
+        ("top_p", "VEYSTRIX_TOP_P", float),
+        ("top_k", "VEYSTRIX_TOP_K", int),
+        ("presence_penalty", "VEYSTRIX_PRESENCE_PENALTY", float),
+        ("frequency_penalty", "VEYSTRIX_FREQUENCY_PENALTY", float),
+        ("repetition_penalty", "VEYSTRIX_REPETITION_PENALTY", float),
+        ("repetition_context_size", "VEYSTRIX_REPETITION_CONTEXT_SIZE", int),
+    ):
+        cli_val = getattr(args, key, None)
+        if cli_val is not None:
+            prefs[key] = cast(cli_val)
+        elif os.environ.get(env_name):
+            try:
+                prefs[key] = cast(os.environ[env_name])
+            except ValueError:
+                pass
+    if float(prefs.get("temperature", 0.65)) < 0.1 and args.repetition_penalty is None and not os.environ.get("VEYSTRIX_REPETITION_PENALTY"):
+        print(
+            f"veystrix: warning: temperature={prefs['temperature']} < 0.1 without explicit "
+            f"--repetition-penalty; using repetition_penalty={prefs.get('repetition_penalty', 1.12)}",
+            file=sys.stderr,
+        )
     if prefs["model"] == INKLING2_MINI:
         from veystrix.checkpoints import resolve_inkling2_mini
 

@@ -56,6 +56,19 @@ int memory_pressure_level();
 //   16 GB -> 256 MiB, 24-32 GB -> 512 MiB, 48-64 GB -> 1 GiB, 96-128+ GB -> 2 GiB.
 size_t tier_mlx_cache_bytes();
 
+// Tier-appropriate MLX hard working-set ceiling (bytes) to prevent runaway
+// allocations from pushing unified memory into swap.
+size_t tier_mlx_memory_bytes();
+
+// Total RAM budget for cold quantized KV history across all full-attention
+// visits before proactive SSD page spill kicks in (overridable via
+// VEYSTRIX_KV_RAM_BUDGET_MB).
+size_t kv_ram_budget_bytes(size_t phys_bytes, size_t resident_bytes);
+
+// Dynamic attention score tile (elements) based on physical RAM, live
+// available RAM, and macOS VM pressure. Overridable via VEYSTRIX_KV_SCORE_TILE.
+int64_t dynamic_score_tile(size_t phys_bytes, size_t avail_bytes, int pressure);
+
 // Dynamic Inkling 2 Mini residency plan (looped core layers 6..17 + extra
 // prelude/epilogue layers 0..5, 18..23) sized from physical RAM, live available
 // RAM, swap used, and VM pressure across 16/24/32/48/64/96/128 GB Macs.
@@ -67,10 +80,10 @@ InklingResidencyPlan plan_inkling_residency(size_t phys_bytes, size_t avail_byte
                                             size_t swap_bytes, int pressure);
 
 // Dynamic prefill chunk size based on live available RAM, Metal active memory,
-// physical RAM tier, and VM pressure (shrinks under pressure, scales up on
-// 32-128 GB Macs when plenty of RAM is free).
+// physical RAM tier, VM pressure, and current KV context length (shrinks under
+// pressure or high context, scales up when plenty of RAM is free).
 int dynamic_prefill_chunk(int base_chunk, size_t phys_bytes, size_t avail_bytes,
-                          size_t active_bytes, int pressure);
+                          size_t active_bytes, int pressure, int64_t context_len = 0);
 
 // RAM a pool may still claim: physical - active_bytes - reserve (clamped >= 0).
 size_t ram_headroom_bytes(size_t active_bytes);

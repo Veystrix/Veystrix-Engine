@@ -770,6 +770,7 @@ class CppEngineBackend(Conversation):
         self._batch_prefill_tokens: list[int] = []
         self._closed = False
         self.stop_tokens = set(int(t) for t in (stop_tokens or ()))
+        self._tool_call_stop_tokens: set[int] | None = None
         self.last_prefix = None
         self.last_decode_rate = None
         self.last_prefill_seconds = 0.0
@@ -792,6 +793,15 @@ class CppEngineBackend(Conversation):
         self._live_at = None
         self._seed_applied = False  # cleared whenever the C session is replaced
         self._settings = _CppSettingsRegistry()
+        self._prefix_stats = {
+            "ram_hits": 0,
+            "ssd_hits": 0,
+            "ssd_writes": 0,
+            "reused_tokens": 0,
+            "restore_seconds": 0.0,
+            "snapshot_seconds": 0.0,
+            "restore_failures": 0,
+        }
         if tokenizer is None:
             resolved_tok = _default_tokenizer(self.model_dir)
         elif hasattr(tokenizer, "result") and callable(tokenizer.result):
@@ -821,22 +831,25 @@ class CppEngineBackend(Conversation):
         return self.tokenizer.decode([int(token)])
 
     def _sampler_json(self) -> str:
-        """Exactly Python's five sampling fields plus `greedy` (P2).
-
-        The C++ parser refuses any other key by name — adding stop strings,
-        frequency/repetition penalty or a per-request seed here would create a
-        silent difference from the Python engine.
-        """
+        """Sampling fields plus `greedy`."""
         sampling = getattr(self, "sampling", None)
         payload = {}
         if sampling is not None:
-            for key in ("greedy", "temperature", "top_p", "top_k", "min_p",
-                        "presence_penalty"):
+            for key in ("greedy", "temperature", "top_p", "top_k", "min_p", "presence_penalty"):
                 if hasattr(sampling, key):
                     value = getattr(sampling, key)
                     if key != "greedy":
-                        value = float(value) if key != "top_k" else int(value)
+                        value = int(value) if key == "top_k" else float(value)
                     payload[key] = value
+            freq = float(getattr(sampling, "frequency_penalty", 0.0))
+            rep = float(getattr(sampling, "repetition_penalty", 1.0))
+            if freq != 0.0:
+                payload["frequency_penalty"] = freq
+            if rep not in (0.0, 1.0):
+                payload["repetition_penalty"] = rep
+            if payload.get("presence_penalty", 0.0) or freq != 0.0 or rep not in (0.0, 1.0):
+                if hasattr(sampling, "repetition_context_size"):
+                    payload["repetition_context_size"] = int(getattr(sampling, "repetition_context_size"))
             if "greedy" not in payload:
                 payload["greedy"] = bool(getattr(sampling, "temperature", 1.0) <= 0)
         return json.dumps(payload, sort_keys=True)
@@ -1011,10 +1024,32 @@ class CppEngineBackend(Conversation):
                 if old_path:
                     shutil.rmtree(Path(old_path).parent, ignore_errors=True)
 
+    def _prefix_snapshot_allowed(self, n_tokens: int, *, system_anchor: bool) -> bool:
+        """Avoid materializing multi-GiB spilled cold KV into RAM for 256K-1M turn snapshots."""
+        if system_anchor:
+            return True
+        raw_cap = os.environ.get("VEYSTRIX_PREFIX_MAX_SNAPSHOT_TOKENS", "").strip()
+        if raw_cap.isdigit():
+            max_toks = int(raw_cap)
+        else:
+            from veystrix.memory_tiers import GIB, physical_bytes
+            max_toks = 65_536 if physical_bytes() < 20 * GIB else 262_144
+        if n_tokens > max_toks:
+            return False
+        try:
+            stats = self._binding.stats(self._engine)
+            if isinstance(stats, dict) and int(stats.get("kv_ssd_bytes") or 0) > (512 << 20):
+                return False
+        except Exception:
+            pass
+        return True
+
     def _prefix_store(self, tokens, *, system_anchor: bool = False):
         if not self._prefix_cache_enabled():
             return
         if not getattr(self._binding, "has_v2", False) or len(tokens) < 1:
+            return
+        if not self._prefix_snapshot_allowed(len(tokens), system_anchor=system_anchor):
             return
         ns = self._prefix_namespace()
         tok_tuple = tuple(int(t) for t in tokens)
@@ -1029,7 +1064,13 @@ class CppEngineBackend(Conversation):
         snapshot_dir = directory / "vx_snapshot"
         try:
             directory.mkdir(parents=True, exist_ok=True)
+            t_save = time.perf_counter()
             self._binding.save(self._session, str(snapshot_dir))
+            save_s = time.perf_counter() - t_save
+            ps = self.__dict__.get("_prefix_stats")
+            if ps is not None:
+                ps["ssd_writes"] = ps.get("ssd_writes", 0) + 1
+                ps["snapshot_seconds"] = save_s
             tok_tmp = directory / "tokens.json.tmp"
             tok_tmp.write_text(
                 json.dumps({
@@ -1049,6 +1090,88 @@ class CppEngineBackend(Conversation):
         except (CppEngineError, OSError):
             _CPP_PREFIX_CACHE.pop(key, None)
 
+    def prefix_cache_diagnostics(self) -> dict:
+        """Report C++ VXKV2 SSD prefix-cache + parked-RAM session status for /health."""
+        enabled = bool(self._prefix_cache_enabled() and getattr(self._binding, "has_v2", False))
+        ns = self._prefix_namespace()
+        root = self.session_dir / "prefix-cache"
+        ssd_entries = 0
+        ssd_bytes = 0
+        for (entry_ns, _), snap_path in list(_CPP_PREFIX_CACHE.items()):
+            if entry_ns != ns:
+                continue
+            ssd_entries += 1
+            parent = Path(snap_path).parent
+            try:
+                ssd_bytes += sum(p.stat().st_size for p in parent.rglob("*") if p.is_file())
+            except OSError:
+                pass
+        cas_dir = root / ".cas_pages"
+        if cas_dir.is_dir():
+            try:
+                ssd_bytes += sum(p.stat().st_size for p in cas_dir.rglob("*") if p.is_file())
+            except OSError:
+                pass
+        from veystrix.memory_tiers import current_tier
+        default_quota = current_tier().prefix_cache_quota_gb
+        try:
+            quota_gb = float(os.environ.get(PREFIX_CACHE_QUOTA_ENV, default_quota))
+        except ValueError:
+            quota_gb = default_quota
+        parked = getattr(self, "_parked", ())
+        ps = self.__dict__.get("_prefix_stats") or {}
+        return {
+            "cache_enabled": enabled,
+            "ram_cache_entries": len(parked),
+            "ssd_cache_bytes": ssd_bytes,
+            "ssd_cache_entries": ssd_entries,
+            "ssd_cache_budget_bytes": int(quota_gb * (2 ** 30)),
+            "ssd_cache_directory": str(root) if enabled else None,
+            "ram_hits": int(ps.get("ram_hits", 0)),
+            "ssd_hits": int(ps.get("ssd_hits", 0)),
+            "ssd_writes": int(ps.get("ssd_writes", 0)),
+            "reused_tokens": int(ps.get("reused_tokens", 0)),
+            "restore_seconds": float(ps.get("restore_seconds", 0.0)),
+            "snapshot_seconds": float(ps.get("snapshot_seconds", 0.0)),
+            "restore_failures": int(ps.get("restore_failures", 0)),
+        }
+
+    def reclaim_memory(self) -> int:
+        """Proactively evict inactive parked sessions from RAM (persisting to SSD first when possible)."""
+        parked = getattr(self, "_parked", None)
+        if not parked:
+            return 0
+        evicted = len(parked)
+        ns = self._prefix_namespace()
+        if self._prefix_cache_enabled() and getattr(self._binding, "has_v2", False):
+            for entry in list(parked):
+                toks = entry.get("tape")
+                sess = entry.get("session")
+                if not toks or sess is None:
+                    continue
+                if not self._prefix_snapshot_allowed(len(toks), system_anchor=False):
+                    continue
+                key = (ns, toks)
+                if key in _CPP_PREFIX_CACHE and Path(_CPP_PREFIX_CACHE[key]).is_dir():
+                    continue
+                digest = hashlib.sha256(repr(key).encode("utf-8")).hexdigest()[:24]
+                directory = self.session_dir / "prefix-cache" / digest
+                snapshot_dir = directory / "vx_snapshot"
+                try:
+                    directory.mkdir(parents=True, exist_ok=True)
+                    self._binding.save(sess, str(snapshot_dir))
+                    tok_tmp = directory / "tokens.json.tmp"
+                    tok_tmp.write_text(
+                        json.dumps({"namespace": list(ns), "tokens": list(toks), "kind": "turn"}),
+                        encoding="utf-8",
+                    )
+                    os.replace(tok_tmp, directory / "tokens.json")
+                    _CPP_PREFIX_CACHE[key] = str(snapshot_dir)
+                except (CppEngineError, OSError):
+                    pass
+        self._close_parked()
+        return evicted
+
     def _prefill_with_prefix(self, tokens, on_prefill_progress=None,
                              should_cancel=None) -> None:
         self._last_prefix_restore = None
@@ -1057,12 +1180,22 @@ class CppEngineBackend(Conversation):
         if hit is not None and getattr(self._binding, "has_v2", False):
             directory, cached = hit
             try:
+                t_rest = time.perf_counter()
                 self._binding.restore(self._session, directory)
+                rest_s = time.perf_counter() - t_rest
             except CppEngineError:
                 _CPP_PREFIX_CACHE.pop((self._prefix_namespace(), cached), None)
+                ps = self.__dict__.get("_prefix_stats")
+                if ps is not None:
+                    ps["restore_failures"] = ps.get("restore_failures", 0) + 1
                 hit = None
             else:
                 self._last_prefix_restore = len(cached)
+                ps = self.__dict__.get("_prefix_stats")
+                if ps is not None:
+                    ps["ssd_hits"] = ps.get("ssd_hits", 0) + 1
+                    ps["reused_tokens"] = ps.get("reused_tokens", 0) + len(cached)
+                    ps["restore_seconds"] = rest_s
                 remainder = tokens[len(cached):]
                 if remainder:
                     self._append_with_chunks(
@@ -1357,6 +1490,27 @@ class CppEngineBackend(Conversation):
                 # count it as a produced token (Sonnet finding 1).
                 if token in self.stop_tokens:
                     self.tape.append(token)  # protocol delimiter stays on tape
+                    if self._tool_call_stop_tokens is None:
+                        tc_stops: set[int] = set()
+                        tok_obj = getattr(self, "tokenizer", None)
+                        convert = getattr(tok_obj, "convert_tokens_to_ids", None)
+                        if callable(convert):
+                            unk = getattr(tok_obj, "unk_token_id", None)
+                            tc_end = convert("</tool_call>")
+                            if tc_end is not None and tc_end != unk:
+                                tc_stops.add(int(tc_end))
+                        self._tool_call_stop_tokens = tc_stops
+                    if token in self._tool_call_stop_tokens:
+                        piece = stream_decode(self.tokenizer, partial, token)
+                        emitted.append(token)
+                        if piece:
+                            chunks.append(piece)
+                        if on_decode_token is not None:
+                            with timer.emitting():
+                                on_decode_token(token, piece)
+                        if piece and out is not None:
+                            with timer.emitting():
+                                out(piece)
                     finish = "stop"
                     hit_stop = True
                     break
@@ -2047,12 +2201,13 @@ def install_for_server(module):
                     stop_tokens.add(int(eos))
             convert = getattr(tokenizer, "convert_tokens_to_ids", None)
             if convert is not None:
-                markers = ("<|im_end|>", "<|endoftext|>")
+                unk = getattr(tokenizer, "unk_token_id", None)
+                markers = ("<|im_end|>", "<|eot_id|>", "</tool_call>", "<|endoftext|>")
                 if cpp_model == "nemotron":
-                    markers = ("<|im_end|>", "<|endoftext|>", "<|eos|>", "<|end|>")
+                    markers = ("<|im_end|>", "<|eot_id|>", "</tool_call>", "<|endoftext|>", "<|eos|>", "<|end|>")
                 for marker in markers:
                     tid = convert(marker)
-                    if tid is not None:
+                    if tid is not None and tid != unk:
                         stop_tokens.add(int(tid))
             # Nemotron's config.json carries eos_token_id (can be a list).
             if cpp_model == "nemotron":

@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -119,7 +120,7 @@ struct Session {
   int token = 0;                    // last consumed token
   int emitted = 0;
   bool logits_ready = false;
-  std::set<int32_t> seen;
+  std::deque<int32_t> seen;
   std::optional<mx::random::KeySequence> rng;
   std::string last_digest;
   bool cancel_requested = false;  // per-session; touched only on driver thread
@@ -476,6 +477,8 @@ struct NemotronEngineRuntime::Impl {
       params.top_k = settings.top_k;
       params.min_p = settings.min_p;
       params.presence_penalty = settings.presence_penalty;
+      params.frequency_penalty = settings.frequency_penalty;
+      params.repetition_penalty = settings.repetition_penalty;
       std::vector<int32_t> seen(s.seen.begin(), s.seen.end());
       std::optional<mx::array> key;
       if (s.rng) key = s.rng->next();
@@ -484,8 +487,15 @@ struct NemotronEngineRuntime::Impl {
     mx::eval(*next);
     pf.add_sample(cppprof::ms_since(tsamp));
     int next_id = static_cast<int>(next->data<uint32_t>()[0]);
-    if (!settings.greedy && settings.presence_penalty > 0.0f)
-      s.seen.insert(static_cast<int32_t>(next_id));
+    if (!settings.greedy &&
+        (settings.presence_penalty != 0.0f || settings.frequency_penalty != 0.0f ||
+         (settings.repetition_penalty != 0.0f && settings.repetition_penalty != 1.0f))) {
+      s.seen.push_back(static_cast<int32_t>(next_id));
+      if (settings.repetition_context_size > 0) {
+        while (static_cast<int>(s.seen.size()) > settings.repetition_context_size)
+          s.seen.pop_front();
+      }
+    }
     std::string digest;
     if (!pf.no_digest) {
       auto td = pf.now();

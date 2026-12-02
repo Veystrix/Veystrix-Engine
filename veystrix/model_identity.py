@@ -57,7 +57,14 @@ INKLING2_MINI = ModelIdentity(
     text_model_type="inkling2_loop_text",
     engines=("cpp",),
     cpp_runtime="generic",
-    sampling=(("temperature", 0.6), ("top_p", 0.95), ("top_k", 20)),
+    sampling=(
+        ("temperature", 0.65),
+        ("top_p", 0.9),
+        ("top_k", 20),
+        ("presence_penalty", 0.2),
+        ("frequency_penalty", 0.1),
+        ("repetition_penalty", 1.12),
+    ),
     tool_format="inkling",
 )
 

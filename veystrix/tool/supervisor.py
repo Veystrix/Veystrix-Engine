@@ -35,7 +35,8 @@ MAX_RESTARTS = 3
 _WATCHERS: dict[int, subprocess.Popen] = {}     # reaped in-process by stop() to avoid zombies
 GUARD_MARKERS = (
     "memory_admission_refused", "guard stop", "safety stop", "safety guard", "memory guard",
-    "swap ceiling", "nothing was loaded", "refused", "memory pressure", "watchdog",
+    "swap ceiling", "nothing was loaded", "admission refused", "resident refused",
+    "memory refusal", "memory pressure", "watchdog",
 )
 GUARD_EXIT = 86
 GUARD_EXIT_CODES = (86, 75)
@@ -253,6 +254,13 @@ def engine_env_for(engine: str, environ: dict) -> dict:
         "VEYSTRIX_CONTEXT_LIMIT",
         "VEYSTRIX_INKLING_DSPARK",
         "VEYSTRIX_INKLING_DSPARK_PATH",
+        "VEYSTRIX_TEMPERATURE",
+        "VEYSTRIX_TOP_P",
+        "VEYSTRIX_TOP_K",
+        "VEYSTRIX_PRESENCE_PENALTY",
+        "VEYSTRIX_FREQUENCY_PENALTY",
+        "VEYSTRIX_REPETITION_PENALTY",
+        "VEYSTRIX_REPETITION_CONTEXT_SIZE",
         *KNOBS.values(),
     ):
         value = environ.get(name)
@@ -394,7 +402,7 @@ def start(options: StartOptions) -> dict:
         environ=command_env, engine=engine, home=home, host=host)
     if options.foreground:
         key = LocalKeyStore(home).load()
-        if key and host != "127.0.0.1":
+        if key and (host != "127.0.0.1" or config.get("require_api_key")):
             command_env["VEYSTRIX_SERVER_API_KEY"] = key
         stop_marker(home).unlink(missing_ok=True)
         process = subprocess.Popen(command, cwd=str(Path(__file__).resolve().parents[2]), env=command_env)
@@ -449,11 +457,13 @@ def start(options: StartOptions) -> dict:
     log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     stop_marker(home).unlink(missing_ok=True)
     state = {"port": port, "engine": engine, "model": options.model, "command": command,
-             "host": host, "kv": kv or "auto", "dspark": dspark, "context": context or 0,
+             "host": host, "require_api_key": bool(config.get("require_api_key")),
+             "kv": kv or "auto", "dspark": dspark, "context": context or 0,
              "engine_env": engine_env_for(engine, options.environ),
              "pin_model": command_env["VEYSTRIX_MODEL_PIN"] == "1",
-             "started_at": time.time(), "restarts": 0, "status": "starting",
-             "pid": None, "engine_pid": None, "supervised": config.get("supervised_restarts")}
+             "started_at": time.time(), "restarts": 0, "guard_recoveries": 0, "status": "starting",
+             "pid": None, "engine_pid": None, "supervised": config.get("supervised_restarts"),
+             "auto_recover_guard_stop": bool(config.get("auto_recover_guard_stop"))}
     _write_state(home, state)
     watcher = subprocess.Popen(
         [sys.executable, "-m", "veystrix.tool.supervisor", "_watch", "--home", str(home)],
@@ -591,6 +601,23 @@ def status(home: Path | None = None) -> dict:
         stats = runtime.get("stats") if isinstance(runtime.get("stats"), dict) else {}
         if stats:
             state["engine_stats"] = stats
+            state["memory"] = {
+                k: stats[k] for k in (
+                    "resident_bytes", "streamed_bytes", "mlx_active_bytes", "mlx_cache_bytes",
+                    "mlx_peak_bytes", "kv_ram_bytes", "kv_ssd_bytes", "available_ram_bytes",
+                    "swap_used_bytes", "swap_delta_bytes", "pressure_level",
+                ) if k in stats
+            }
+            for k in ("prefill_tps", "decode_tps"):
+                if stats.get(k):
+                    state[k] = round(float(stats[k]), 2)
+    cache = report.get("cache") if report else None
+    if isinstance(cache, dict):
+        state["cache_enabled"] = bool(cache.get("cache_enabled"))
+        if cache.get("ssd_cache_bytes") is not None:
+            state["ssd_cache_bytes"] = cache.get("ssd_cache_bytes")
+        if cache.get("ssd_hits") is not None:
+            state["ssd_hits"] = cache.get("ssd_hits")
     return state
 
 
@@ -641,9 +668,12 @@ def watch(home: Path) -> int:
     apply_cpp_worker_env(env)
     if key:
         env["VEYSTRIX_API_KEY"] = key
-        if state.get("host", "127.0.0.1") != "127.0.0.1":
-            env["VEYSTRIX_SERVER_API_KEY"] = key     # the router refuses a LAN listener without one
+        if state.get("host", "127.0.0.1") != "127.0.0.1" or state.get("require_api_key") or Config(home).get("require_api_key"):
+            env["VEYSTRIX_SERVER_API_KEY"] = key     # enforced on LAN and on loopback when require-api-key is enabled (e.g. Tailscale Serve)
     try:
+        auto_recover = bool(state.get("auto_recover_guard_stop", False))
+        last_wall = time.time()
+        last_mono = time.monotonic()
         while not stopping and not stop_marker(home).exists():
             state = _read_state(home) or state
             if state.get("status") in ("guard_stopped", "failed"):
@@ -656,6 +686,14 @@ def watch(home: Path) -> int:
             _write_state(home, state)
             ever_ready = False
             while process.poll() is None:
+                now_wall = time.time()
+                now_mono = time.monotonic()
+                if (now_wall - last_wall) - (now_mono - last_mono) > 15.0:
+                    # System sleep/wake detected: reset transient restart budgets so wake recovery succeeds.
+                    state["restarts"] = 0
+                    state["guard_recoveries"] = 0
+                    _write_state(home, state)
+                last_wall, last_mono = now_wall, now_mono
                 if stopping or stop_marker(home).exists():
                     _terminate(process)
                     state["status"] = "stopped"
@@ -684,8 +722,26 @@ def watch(home: Path) -> int:
             tail = _tail(log, 80)
             action = next_action(tail, int(process.returncode or 0), int(state.get("restarts", 0)),
                                  supervised and (ever_ready or "VEYSTRIX_TEST_BACKOFF" in os.environ))
+            if action == "guard_stopped" and auto_recover and supervised:
+                recoveries = int(state.get("guard_recoveries", 0))
+                if recoveries < MAX_RESTARTS:
+                    state["guard_recoveries"] = recoveries + 1
+                    state["status"] = "recovering"
+                    state["engine_pid"] = None
+                    _write_state(home, state)
+                    backoff = float(os.environ.get("VEYSTRIX_TEST_BACKOFF", "1"))
+                    cooldown = float(os.environ.get("VEYSTRIX_GUARD_COOLDOWN", "15")) * backoff
+                    deadline = time.monotonic() + max(0.0, cooldown)
+                    while time.monotonic() < deadline and not stopping and not stop_marker(home).exists():
+                        time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+                    if stopping or stop_marker(home).exists():
+                        state["status"] = "stopped"
+                        _write_state(home, state)
+                        return 0
+                    if memory_refusal(memory_state()) is None and battery_refusal(power_state(), Config(home).get("minimum_battery_percent")) is None:
+                        continue
             if action != "restart":
-                state["status"] = action              # guard_stopped is terminal: no auto-restart
+                state["status"] = action              # guard_stopped is terminal when auto-recovery is disabled/exhausted
                 state["engine_pid"] = None
                 _write_state(home, state)
                 return 0 if action == "guard_stopped" else 1

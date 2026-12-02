@@ -119,6 +119,49 @@ size_t tier_mlx_cache_bytes() {
   return size_t{256} << 20;                                  // 16 GB Macs: 256 MiB
 }
 
+size_t tier_mlx_memory_bytes() {
+  const size_t phys = physical_ram_bytes();
+  constexpr size_t kGiB = size_t{1} << 30;
+  if (phys < 20 * kGiB) {
+    // 16 GB unified memory: keep ~4 GiB for macOS, WindowServer, and page cache.
+    const size_t reserve = std::min(phys / 2, size_t{4} * kGiB);
+    return phys > reserve ? (phys - reserve) : (phys * 7) / 10;
+  }
+  return (phys * 3) / 4;
+}
+
+size_t kv_ram_budget_bytes(size_t phys_bytes, size_t resident_bytes) {
+  if (const char* e = std::getenv("VEYSTRIX_KV_RAM_BUDGET_MB"); e && *e) {
+    const long long mb = std::atoll(e);
+    return mb > 0 ? static_cast<size_t>(mb) << 20 : size_t{0};
+  }
+  constexpr size_t kGiB = size_t{1} << 30;
+  constexpr size_t kMiB = size_t{1} << 20;
+  const size_t os_reserve = std::max(size_t{3} * kGiB, phys_bytes / 4);
+  const size_t scratch_reserve = (phys_bytes < 20 * kGiB) ? (size_t{1536} * kMiB) : (size_t{2} * kGiB);
+  const size_t committed = resident_bytes + os_reserve + scratch_reserve;
+  if (phys_bytes <= committed) return size_t{512} * kMiB;
+  const size_t budget = phys_bytes - committed;
+  // On 16 GB with ~7.5 GiB resident: 16 - 7.5 - 4 - 1.5 = ~3 GiB, clamp to [512 MiB, 2 GiB]
+  // so 1M context cold history proactively spills to SSD instead of triggering swap cliffs.
+  if (phys_bytes < 20 * kGiB) {
+    return std::clamp(budget, size_t{512} * kMiB, size_t{1536} * kMiB);
+  }
+  return std::clamp(budget, size_t{1} * kGiB, phys_bytes / 3);
+}
+
+int64_t dynamic_score_tile(size_t phys_bytes, size_t avail_bytes, int pressure) {
+  if (const char* e = std::getenv("VEYSTRIX_KV_SCORE_TILE"); e && *e) {
+    const long long v = std::atoll(e);
+    if (v > 0) return static_cast<int64_t>(v);
+  }
+  constexpr size_t kGiB = size_t{1} << 30;
+  if (pressure >= 4 || avail_bytes < kGiB) return int64_t{1} << 22;           // 4M floats (~16 MiB)
+  if (pressure >= 2 || avail_bytes < 2 * kGiB) return int64_t{1} << 23;       // 8M floats (~32 MiB)
+  if (phys_bytes < 20 * kGiB) return int64_t{1} << 24;                        // 16M floats (~64 MiB)
+  return int64_t{1} << 26;                                                    // 64M floats (~256 MiB)
+}
+
 InklingResidencyPlan plan_inkling_residency(size_t phys_bytes, size_t avail_bytes,
                                             size_t swap_bytes, int pressure) {
   InklingResidencyPlan plan;
@@ -190,23 +233,34 @@ InklingResidencyPlan plan_inkling_residency(size_t phys_bytes, size_t avail_byte
 }
 
 int dynamic_prefill_chunk(int base_chunk, size_t phys_bytes, size_t avail_bytes,
-                          size_t active_bytes, int pressure) {
+                          size_t active_bytes, int pressure, int64_t context_len) {
   if (base_chunk > 0 && base_chunk < 256) return base_chunk;
   constexpr size_t kGiB = size_t{1} << 30;
   const int base = std::clamp(base_chunk, 256, 16384);
   if (pressure >= 4) return std::min(base, 256);
   // On 16 GB Macs, 2-slice streamed MoE prefill keeps per-layer expert scratch at
-  // ~273 MiB (half of 547 MiB) and attention is tiled at qb <= 512, so 1024-token
-  // chunks stay out of swap while cutting 10K SSD reads by 4x vs 256-token chunks.
-  // Step down to 512 under warning pressure or < 1.5 GiB available, 256 on critical.
+  // ~273 MiB and attention is tiled dynamically, so chunk size adapts to BOTH live
+  // free RAM / pressure AND current KV context length (larger at low context when
+  // memory is plentiful, smaller at 256K-1M context to stay under the memory ceiling).
   if (phys_bytes < 20 * kGiB) {
+    if (avail_bytes < kGiB) return std::min(base, 256);
+    if (context_len >= 262144) {
+      if (pressure >= 2 || avail_bytes < 2 * kGiB) return std::min(base, 256);
+      return std::min(base, 512);
+    }
+    if (context_len >= 65536) {
+      if (pressure >= 2 || avail_bytes < (size_t{3} << 29)) return std::min(base, 512);
+      return std::min(base, 1024);
+    }
     if (pressure >= 2 || avail_bytes < (size_t{3} << 29)) return std::min(base, 512);
+    if (context_len < 16384 && avail_bytes >= (size_t{7} << 29)) return std::min(base, 2048);
     return std::min(base, 1024);
   }
   const size_t metal_budget = (phys_bytes * 3) / 4;
   const size_t metal_headroom = metal_budget > active_bytes ? (metal_budget - active_bytes) : 0;
   if (pressure >= 2 || avail_bytes < (size_t{18} << 30) / 10 || metal_headroom < (size_t{18} << 30) / 10)
     return std::min(base, 512);
+  if (context_len >= 524288) return std::min(base, 1024);
   if (avail_bytes < (size_t{32} << 30) / 10 || metal_headroom < (size_t{28} << 30) / 10)
     return std::min(base, 1024);
   if (phys_bytes >= 56 * kGiB && avail_bytes >= 16 * kGiB) return std::max(base, 8192);
@@ -304,13 +358,13 @@ void require_ram_headroom(const std::string& who, size_t needed_bytes,
 
 size_t apply_mlx_limits_at_load(const std::string& profile_json) {
   size_t cache = env_bytes("VEYSTRIX_CPP_MLX_CACHE_BYTES");
-  if (const size_t mem = env_bytes("VEYSTRIX_CPP_MLX_MEMORY_BYTES")) mx::set_memory_limit(mem);
-  if (cache == 0) {
-    const bool dynamic =
-        !profile_scalar(profile_json, "resident").empty() ||
-        std::getenv("VEYSTRIX_CPP_RESIDENT") != nullptr;
-    if (dynamic) cache = tier_mlx_cache_bytes();
-  }
+  size_t mem = env_bytes("VEYSTRIX_CPP_MLX_MEMORY_BYTES");
+  const bool dynamic =
+      !profile_scalar(profile_json, "resident").empty() ||
+      std::getenv("VEYSTRIX_CPP_RESIDENT") != nullptr;
+  if (mem == 0 && dynamic) mem = tier_mlx_memory_bytes();
+  if (mem != 0) mx::set_memory_limit(mem);
+  if (cache == 0 && dynamic) cache = tier_mlx_cache_bytes();
   if (cache != 0) mx::set_cache_limit(cache);
   return cache;
 }

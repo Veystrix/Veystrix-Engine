@@ -60,6 +60,7 @@ SCHEMA = {
     "minimum_battery_percent": (25, lambda v: isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 100),
     "cache_directory": ("", lambda v: isinstance(v, str)),
     "supervised_restarts": (True, lambda v: isinstance(v, bool)),
+    "auto_recover_guard_stop": (True, lambda v: isinstance(v, bool)),
     "require_api_key": (False, lambda v: isinstance(v, bool)),
     # `veystrix` starts the engine for you; keep it running after the UI exits (default: stop it).
     "keep_engine_running": (False, lambda v: isinstance(v, bool)),
@@ -81,6 +82,7 @@ ALIASES = {
     "battery": "minimum_battery_percent",
     "cache-directory": "cache_directory",
     "supervised-restarts": "supervised_restarts",
+    "auto-recover-guard-stop": "auto_recover_guard_stop",
     "require-api-key": "require_api_key",
     "keep-engine-running": "keep_engine_running",
     "speed-mode": "speed_mode",

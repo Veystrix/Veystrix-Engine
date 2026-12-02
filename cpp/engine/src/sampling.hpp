@@ -27,6 +27,8 @@ struct SamplingParams {
   int top_k = 20;
   float min_p = 0.0f;
   float presence_penalty = 0.0f;
+  float frequency_penalty = 0.0f;
+  float repetition_penalty = 1.0f;
 };
 
 // Result of sampling_distribution(), mirroring the (ids, masked) tuple

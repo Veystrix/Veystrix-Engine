@@ -152,6 +152,10 @@ class TerminalToolTests(unittest.TestCase):
     def test_guard_stop_is_not_a_crash(self):
         self.assertTrue(guard_stop("memory_admission_refused: guard stop"))
         self.assertFalse(guard_stop("Listening on 127.0.0.1"))
+        # Startup banner contains "refused" ("longer prompts are refused, never truncated"):
+        # must NEVER trigger a false-positive guard_stopped on a benign exit.
+        self.assertFalse(guard_stop("context limit: 1048576 tokens (longer prompts are refused, never truncated)"))
+        self.assertFalse(guard_stop("ConnectionResetError: Connection refused"))
         self.assertEqual(next_action("guard stop", 0, 0, True), "guard_stopped")
         self.assertEqual(next_action("guard stop", 0, 0, False), "guard_stopped")
         self.assertEqual(next_action("", 86, 0, True), "guard_stopped")

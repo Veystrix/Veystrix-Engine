@@ -8,6 +8,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <mlx/mlx.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -447,12 +452,76 @@ void run_benchmark() {
   fs::remove_all(tmp, ec);
 }
 
+void test_sparse_paged_1m_context_spill() {
+  namespace mx = mlx::core;
+  ::setenv("VEYSTRIX_KV_MAX_RAM_PAGES", "64", 1);
+  KVPolicy pol = KVPolicy::from_mode("sparse-paged");
+  KVStore kv(pol);
+  const int B = 1, Hq = 4, Hkv = 4, D = 64, E = 1024;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+  // Drive KVStore through 1,048,576 tokens (128 x 8192-token chunks) to verify
+  // bounded RAM, proactive SSD spill, parallel NVMe cold-page fetch, and decode at 1M.
+  const int chunk = 8192;
+  mx::array q_ch = mx::random::normal({B, Hq, chunk, D}, mx::bfloat16) * mx::array(0.05f, mx::bfloat16);
+  mx::array k_ch = mx::random::normal({B, Hkv, chunk, D}, mx::bfloat16) * mx::array(0.05f, mx::bfloat16);
+  mx::array v_ch = mx::random::normal({B, Hkv, chunk, D}, mx::bfloat16) * mx::array(0.05f, mx::bfloat16);
+  mx::array r_ch = mx::zeros({B, Hq, chunk, 16}, mx::bfloat16);
+  mx::array rp_t = mx::zeros({E, 16}, mx::bfloat16);
+  mx::array sink_ch = mx::zeros({B, Hq, chunk}, mx::bfloat16);
+  mx::array q1 = mx::random::normal({B, Hq, 1, D}, mx::bfloat16) * mx::array(0.05f, mx::bfloat16);
+  mx::array k1 = mx::random::normal({B, Hkv, 1, D}, mx::bfloat16) * mx::array(0.05f, mx::bfloat16);
+  mx::array v1 = mx::random::normal({B, Hkv, 1, D}, mx::bfloat16) * mx::array(0.05f, mx::bfloat16);
+  mx::array rel1 = mx::zeros({B, Hq, 1, E}, mx::bfloat16);
+  mx::array sink1 = mx::zeros({B, Hq, 1}, mx::bfloat16);
+  mx::eval({q_ch, k_ch, v_ch, r_ch, rp_t, sink_ch, q1, k1, v1, rel1, sink1});
+
+  auto check_decode_at = [&](const char* label) {
+    // 1st step may cold-fetch spilled pages; 2nd step measures steady-state LRU decode latency.
+    auto t0 = std::chrono::steady_clock::now();
+    mx::array out0 = kv.update_and_attend_rel_sink(q1, k1, v1, rel1, sink1, scale);
+    mx::array bad0 = mx::any(mx::isnan(out0));
+    mx::eval({out0, bad0});
+    const double ms_cold = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    auto t1 = std::chrono::steady_clock::now();
+    mx::array out1 = kv.update_and_attend_rel_sink(q1, k1, v1, rel1, sink1, scale);
+    mx::array bad1 = mx::any(mx::isnan(out1));
+    mx::eval({out1, bad1});
+    const double ms_warm = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    check(!bad0.item<bool>() && !bad1.item<bool>(), (std::string("1M KV decode finite at ") + label).c_str());
+    std::printf("  [1M KV] %-6s: offset=%lld  kv_ram=%.1f MiB  kv_ssd=%.1f MiB  decode_cold=%.2f ms  decode_warm=%.2f ms\n",
+                label, static_cast<long long>(kv.offset()), kv.nbytes() / 1048576.0,
+                kv.ssd_bytes() / 1048576.0, ms_cold, ms_warm);
+  };
+
+  const int64_t target = 1048576;
+  for (int c = 0; c < target / chunk; ++c) {
+    mx::array out = kv.update_and_attend_rel_sink(q_ch, k_ch, v_ch, r_ch, sink_ch, scale, rp_t);
+    std::vector<mx::array> ev{out};
+    kv.append_state_arrays(ev);
+    mx::eval(ev);
+    mx::clear_cache();
+    if (kv.offset() == 262144) check_decode_at("256K");
+    else if (kv.offset() == 524288) check_decode_at("512K");
+  }
+  check(kv.offset() >= target, "KVStore reached 1,048,576 tokens");
+  check_decode_at("1M");
+  check(kv.nbytes() < (int64_t{32} << 20), "1M KVStore RAM strictly bounded < 32 MiB");
+  check(kv.ssd_bytes() > (int64_t{250} << 20), "1M KVStore cold history spilled > 250 MiB to SSD");
+  const int64_t cut = kv.offset() - 512;
+  check(kv.truncate(cut) && kv.offset() == cut, "1M KVStore truncate succeeds after spill");
+  check_decode_at("1M-cut");
+  ::unsetenv("VEYSTRIX_KV_MAX_RAM_PAGES");
+  std::printf("[PASS] test_sparse_paged_1m_context_spill (1,048,576 tokens verified)\n");
+}
+
 }  // namespace
 
 int main() {
   test_transforms_roundtrip();
   test_vxkv2_bit_exact_and_cas_dedup();
   test_phase2_low_bit_kv_policy();
+  test_sparse_paged_1m_context_spill();
   run_benchmark();
   if (g_failures > 0) {
     std::fprintf(stderr, "\nFAILED: %d check(s) failed\n", g_failures);

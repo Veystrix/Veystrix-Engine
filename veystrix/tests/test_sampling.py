@@ -104,7 +104,8 @@ class SamplerTests(unittest.TestCase):
 
     def test_top_k_survivor_path_stays_inside_top_k(self):
         settings = Sampling(temperature=1.0, top_p=0.95, top_k=20,
-                            min_p=0.0, presence_penalty=0.0)
+                            min_p=0.0, presence_penalty=0.0,
+                            frequency_penalty=0.0, repetition_penalty=1.0)
         sampler = Sampler(settings)
         values = np.random.default_rng(7).normal(size=1000).tolist()
         row = mx.array([values], dtype=mx.float32)
@@ -139,6 +140,28 @@ class SamplerTests(unittest.TestCase):
         sampler = Sampler(Sampling.greedy_settings())
         sampler.observe(7)
         self.assertFalse(sampler._seen)
+
+    def test_repetition_and_frequency_penalties_over_window(self):
+        sampler = Sampler(Sampling(
+            temperature=0.01, top_k=0, top_p=1.0,
+            presence_penalty=0.0, frequency_penalty=0.5,
+            repetition_penalty=1.5, repetition_context_size=2,
+        ))
+        row = self.logits([0.0, 2.0, 1.9, 0.0])
+        self.assertEqual(int(sampler(row).item()), 1)
+        self.assertNotEqual(int(sampler(row).item()), 1)
+        # Push token 1 out of the 2-token window so it is no longer penalized.
+        sampler.observe(0)
+        sampler.observe(3)
+        self.assertEqual(int(sampler(row).item()), 1)
+
+    def test_low_temperature_without_repetition_penalty_warns(self):
+        import warnings
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            s = Sampling.from_preferences({"temperature": 0.05})
+        self.assertTrue(any(issubclass(w.category, RuntimeWarning) for w in caught))
+        self.assertEqual(s.repetition_penalty, 1.12)
 
 
 if __name__ == "__main__":

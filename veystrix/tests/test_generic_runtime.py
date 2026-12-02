@@ -192,7 +192,7 @@ class GenericBackendTests(_Home):
                                             {}, tokenizer=_StubTokenizer())
         try:
             self.assertEqual(backend.context_limit, 4096)
-            self.assertEqual(backend.sampling.temperature, 0.6)       # model-card defaults applied
+            self.assertEqual(backend.sampling.temperature, 0.65)       # anti-repetition defaults applied
             self.assertEqual(backend.sampling.top_k, 20)
             backend.sampling = Sampling.greedy_settings()
             info = backend.runtime_info()
@@ -557,7 +557,14 @@ class EndpointTests(_Home):
         self.assertTrue(info["harnesses"]["opencode"]["installed"])
         self.assertEqual(set(info["harnesses"]), {"opencode", "pi", "hermes"})
         self.assertEqual(info["generic_env"]["anthropic"]["ANTHROPIC_MODEL"], "veystrix-ornith-abc")
-        self.assertEqual(info["sampling_defaults"], {"temperature": 0.6, "top_p": 0.95, "top_k": 20})
+        self.assertEqual(info["sampling_defaults"], {
+            "temperature": 0.65,
+            "top_p": 0.9,
+            "top_k": 20,
+            "presence_penalty": 0.2,
+            "frequency_penalty": 0.1,
+            "repetition_penalty": 1.12,
+        })
         text = render(info)
         for needle in ("veystrix-ornith-abc", "KV:                  tiered", "10,880 B/token",
                        "NOT INSTALLED", "curl -s http://127.0.0.1:9123/v1/chat/completions",
@@ -615,6 +622,87 @@ class EndpointTests(_Home):
             start(StartOptions(home=self.home, port=_free_port(), host="0.0.0.0",
                                command=[sys.executable, "-c", "pass"], timeout=2))
         self.assertIn("API key", str(caught.exception))
+
+    def test_loopback_enforces_api_key_when_require_api_key_is_set(self):
+        from veystrix.tool.config import Config, LocalKeyStore
+        from veystrix.tool.supervisor import StartOptions, start
+        config = Config(self.home)
+        config.set("require-api-key", "true")
+        LocalKeyStore(self.home).store("vx-tailscale-secret")
+        captured_env = {}
+
+        class _FakeProc:
+            pid = 99999
+            returncode = 0
+            def poll(self): return 0
+
+        def _fake_popen(cmd, cwd=None, env=None, **kw):
+            captured_env.update(env or {})
+            return _FakeProc()
+
+        with patch("veystrix.tool.supervisor.subprocess.Popen", side_effect=_fake_popen):
+            start(StartOptions(home=self.home, port=_free_port(), host="127.0.0.1",
+                               foreground=True, command=[sys.executable, "-c", "pass"], timeout=2))
+        self.assertEqual(captured_env.get("VEYSTRIX_SERVER_API_KEY"), "vx-tailscale-secret")
+
+    def test_server_backpressure_503_and_cpp_cache_diagnostics(self):
+        from types import SimpleNamespace
+        from veystrix import server
+        from veystrix.memory_tiers import GIB
+
+        class _FakeCppBackend:
+            model_path = "/fake/model"
+            tape = [1, 2, 3]
+            pending = []
+            reclaimed = False
+
+            def reclaim_memory(self):
+                self.reclaimed = True
+                return 1
+
+            def prefix_cache_diagnostics(self):
+                return {
+                    "cache_enabled": True,
+                    "ram_cache_entries": 1,
+                    "ssd_cache_bytes": 1024,
+                    "ssd_cache_entries": 2,
+                    "ssd_cache_budget_bytes": 4 * GIB,
+                    "ssd_cache_directory": "/tmp/prefix-cache",
+                    "ram_hits": 1,
+                    "ssd_hits": 3,
+                    "ssd_writes": 2,
+                    "reused_tokens": 4096,
+                    "restore_seconds": 0.12,
+                    "snapshot_seconds": 0.25,
+                    "restore_failures": 0,
+                }
+
+        svc = server.ModelService.__new__(server.ModelService)
+        svc.session = SimpleNamespace(backend=_FakeCppBackend())
+        svc.reused = 2
+        svc.rebuilt = 0
+        svc.evictions = 0
+        svc.refused_cold_prefill = 0
+        svc.max_cold_prefill = 32768
+        svc.max_incremental_prefill = 32768
+        svc.sessions = server.SessionRegistry()
+        svc.reasoning_ledger = server.ReasoningLedger()
+        svc.last_budget = None
+        svc.last_divergence = None
+        svc.fragments = None
+        diag = svc.cache_diagnostics()
+        self.assertTrue(diag["cache_enabled"])
+        self.assertEqual(diag["ssd_hits"], 3)
+        self.assertEqual(diag["ssd_cache_entries"], 2)
+
+        with patch("veystrix.memory_budget_runtime.read_machine",
+                   return_value=(16 * GIB, int(0.5 * GIB), 6 * GIB, 4)):
+            with self.assertRaises(server.RequestError) as caught:
+                svc._check_memory_backpressure(svc.session.backend)
+        self.assertTrue(svc.session.backend.reclaimed)
+        self.assertEqual(caught.exception.status, 503)
+        self.assertEqual(caught.exception.code, "memory_pressure_busy")
+        self.assertEqual(caught.exception.retry_after, 10)
 
     @unittest.skipIf(os.environ.get("GITHUB_ACTIONS") == "true" and sys.platform == "darwin",
                      "detached watcher loopback probe times out on macOS GitHub runners")

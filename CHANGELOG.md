@@ -1,5 +1,11 @@
 # Changelog
 
+## Veystrix 0.1.4
+
+- **Inkling tool-call streaming leak fix (`veystrix/text.py`):**
+  - Added `<|message_tool|>` (`INKLING_MESSAGE_TOOL`) and `<|content_invoke_tool_text|>` (`INKLING_TOOL_TEXT_OPEN`) to Inkling's tool-call markers so tool invocation headers and payloads never leak into visible `content`.
+  - Aligned `InklingSegmentFilter` with `extract_inkling_parts` by resetting segment kind to `None` on `<|end_message|>`, `<|message_model|>`, and `<|content_model_end_sampling|>`, preventing tool-call recipient headers (e.g. `<|message_model|>bash<|content_invoke_tool_json|>`) from streaming into `delta.content`.
+
 ## Veystrix 0.1.3
 
 - **Supervisor state-file race fix (`veystrix/tool/supervisor.py`):**

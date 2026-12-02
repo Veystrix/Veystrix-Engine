@@ -119,6 +119,59 @@ class InklingFormatTests(unittest.TestCase):
         self.assertEqual(calls[0]["name"], "read_file")
         self.assertEqual(calls[0]["arguments"], '{"path": "a.py"}')
 
+    def test_message_tool_header_never_leaks_tool_name_into_content(self):
+        from veystrix.text import extract_inkling_parts
+        from veystrix.server import _parse_tool_calls
+
+        raw = (
+            "<|message_model|><|content_thinking|>Need to run ls.<|end_message|>"
+            "<|message_tool|>bash<|content_invoke_tool_json|>{\"name\": \"bash\", \"args\": {\"command\": \"ls\"}}<|end_message|>"
+            "<|content_model_end_sampling|>"
+        )
+        stream = ReasoningStreamFilter(True, format="inkling", initial_kind="content")
+        items = stream.feed(raw) + stream.finish()
+        streamed_content = "".join(t for k, t in items if k == "content")
+        streamed_thinking = "".join(t for k, t in items if k == "thinking")
+        self.assertEqual(streamed_content, "")
+        self.assertEqual(streamed_thinking, "Need to run ls.")
+
+        reasoning, visible, tool_blocks = extract_inkling_parts(raw, True, initial_kind="content")
+        self.assertEqual(reasoning, "Need to run ls.")
+        self.assertEqual(visible, "")
+        clean, calls = _parse_tool_calls(visible, None, format="inkling", tool_blocks=tool_blocks)
+        self.assertEqual(clean, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["name"], "bash")
+        self.assertEqual(calls[0]["arguments"], '{"command": "ls"}')
+
+    def test_message_model_tool_header_and_invoke_tool_text_never_leak_into_content(self):
+        from veystrix.text import extract_inkling_parts
+        from veystrix.server import _parse_tool_calls
+
+        for marker in ("<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>"):
+            pieces = [
+                "<|message_model|>", "<|content_thinking|>", "Need to check files.", "<|end_message|>",
+                "<|message_model|>", "bash", marker,
+                '{"name": "bash", "args": {"command": "ls -la"}}', "<|end_message|>",
+                "<|content_model_end_sampling|>",
+            ]
+            raw = "".join(pieces)
+            stream = ReasoningStreamFilter(True, format="inkling", initial_kind="content")
+            items = [item for piece in pieces for item in stream.feed(piece)] + stream.finish()
+            streamed_content = "".join(t for k, t in items if k == "content")
+            streamed_thinking = "".join(t for k, t in items if k == "thinking")
+            self.assertEqual(streamed_content, "", f"leaked content for {marker}")
+            self.assertEqual(streamed_thinking, "Need to check files.")
+
+            reasoning, visible, tool_blocks = extract_inkling_parts(raw, True, initial_kind="content")
+            self.assertEqual(reasoning, "Need to check files.")
+            self.assertEqual(visible, "")
+            clean, calls = _parse_tool_calls(visible, None, format="inkling", tool_blocks=tool_blocks)
+            self.assertEqual(clean, "")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["name"], "bash")
+            self.assertEqual(calls[0]["arguments"], '{"command": "ls -la"}')
+
     def test_pi_extension_includes_inkling2_mini_reasoning(self):
         from veystrix.pi_extension import EXTENSION_SOURCE
 

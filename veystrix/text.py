@@ -77,16 +77,20 @@ def stream_decode(tokenizer, partial: list[int], value: int, limit: int = 8):
 # including the final answer -- landed in reasoning_content and `content` was
 # empty. These helpers make that format a first-class citizen.
 INKLING_THINK_OPEN = "<|content_thinking|>"
-INKLING_TEXT_OPENS = ("<|content_text|>", "<|content_invoke_tool_text|>", "<|content_tool_error|>")
+INKLING_TEXT_OPENS = ("<|content_text|>", "<|content_tool_error|>")
 INKLING_TOOL_OPEN = "<|content_invoke_tool_json|>"
+INKLING_TOOL_TEXT_OPEN = "<|content_invoke_tool_text|>"
+INKLING_TOOL_OPENS = (INKLING_TOOL_OPEN, INKLING_TOOL_TEXT_OPEN)
+INKLING_MESSAGE_TOOL = "<|message_tool|>"
 INKLING_CLOSE = "<|end_message|>"
 INKLING_ASSISTANT = "<|message_model|>"
 INKLING_EOS = "<|content_model_end_sampling|>"
 INKLING_MARKERS = (
     INKLING_ASSISTANT,
+    INKLING_MESSAGE_TOOL,
     INKLING_THINK_OPEN,
     *INKLING_TEXT_OPENS,
-    INKLING_TOOL_OPEN,
+    *INKLING_TOOL_OPENS,
     INKLING_CLOSE,
     INKLING_EOS,
 )
@@ -134,7 +138,7 @@ def inkling_initial_kind(rendered: str | None = None) -> str:
     tail = rendered.rstrip()
     if tail.endswith(INKLING_THINK_OPEN):
         return "thinking"
-    if tail.endswith(INKLING_TOOL_OPEN):
+    if tail.endswith((*INKLING_TOOL_OPENS, INKLING_MESSAGE_TOOL)):
         return "tool"
     return "content"
 
@@ -150,7 +154,7 @@ class InklingSegmentFilter:
 
     def __init__(self, thinking_enabled: bool = True, initial_kind: str | None = None):
         self.thinking_enabled = bool(thinking_enabled)
-        self.kind = initial_kind if initial_kind is not None else "content"
+        self.kind: str | None = initial_kind if initial_kind is not None else "content"
         self.pending = ""
         self._trim = True
 
@@ -172,30 +176,30 @@ class InklingSegmentFilter:
             if found:
                 index, marker = min(found, key=lambda item: item[0])
                 before = self.pending[:index]
-                if before:
+                if before and self.kind is not None:
                     items.append((self.kind, before))
                 self.pending = self.pending[index + len(marker):]
                 if marker == INKLING_THINK_OPEN:
                     self.kind = "thinking"
-                elif marker == INKLING_TOOL_OPEN:
+                elif marker in (*INKLING_TOOL_OPENS, INKLING_MESSAGE_TOOL):
                     self.kind = "tool"
                 elif marker in INKLING_TEXT_OPENS:
                     self.kind = "content"
                 elif marker in (INKLING_CLOSE, INKLING_ASSISTANT, INKLING_EOS):
-                    self.kind = "content"
+                    self.kind = None
                 self._trim = True
                 continue
             held = _held_marker(self.pending, INKLING_MARKERS)
             safe = self.pending[:-held] if held else self.pending
             self.pending = self.pending[-held:] if held else ""
-            if safe:
+            if safe and self.kind is not None:
                 items.append((self.kind, safe))
             break
         return items
 
     def finish(self) -> list[tuple[str, str]]:
         text, self.pending = self.pending, ""
-        return [(self.kind, text)] if text else []
+        return [(self.kind, text)] if text and self.kind is not None else []
 
 
 def extract_inkling_parts(
@@ -241,7 +245,7 @@ def extract_inkling_parts(
             flush_tool()
         if marker == INKLING_THINK_OPEN:
             kind = "thinking"
-        elif marker == INKLING_TOOL_OPEN:
+        elif marker in (*INKLING_TOOL_OPENS, INKLING_MESSAGE_TOOL):
             kind = "tool"
         elif marker in INKLING_TEXT_OPENS:
             kind = "content"

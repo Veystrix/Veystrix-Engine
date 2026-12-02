@@ -287,9 +287,13 @@ class ChatRouteTests(unittest.TestCase):
                 self.assertEqual(handler.status_calls, [])
                 self.assertEqual(handler.wfile.getvalue(), b"")
 
-    def test_sampling_fields_are_listed_not_swallowed(self):
+    def test_sampling_fields_are_honoured_and_ignored_listed(self):
+        _, _, headers = self.run_chat(dict(self.BASE, temperature=0.7, top_p=0.9, top_k=40,
+                                           presence_penalty=0.2, frequency_penalty=0.1,
+                                           repetition_penalty=1.12, seed=7))
+        self.assertIn(("X-Veystrix-Ignored-Fields", "seed"), headers)
         _, _, headers = self.run_chat(dict(self.BASE, temperature=0.7, top_p=0.9, top_k=40))
-        self.assertIn(("X-Veystrix-Ignored-Fields", "temperature,top_k,top_p"), headers)
+        self.assertFalse([name for name, _ in headers if name == "X-Veystrix-Ignored-Fields"])
         _, _, headers = self.run_chat(dict(self.BASE))
         self.assertFalse([name for name, _ in headers if name == "X-Veystrix-Ignored-Fields"])
 

@@ -71,8 +71,14 @@ class GenericCppBackend(CppEngineBackend):
         try:
             stats = self._binding.stats(self._engine)
             if isinstance(stats, dict):
-                info["stats"] = {k: stats[k] for k in ("expert_bytes_read", "resident_bytes", "streamed_bytes",
-                                                       "prefill_chunk", "load_seconds") if k in stats}
+                info["stats"] = {k: stats[k] for k in (
+                    "expert_bytes_read", "resident_bytes", "streamed_bytes",
+                    "kv_ram_bytes", "kv_ssd_bytes", "mlx_active_bytes", "mlx_cache_bytes",
+                    "mlx_peak_bytes", "available_ram_bytes", "swap_used_bytes", "swap_delta_bytes",
+                    "pressure_level", "prefill_tps", "decode_tps",
+                    "prefill_chunk", "load_seconds",
+                    "spec_rounds", "spec_drafted", "spec_accepted",
+                ) if k in stats}
         except Exception:
             pass
         return info
@@ -98,7 +104,7 @@ def _stop_tokens(tokenizer, model_dir: str) -> set[int]:
     convert = getattr(tokenizer, "convert_tokens_to_ids", None)
     if convert is not None:
         unk = getattr(tokenizer, "unk_token_id", None)
-        for marker in ("<|im_end|>", "<|endoftext|>", "<|content_model_end_sampling|>"):
+        for marker in ("<|im_end|>", "<|eot_id|>", "</tool_call>", "<|endoftext|>", "<|content_model_end_sampling|>"):
             tid = convert(marker)
             if tid is not None and tid != unk:
                 stops.add(int(tid))
@@ -138,8 +144,20 @@ def apply_sampling_defaults(backend, family: str, prefs: dict | None) -> None:
     if not defaults:
         return
     prefs = prefs or {}
-    user_changed = any(key in prefs and float(prefs[key]) != float(THINKING[key])
-                       for key in ("temperature", "top_p", "top_k", "min_p", "presence_penalty") if key in THINKING)
+    user_changed = any(
+        key in prefs and float(prefs[key]) != float(THINKING[key])
+        for key in (
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "presence_penalty",
+            "frequency_penalty",
+            "repetition_penalty",
+            "repetition_context_size",
+        )
+        if key in THINKING
+    )
     if user_changed:
         return
     current = getattr(backend, "sampling", None) or Sampling()
@@ -148,7 +166,11 @@ def apply_sampling_defaults(backend, family: str, prefs: dict | None) -> None:
         top_p=float(defaults.get("top_p", current.top_p)),
         top_k=int(defaults.get("top_k", current.top_k)),
         min_p=float(defaults.get("min_p", current.min_p)),
-        presence_penalty=float(defaults.get("presence_penalty", current.presence_penalty)))
+        presence_penalty=float(defaults.get("presence_penalty", current.presence_penalty)),
+        frequency_penalty=float(defaults.get("frequency_penalty", current.frequency_penalty)),
+        repetition_penalty=float(defaults.get("repetition_penalty", current.repetition_penalty)),
+        repetition_context_size=int(defaults.get("repetition_context_size", current.repetition_context_size)),
+    )
 
 
 def _prefill_chunk(environ, family: str = "") -> int:

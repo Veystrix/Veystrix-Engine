@@ -764,7 +764,9 @@ VerifyResult GenericModel::prefill_stage_major(const std::vector<int32_t>& token
     if (need_temp_res) {
       mlps_[l]->release_resident();
     }
-    mx::clear_cache();
+    if (!mlps_[l]->is_resident() || at_block_end) {
+      mx::clear_cache();
+    }
 
     if (looped_ && l == loop_core_start_ - 1 && pass == 0) {
       prelude_banks = banks_norm;

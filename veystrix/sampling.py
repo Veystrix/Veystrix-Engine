@@ -23,23 +23,31 @@ routing profiles and two effort levels.
 """
 from __future__ import annotations
 
+from collections import Counter, deque
 from dataclasses import dataclass
+import warnings
 
-# Qwen's recommended thinking-mode values, from the model card's Best Practices.
+# Default anti-repetition sampling settings.
 THINKING = {
-    "temperature": 1.0,
-    "top_p": 0.95,
+    "temperature": 0.65,
+    "top_p": 0.9,
     "top_k": 20,
     "min_p": 0.0,
-    "presence_penalty": 0.0,
+    "presence_penalty": 0.2,
+    "frequency_penalty": 0.1,
+    "repetition_penalty": 1.12,
+    "repetition_context_size": 512,
 }
-# Instruct mode. Kept for reference; the chat runs thinking mode.
+# Instruct mode. Kept for reference.
 INSTRUCT = {
-    "temperature": 0.7,
-    "top_p": 0.80,
+    "temperature": 0.65,
+    "top_p": 0.9,
     "top_k": 20,
     "min_p": 0.0,
     "presence_penalty": 1.5,
+    "frequency_penalty": 0.1,
+    "repetition_penalty": 1.12,
+    "repetition_context_size": 512,
 }
 
 
@@ -52,6 +60,9 @@ class Sampling:
     top_k: int = THINKING["top_k"]
     min_p: float = THINKING["min_p"]
     presence_penalty: float = THINKING["presence_penalty"]
+    frequency_penalty: float = THINKING["frequency_penalty"]
+    repetition_penalty: float = THINKING["repetition_penalty"]
+    repetition_context_size: int = THINKING["repetition_context_size"]
 
     @property
     def greedy(self) -> bool:
@@ -59,17 +70,39 @@ class Sampling:
 
     @classmethod
     def greedy_settings(cls) -> "Sampling":
-        return cls(temperature=0.0)
+        return cls(
+            temperature=0.0,
+            presence_penalty=0.0,
+            frequency_penalty=0.0,
+            repetition_penalty=1.0,
+        )
 
     @classmethod
     def from_preferences(cls, values: dict) -> "Sampling":
+        temp = float(values.get("temperature", THINKING["temperature"]))
+        has_explicit_rep = "repetition_penalty" in values and values["repetition_penalty"] is not None
+        rep = float(values.get("repetition_penalty", THINKING["repetition_penalty"]))
+        if temp < 0.1 and not has_explicit_rep:
+            warnings.warn(
+                f"temperature={temp} < 0.1 without an explicit repetition_penalty; "
+                f"applying default repetition_penalty={THINKING['repetition_penalty']}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         return cls(
-            temperature=float(values.get("temperature", THINKING["temperature"])),
+            temperature=temp,
             top_p=float(values.get("top_p", THINKING["top_p"])),
             top_k=int(values.get("top_k", THINKING["top_k"])),
             min_p=float(values.get("min_p", THINKING["min_p"])),
             presence_penalty=float(
                 values.get("presence_penalty", THINKING["presence_penalty"])
+            ),
+            frequency_penalty=float(
+                values.get("frequency_penalty", THINKING["frequency_penalty"])
+            ),
+            repetition_penalty=rep,
+            repetition_context_size=int(
+                values.get("repetition_context_size", THINKING["repetition_context_size"])
             ),
         )
 
@@ -79,58 +112,98 @@ class Sampling:
         return (
             f"temp {self.temperature:g}  top-p {self.top_p:g}  "
             f"top-k {self.top_k}  min-p {self.min_p:g}  "
-            f"presence {self.presence_penalty:g}"
+            f"rep {self.repetition_penalty:g}  "
+            f"presence {self.presence_penalty:g}  "
+            f"freq {self.frequency_penalty:g}"
         )
 
 
 class Sampler:
     """Turn one row of logits into one token id.
 
-    Keeps the ids produced so far, since `presence_penalty` applies to tokens
-    already in the reply. Call `reset()` between generations.
+    Keeps the recent ids produced so far, since `repetition_penalty`,
+    `presence_penalty`, and `frequency_penalty` apply over the recent
+    generated token window. Call `reset()` between generations.
     """
 
     def __init__(self, settings: Sampling | None = None):
         self.settings = settings or Sampling()
-        self._seen: set[int] = set()
+        window = int(getattr(self.settings, "repetition_context_size", 512) or 0)
+        self._history: deque[int] = deque(maxlen=window if window > 0 else None)
+        self._last_noted: int | None = None
+
+    @property
+    def _seen(self) -> set[int]:
+        return set(self._history)
+
+    def _penalties_active(self) -> bool:
+        s = self.settings
+        return bool(
+            s.presence_penalty
+            or s.frequency_penalty
+            or (s.repetition_penalty not in (0.0, 1.0))
+        )
 
     def reset(self) -> None:
-        self._seen.clear()
+        self._history.clear()
+        self._last_noted = None
 
     def observe(self, token: int) -> None:
-        if self.settings.presence_penalty:
-            self._seen.add(int(token))
+        if self._penalties_active():
+            tid = int(token)
+            if self._last_noted is not None and tid == self._last_noted:
+                self._last_noted = None
+                return
+            self._history.append(tid)
 
     def _note_sampled(self, token):
         """Record a sampled token at the sampling boundary.
 
         generate_step samples the next token before the backend loop
         observes the yielded one, so backend-only observation lets the
-        first repetition of a new token escape a nonzero presence penalty.
+        first repetition of a new token escape a nonzero penalty.
         Recording here keeps history sequential. Zero-penalty behavior is
         untouched: no synchronization, no history, same trajectory.
         """
-        if self.settings.presence_penalty and not self.settings.greedy:
-            self.observe(int(token))
+        if self._penalties_active() and not self.settings.greedy:
+            tid = int(token)
+            self._last_noted = None
+            self.observe(tid)
+            self._last_noted = tid
         return token
 
     def distribution(self, logits):
         """The distribution `__call__` draws from, for one row of logits.
 
-        Returns ``(ids, masked)``: ``masked`` holds the logits that survive presence penalty, temperature, top-k, min-p and
-        top-p (the rest are -inf); ``ids`` maps its positions to token ids, or is None when ``masked`` spans the vocabulary.
+        Returns ``(ids, masked)``: ``masked`` holds the logits that survive
+        repetition/presence/frequency penalties, temperature, top-k, min-p and
+        top-p (the rest are -inf); ``ids`` maps its positions to token ids, or
+        is None when ``masked`` spans the vocabulary.
         """
         import mlx.core as mx
 
         s = self.settings
         row = logits.reshape(-1)
-        if s.presence_penalty and self._seen:
-            seen = mx.array(sorted(self._seen), dtype=mx.int32)
-            hits = mx.zeros(row.shape[0], dtype=row.dtype)
-            hits = hits.at[seen].add(
-                mx.full((seen.shape[0],), s.presence_penalty, dtype=row.dtype)
-            )
-            row = row - hits
+        if self._history and self._penalties_active():
+            counts = Counter(self._history)
+            seen_ids = sorted(counts)
+            seen = mx.array(seen_ids, dtype=mx.int32)
+            if s.repetition_penalty not in (0.0, 1.0):
+                selected = mx.take(row, seen, axis=-1)
+                adjusted = mx.where(
+                    selected > 0,
+                    selected / s.repetition_penalty,
+                    selected * s.repetition_penalty,
+                )
+                row = row.at[seen].add(adjusted - selected)
+            if s.presence_penalty or s.frequency_penalty:
+                penalties = [
+                    s.presence_penalty + s.frequency_penalty * counts[t]
+                    for t in seen_ids
+                ]
+                hits = mx.zeros(row.shape[0], dtype=row.dtype)
+                hits = hits.at[seen].add(mx.array(penalties, dtype=row.dtype))
+                row = row - hits
 
         row = row.astype(mx.float32) / s.temperature
 

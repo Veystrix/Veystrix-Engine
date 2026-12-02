@@ -1,6 +1,7 @@
 #include "sampling.hpp"
 
 #include <limits>
+#include <map>
 
 namespace veystrix::engine {
 namespace {
@@ -49,22 +50,48 @@ Distribution sampling_distribution(const mx::array& logits,
   // veystrix.sampling.Sampler.distribution
   mx::array row = mx::reshape(logits, {-1});
 
-  // Presence penalty: row = row - hits, where hits[seen] = presence_penalty.
-  // Python builds seen as a sorted int32 array and uses hits.at[seen].add(...).
-  if (s.presence_penalty != 0.0f && !seen.empty()) {
+  // Repetition, presence, and frequency penalties over the recent token window.
+  const bool has_rep =
+      (s.repetition_penalty != 0.0f && s.repetition_penalty != 1.0f);
+  const bool has_lin =
+      (s.presence_penalty != 0.0f || s.frequency_penalty != 0.0f);
+  if ((has_rep || has_lin) && !seen.empty()) {
     int n = static_cast<int>(row.shape(0));
-    int k = static_cast<int>(seen.size());
-    mx::array idx(seen.begin(), mx::Shape{k}, mx::int32);
-    // Python: hits = zeros(n, dtype=row.dtype); hits.at[seen].add(penalty),
-    // i.e. hits[seen[i]] = penalty. `seen` is a set (unique ids), so an
-    // equality mask gives the same values bit-for-bit.
-    mx::array positions = mx::reshape(mx::arange(n), {n, 1});
-    mx::array eq = mx::equal(positions, mx::reshape(idx, {1, k}));
-    mx::array is_seen = mx::any(eq, std::vector<int>{-1});
-    mx::array pen(s.presence_penalty, row.dtype());
-    mx::array zero(0.0f, row.dtype());
-    mx::array hits = mx::where(is_seen, pen, zero);
-    row = row - hits;
+    std::map<int32_t, int32_t> counts;
+    for (int32_t tid : seen) {
+      if (tid >= 0 && tid < n) ++counts[tid];
+    }
+    if (!counts.empty()) {
+      std::vector<int32_t> unique_ids;
+      std::vector<float> lin_vals;
+      unique_ids.reserve(counts.size());
+      lin_vals.reserve(counts.size());
+      for (const auto& [tid, cnt] : counts) {
+        unique_ids.push_back(tid);
+        lin_vals.push_back(s.presence_penalty +
+                           s.frequency_penalty * static_cast<float>(cnt));
+      }
+      int k = static_cast<int>(unique_ids.size());
+      mx::array idx(unique_ids.begin(), mx::Shape{k}, mx::int32);
+      mx::array positions = mx::reshape(mx::arange(n), {n, 1});
+      mx::array eq = mx::equal(positions, mx::reshape(idx, {1, k}));
+      mx::array zero(0.0f, row.dtype());
+      if (has_rep) {
+        mx::array selected = mx::take(row, idx, -1);
+        mx::array rep(s.repetition_penalty, row.dtype());
+        mx::array adjusted =
+            mx::where(selected > zero, selected / rep, selected * rep);
+        mx::array delta = adjusted - selected;
+        mx::array delta_mat = mx::where(eq, mx::reshape(delta, {1, k}), zero);
+        row = row + mx::sum(delta_mat, std::vector<int>{-1});
+      }
+      if (has_lin) {
+        mx::array pen_arr(lin_vals.begin(), mx::Shape{k}, row.dtype());
+        mx::array pen_mat = mx::where(eq, mx::reshape(pen_arr, {1, k}), zero);
+        mx::array hits = mx::sum(pen_mat, std::vector<int>{-1});
+        row = row - hits;
+      }
+    }
   }
 
   row = mx::astype(row, mx::float32) / s.temperature;

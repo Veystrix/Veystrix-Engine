@@ -1,5 +1,12 @@
 # Changelog
 
+## Veystrix 0.1.2
+
+- **Anti-repetition sampling defaults & token-level penalties (`veystrix/sampling.py`, `veystrix/server.py`, `cpp/engine/`):**
+  - Enforced anti-repetition defaults (`temperature=0.65`, `top_p=0.9`, `top_k=20`, `presence_penalty=0.2`, `frequency_penalty=0.1`, `repetition_penalty=1.12`, `repetition_context_size=512`) across CLI (`veystrix start` / `veystrix run`), server schemas, and `/v1/chat/completions` requests when omitted.
+  - Wired `repetition_penalty`, `presence_penalty`, and `frequency_penalty` over the recent 512-token window into both the Python and C++ samplers (including speculative verification fallback).
+  - Registered `<|im_end|>`, `<|eot_id|>`, `</tool_call>`, and `tokenizer.eos_token_id` in stop-token criteria for clean turn and tool-call termination.
+
 ## Veystrix 0.1.1
 
 - **GGUF support & zero-loss Metal repacking (`cpp/engine/src/generic/`, `veystrix/gguf.py`):**

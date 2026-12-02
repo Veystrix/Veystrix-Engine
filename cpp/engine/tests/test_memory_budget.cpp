@@ -276,6 +276,24 @@ static void test_inkling_residency_across_mac_tiers() {
         "64GB tier scales prefill chunk up to 8192");
   CHECK(mb::dynamic_prefill_chunk(2048, 32 * GiB, 16 * GiB, 4 * GiB, 1) == 4096,
         "32GB tier scales prefill chunk up to 4096");
+  // 16 GB dynamic prefill chunk shrinks cleanly with high context and pressure.
+  CHECK(mb::dynamic_prefill_chunk(1024, 16 * GiB, 3 * GiB, 8 * GiB, 1, 8192) == 1024,
+        "16GB 8K healthy keeps 1024 chunk");
+  CHECK(mb::dynamic_prefill_chunk(1024, 16 * GiB, 3 * GiB, 8 * GiB, 1, 262144) == 512,
+        "16GB 256K steps down to 512 chunk");
+  CHECK(mb::dynamic_prefill_chunk(1024, 16 * GiB, 1 * GiB, 8 * GiB, 2, 262144) == 256,
+        "16GB 256K under warning pressure steps down to 256 chunk");
+  // Dynamic score tile shrinks on 16 GB and under pressure.
+  CHECK(mb::dynamic_score_tile(16 * GiB, 4 * GiB, 1) == (int64_t{1} << 24),
+        "16GB normal score tile is 16M");
+  CHECK(mb::dynamic_score_tile(16 * GiB, 1 * GiB, 2) == (int64_t{1} << 23),
+        "16GB warning score tile is 8M");
+  CHECK(mb::dynamic_score_tile(16 * GiB, 512ULL << 20, 4) == (int64_t{1} << 22),
+        "16GB critical score tile is 4M");
+  // KV RAM budget on 16 GB with 7.5 GiB resident is bounded <= 1.5 GiB.
+  const size_t kv_b = mb::kv_ram_budget_bytes(16 * GiB, (size_t{15} << 29));
+  CHECK(kv_b >= (size_t{512} << 20) && kv_b <= (size_t{1536} << 20),
+        "16GB KV RAM budget stays within [512 MiB, 1536 MiB]");
 }
 
 int main() {

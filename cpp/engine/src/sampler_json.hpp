@@ -12,11 +12,14 @@ namespace veystrix::engine {
 
 struct SamplerSettings {
   bool greedy = true;
-  float temperature = 1.0f;
-  float top_p = 0.95f;
+  float temperature = 0.65f;
+  float top_p = 0.9f;
   int top_k = 20;
   float min_p = 0.0f;
-  float presence_penalty = 0.0f;
+  float presence_penalty = 0.2f;
+  float frequency_penalty = 0.1f;
+  float repetition_penalty = 1.12f;
+  int repetition_context_size = 512;
   int force_token = -1;  // >=0 overrides sampling (forced </think> token)
   // With force: the step appends the forced token but RETURNS the greedy argmax of
   // the logits it replaced (teacher-forced quality probes; generic runtime only).

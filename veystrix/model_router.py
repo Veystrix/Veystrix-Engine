@@ -25,7 +25,7 @@ from veystrix.model_process import ProcessDriver
 from veystrix.server import VeystrixHandler, RequestError
 from veystrix.sessions import derive_key, explicit_id
 
-HEARTBEAT_SECONDS = 15.0
+HEARTBEAT_SECONDS = float(os.environ.get("VEYSTRIX_SSE_KEEPALIVE_SECONDS", "10"))
 PORT_IN_USE_EXIT = 98
 INPUT_CACHE_BYTES = 4 * 1024 * 1024
 INPUT_CACHE_SECONDS = 120

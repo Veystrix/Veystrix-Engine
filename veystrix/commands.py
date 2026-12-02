@@ -99,7 +99,16 @@ def _sampling(session, argument: str) -> str:
     top-k 20. Greedy resolves a tie the same way every time, which is what
     the benchmarks need and what makes a chat repeat itself."""
     prefs = session.preferences
-    keys = ("temperature", "top_p", "top_k", "min_p", "presence_penalty")
+    keys = (
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "presence_penalty",
+        "frequency_penalty",
+        "repetition_penalty",
+        "repetition_context_size",
+    )
     parts = argument.split()
     if not parts:
         shown = "  ".join(f"{k.replace('_', '-')} {prefs[k]:g}" for k in keys)
@@ -115,7 +124,7 @@ def _sampling(session, argument: str) -> str:
         if key not in keys:
             return f"usage: /sampling [greedy|default|{'|'.join(keys)} VALUE]"
         try:
-            value = int(parts[1]) if key == "top_k" else float(parts[1])
+            value = int(parts[1]) if key in ("top_k", "repetition_context_size") else float(parts[1])
         except ValueError:
             return f"{key} needs a number"
         _, valid = SCHEMA[key]

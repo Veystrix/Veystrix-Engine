@@ -51,6 +51,43 @@ JSON_HELP = "machine-readable output"
 PORT_HELP = "endpoint port (default: the saved one)"
 
 
+def _add_sampling_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--temperature", type=float, default=0.65,
+                        help="sampling temperature (default: 0.65)")
+    parser.add_argument("--top-p", type=float, default=0.9,
+                        help="nucleus sampling top-p (default: 0.9)")
+    parser.add_argument("--top-k", type=int, default=20,
+                        help="top-k sampling cutoff (default: 20)")
+    parser.add_argument("--presence-penalty", type=float, default=0.2,
+                        help="presence penalty (default: 0.2)")
+    parser.add_argument("--frequency-penalty", type=float, default=0.1,
+                        help="frequency penalty (default: 0.1)")
+    parser.add_argument("--repetition-penalty", type=float, default=1.12,
+                        help="repetition penalty (default: 1.12)")
+    parser.add_argument("--repetition-context-size", type=int, default=512,
+                        help="recent token window for repetition penalties (default: 512)")
+
+
+def _sampling_env(args, argv: list[str]) -> dict[str, str]:
+    if args.temperature < 0.1 and not any(
+        a == "--repetition-penalty" or a.startswith("--repetition-penalty=") for a in argv
+    ):
+        print(
+            f"veystrix: warning: temperature={args.temperature} < 0.1 without explicit "
+            f"--repetition-penalty; using repetition_penalty={args.repetition_penalty}",
+            file=sys.stderr,
+        )
+    return {
+        "VEYSTRIX_TEMPERATURE": str(args.temperature),
+        "VEYSTRIX_TOP_P": str(args.top_p),
+        "VEYSTRIX_TOP_K": str(args.top_k),
+        "VEYSTRIX_PRESENCE_PENALTY": str(args.presence_penalty),
+        "VEYSTRIX_FREQUENCY_PENALTY": str(args.frequency_penalty),
+        "VEYSTRIX_REPETITION_PENALTY": str(args.repetition_penalty),
+        "VEYSTRIX_REPETITION_CONTEXT_SIZE": str(args.repetition_context_size),
+    }
+
+
 def _parser(command: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=f"veystrix {command}", description=DESCRIPTIONS.get(command))
     if command == "start":
@@ -78,6 +115,7 @@ def _parser(command: str) -> argparse.ArgumentParser:
         parser.add_argument("--timeout", type=float, default=300.0, help="seconds to wait for readiness")
         parser.add_argument("--from-bundle", action="store_true")
         parser.add_argument("--command", help="test-only engine command override")
+        _add_sampling_args(parser)
     elif command == "logs":
         parser.add_argument("-n", "--lines", type=int, default=200)
     elif command == "models":
@@ -97,6 +135,7 @@ def _parser(command: str) -> argparse.ArgumentParser:
             parser.add_argument("--no-apply", action="store_true", help="preview without writing config")
         else:
             parser.add_argument("--dry-run", action="store_true", help="print the launch command and env only")
+            _add_sampling_args(parser)
     return parser
 
 
@@ -235,6 +274,28 @@ def status_line(result: dict) -> str:
     if result.get("context_ceiling"):
         used = result.get("context_in_use")
         parts.append(f"context {used if used is not None else '?'}/{result['context_ceiling']}")
+    mem = result.get("memory") if isinstance(result.get("memory"), dict) else {}
+    if mem:
+        gib = 1024 ** 3
+        mib = 1024 ** 2
+        m_parts = []
+        if "resident_bytes" in mem:
+            m_parts.append(f"res {mem['resident_bytes'] / gib:.2f}G")
+        if "mlx_cache_bytes" in mem:
+            m_parts.append(f"mlx_cache {mem['mlx_cache_bytes'] / mib:.0f}M")
+        if "kv_ram_bytes" in mem:
+            kv_s = f"kv {mem['kv_ram_bytes'] / mib:.0f}M"
+            if mem.get("kv_ssd_bytes"):
+                kv_s += f"+{mem['kv_ssd_bytes'] / mib:.0f}M_ssd"
+            m_parts.append(kv_s)
+        if "swap_delta_bytes" in mem:
+            m_parts.append(f"swap_d {mem['swap_delta_bytes'] / mib:+.0f}M")
+        if m_parts:
+            parts.append("mem[" + " ".join(m_parts) + "]")
+    if result.get("prefill_tps") or result.get("decode_tps"):
+        pf = result.get("prefill_tps") or 0.0
+        dc = result.get("decode_tps") or 0.0
+        parts.append(f"speed {pf:.0f}/{dc:.1f} tok/s")
     return " | ".join(parts)
 
 
@@ -366,6 +427,7 @@ def dispatch_tool(argv: list[str]) -> int:
                 )
             from veystrix.tool.swap import ensure_engine
             print(f"veystrix: engine is not running on 127.0.0.1:{port}; starting it automatically...", file=sys.stderr)
+            os.environ.update(_sampling_env(args, rest))
             ensure_engine(
                 home,
                 port=port,
@@ -422,13 +484,15 @@ def dispatch_tool(argv: list[str]) -> int:
         foreground = bool(args.foreground or (not args.background and not args.json and sys.stdin.isatty()))
         announce = None if args.json else (lambda _state: _print_ready_block(home, port, foreground=foreground))
         dspark_opt = "off" if args.no_dspark else (args.dspark or "")
+        env = dict(os.environ)
+        env.update(_sampling_env(args, rest))
         options = StartOptions(
             home=home, port=port, engine=engine,
             model=model, checkpoint=checkpoint,
             command=shlex.split(args.command) if args.command else None,
             foreground=foreground, timeout=args.timeout, from_bundle=args.from_bundle,
             engine_profile=engine_profile, kv=args.kv or "", dspark=dspark_opt, context=args.context or 0,
-            host=args.host or config.get("host"), on_ready=announce)
+            host=args.host or config.get("host"), on_ready=announce, environ=env)
         result = start(options)
         if args.json:
             print(json.dumps(result, indent=2, sort_keys=True))

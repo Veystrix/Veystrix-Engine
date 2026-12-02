@@ -100,11 +100,23 @@ struct Session {
   int token = 0;                    // last token (pending when !logits_ready)
   bool logits_ready = false;
   int emitted = 0;
-  std::set<int32_t> seen;
+  std::deque<int32_t> seen;
   std::optional<mx::random::KeySequence> rng;
   std::string last_digest;
   bool cancel_requested = false;
 };
+
+inline bool penalties_active(const SamplerSettings& s) {
+  return !s.greedy && (s.presence_penalty != 0.0f || s.frequency_penalty != 0.0f ||
+                       (s.repetition_penalty != 0.0f && s.repetition_penalty != 1.0f));
+}
+
+inline void record_seen(std::deque<int32_t>& seen, int32_t tok, int window) {
+  seen.push_back(tok);
+  if (window > 0) {
+    while (static_cast<int>(seen.size()) > window) seen.pop_front();
+  }
+}
 
 }  // namespace
 
@@ -149,6 +161,8 @@ struct GenericEngineRuntime::Impl {
   std::atomic<bool> cancel_flag{false};
   std::atomic<unsigned long long> prefill_tokens{0}, steps{0};
   std::atomic<unsigned long long> spec_rounds{0}, spec_drafted{0}, spec_accepted{0};
+  std::atomic<double> last_prefill_tps{0.0}, last_decode_tps{0.0};
+  size_t swap_baseline_bytes = 0;
 
   std::unique_ptr<GenericModel> model;
   std::string model_dir, fingerprint, kv_desc;
@@ -285,6 +299,10 @@ struct GenericEngineRuntime::Impl {
     // streamed prefill frees ~0.4 GB of expert rows per layer; an uncapped cache keeps all of it and
     // the page cache (the expert cache) loses that much (the first real Ornith run hit the RAM floor).
     if (membudget::apply_mlx_limits_at_load(profile_json) == 0) mx::set_cache_limit(membudget::tier_mlx_cache_bytes());
+    if (membudget::env_bytes("VEYSTRIX_CPP_MLX_MEMORY_BYTES") == 0) {
+      mx::set_memory_limit(membudget::tier_mlx_memory_bytes());
+    }
+    swap_baseline_bytes = membudget::swap_used_bytes();
     Json prof = (!profile_json.empty() && profile_json[0] == '{') ? Json::parse(profile_json) : Json();
     std::string recipe = prof.get_str("recipe", "");
     if (recipe.empty()) {
@@ -393,7 +411,13 @@ struct GenericEngineRuntime::Impl {
     mx::eval(outs);
   }
 
-  // Feed `toks` in dynamically sized chunks based on live RAM headroom and pressure.
+  void spill_session_cold_kv(Session& s, bool force) {
+    for (auto& ls : s.state) {
+      if (ls.kv) ls.kv->spill_cold_if_needed(force);
+    }
+  }
+
+  // Feed `toks` in dynamically sized chunks based on live RAM headroom, pressure, and context length.
   mx::array run_prefill(Session& s, const std::vector<int32_t>& toks) {
     const size_t phys = membudget::physical_ram_bytes();
     const bool tight_16g = phys < (size_t{20} << 30);
@@ -401,29 +425,56 @@ struct GenericEngineRuntime::Impl {
                                     ? membudget::env_bytes("VEYSTRIX_CPP_MLX_CACHE_BYTES")
                                     : membudget::tier_mlx_cache_bytes();
 
-    if (s.chain.empty() && toks.size() >= 512 && model->is_looped() && !model->resident_experts()) {
-      if (tight_16g) {
-        mx::set_cache_limit(0);
+    // Bounded stage-major prefill for streamed looped MoE (Inkling 2 Mini):
+    // Processes each super-chunk through each streamed layer once (eliminating redundant
+    // NVMe reads) while strictly capping live activation RAM to stay flat up to 1M context.
+    if (toks.size() >= 512 && model->is_looped() && !model->resident_experts()) {
+      std::optional<mx::array> last;
+      for (size_t off = 0; off < toks.size();) {
+        if (cancel_flag.load() || s.cancel_requested) throw CancelledError();
+        const int pressure = membudget::memory_pressure_level();
+        const size_t avail = membudget::available_ram_bytes();
+        const int64_t ctx_now = static_cast<int64_t>(s.chain.size() + off);
+        size_t stage_cap = tight_16g ? 4096 : 8192;
+        if (tight_16g) {
+          if (pressure >= 4 || avail < (size_t{1} << 30)) stage_cap = 1024;
+          else if (pressure >= 2 || avail < (size_t{2} << 30) || ctx_now >= 65536) stage_cap = 2048;
+          mx::set_cache_limit(0);
+          mx::clear_cache();
+        } else if (pressure >= 2) {
+          stage_cap = 2048;
+          mx::set_cache_limit(size_t{64} << 20);
+          mx::clear_cache();
+        }
+        const size_t take = std::min(toks.size() - off, stage_cap);
+        std::vector<int32_t> part(toks.begin() + static_cast<std::ptrdiff_t>(off),
+                                  toks.begin() + static_cast<std::ptrdiff_t>(off + take));
+        off += take;
+        ForwardStats fs;
+        VerifyResult vr = model->prefill_stage_major(part, s.state, &fs, [this, &s]() {
+          return cancel_flag.load() || s.cancel_requested;
+        });
+        if (cancel_flag.load() || s.cancel_requested) throw CancelledError();
+        if (model->dspark() && vr.features) {
+          model->dspark()->commit_context(s.dspark_state, *vr.features);
+        }
+        expert_bytes_total += static_cast<unsigned long long>(fs.expert_bytes);
+        last = vr.logits;
+        spill_session_cold_kv(s, pressure >= 4);
         mx::clear_cache();
       }
-      ForwardStats fs;
-      VerifyResult vr = model->prefill_stage_major(toks, s.state, &fs, [this, &s]() {
-        return cancel_flag.load() || s.cancel_requested;
-      });
-      if (model->dspark() && vr.features) {
-        model->dspark()->commit_context(s.dspark_state, *vr.features);
-      }
-      expert_bytes_total += static_cast<unsigned long long>(fs.expert_bytes);
       mx::set_cache_limit(normal_cache);
-      return vr.logits;
+      return *last;
     }
 
     std::optional<mx::array> last;
     for (size_t off = 0; off < toks.size();) {
+      if (cancel_flag.load() || s.cancel_requested) throw CancelledError();
       const int pressure = membudget::memory_pressure_level();
       const size_t avail = membudget::available_ram_bytes();
       const size_t active = mx::get_active_memory();
-      const int chunk = membudget::dynamic_prefill_chunk(prefill_chunk, phys, avail, active, pressure);
+      const int64_t ctx_now = static_cast<int64_t>(s.chain.size() + off);
+      const int chunk = membudget::dynamic_prefill_chunk(prefill_chunk, phys, avail, active, pressure, ctx_now);
       if (tight_16g) {
         mx::set_cache_limit(0);
         mx::clear_cache();
@@ -434,7 +485,8 @@ struct GenericEngineRuntime::Impl {
         mx::set_cache_limit(normal_cache);
       }
       const size_t take = std::min(toks.size() - off, static_cast<size_t>(chunk));
-      std::vector<int32_t> part(toks.begin() + off, toks.begin() + off + take);
+      std::vector<int32_t> part(toks.begin() + static_cast<std::ptrdiff_t>(off),
+                                toks.begin() + static_cast<std::ptrdiff_t>(off + take));
       off += take;
       // On 16 GB Macs, skip double-buffered 547 MiB prefill prefetch so two streamed layers
       // are never resident in Metal scratch simultaneously during prefill.
@@ -461,6 +513,7 @@ struct GenericEngineRuntime::Impl {
       }
       mx::eval(outs);
       last = lg0;
+      spill_session_cold_kv(s, pressure >= 4);
       if (tight_16g || off < toks.size() || part.size() >= 256) mx::clear_cache();
     }
     mx::set_cache_limit(normal_cache);
@@ -506,8 +559,11 @@ struct GenericEngineRuntime::Impl {
       reset_session(s);
     }
     cppprof::profiler().begin_step();
+    auto t_pf_wall = std::chrono::steady_clock::now();
     auto t_prefill = cppprof::profiler().now();
     mx::array lg = run_prefill(s, toks);
+    const double pf_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf_wall).count();
+    if (pf_sec > 1e-6) last_prefill_tps.store(static_cast<double>(toks.size()) / pf_sec);
     if (toks.size() >= 32) {
       char tag[64];
       std::snprintf(tag, sizeof tag, "generic-prefill %zu tok", toks.size());
@@ -539,6 +595,8 @@ struct GenericEngineRuntime::Impl {
       params.top_k = settings.top_k;
       params.min_p = settings.min_p;
       params.presence_penalty = settings.presence_penalty;
+      params.frequency_penalty = settings.frequency_penalty;
+      params.repetition_penalty = settings.repetition_penalty;
       std::vector<int32_t> seen(s.seen.begin(), s.seen.end());
       std::optional<mx::array> key;
       if (s.rng) key = s.rng->next();
@@ -564,7 +622,7 @@ struct GenericEngineRuntime::Impl {
     mx::eval(*next);
     pf.add_sample(cppprof::ms_since(ts));
     const int id = static_cast<int>(next->data<uint32_t>()[0]);
-    if (!settings.greedy && settings.presence_penalty > 0.0f) s.seen.insert(id);
+    if (penalties_active(settings)) record_seen(s.seen, id, settings.repetition_context_size);
     if (digests) {
       auto td = pf.now();
       s.last_digest = digest_logits(*s.logits);
@@ -606,7 +664,7 @@ struct GenericEngineRuntime::Impl {
           const int32_t tok = s.spec_queue.front();
           s.spec_queue.pop_front();
           s.chain.push_back(tok);
-          if (!settings.greedy && settings.presence_penalty > 0.0f) s.seen.insert(tok);
+          if (penalties_active(settings)) record_seen(s.seen, tok, settings.repetition_context_size);
           ++s.emitted;
           steps.fetch_add(1);
           return {static_cast<uint32_t>(tok)};
@@ -617,6 +675,7 @@ struct GenericEngineRuntime::Impl {
           if ((s.emitted & 15) == 0) {
             decode_pressure = membudget::memory_pressure_level();
             if (decode_pressure >= 4) {
+              spill_session_cold_kv(s, true);
               mx::set_cache_limit(size_t{64} << 20);
               mx::clear_cache();
               rowfetch::evict_cached_files();
@@ -690,6 +749,8 @@ struct GenericEngineRuntime::Impl {
             params.top_k = settings.top_k;
             params.min_p = settings.min_p;
             params.presence_penalty = settings.presence_penalty;
+            params.frequency_penalty = settings.frequency_penalty;
+            params.repetition_penalty = settings.repetition_penalty;
             std::vector<int32_t> seen(s.seen.begin(), s.seen.end());
             std::optional<mx::array> key;
             if (s.rng) key = s.rng->next();
@@ -732,9 +793,13 @@ struct GenericEngineRuntime::Impl {
               params.top_k = settings.top_k;
               params.min_p = settings.min_p;
               params.presence_penalty = settings.presence_penalty;
+              params.frequency_penalty = settings.frequency_penalty;
+              params.repetition_penalty = settings.repetition_penalty;
               std::vector<int32_t> seen_live(s.seen.begin(), s.seen.end());
               const int V = vr.logits.shape(-1);
-              if (params.presence_penalty == 0.0f && params.top_k > 0 && params.top_k < V) {
+              if (params.presence_penalty == 0.0f && params.frequency_penalty == 0.0f &&
+                  (params.repetition_penalty == 0.0f || params.repetition_penalty == 1.0f) &&
+                  params.top_k > 0 && params.top_k < V) {
                 // Fast batched path (Inkling default: T=0.6, top_p=0.95, top_k=20, presence_penalty=0):
                 // evaluate all S = n_draft + 1 top_k distributions + uniforms in ONE single GPU sync,
                 // then perform exact rejection + residual bonus sampling on CPU over <= top_k floats.
@@ -825,9 +890,12 @@ struct GenericEngineRuntime::Impl {
                   }
                   if (uv[d_i] < p_tok) {
                     ++accepted;
-                    if (params.presence_penalty > 0.0f &&
-                        std::find(seen_live.begin(), seen_live.end(), target_id) == seen_live.end()) {
+                    if (penalties_active(settings)) {
                       seen_live.push_back(target_id);
+                      if (settings.repetition_context_size > 0 &&
+                          static_cast<int>(seen_live.size()) > settings.repetition_context_size) {
+                        seen_live.erase(seen_live.begin());
+                      }
                     }
                   } else {
                     break;
@@ -870,6 +938,8 @@ struct GenericEngineRuntime::Impl {
               ds->commit_context(s.dspark_state, f_keep);
             }
             auto t_c1 = std::chrono::steady_clock::now();
+            const double round_s = std::chrono::duration<double>(t_c1 - t_d0).count();
+            if (round_s > 1e-6) last_decode_tps.store(static_cast<double>(accepted + 1) / round_s);
             if (ds_timing) {
               auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
               std::fprintf(stderr,
@@ -894,7 +964,7 @@ struct GenericEngineRuntime::Impl {
             const int32_t first_tok = s.spec_queue.front();
             s.spec_queue.pop_front();
             s.chain.push_back(first_tok);
-            if (!settings.greedy && settings.presence_penalty > 0.0f) s.seen.insert(first_tok);
+            if (penalties_active(settings)) record_seen(s.seen, first_tok, settings.repetition_context_size);
             ++s.emitted;
             steps.fetch_add(1);
             return {static_cast<uint32_t>(first_tok)};
@@ -908,6 +978,8 @@ struct GenericEngineRuntime::Impl {
             auto t_v1 = std::chrono::steady_clock::now();
             if (vr.features) ds->commit_context(s.dspark_state, *vr.features);
             auto t_c1 = std::chrono::steady_clock::now();
+            const double round_s = std::chrono::duration<double>(t_c1 - t_d0).count();
+            if (round_s > 1e-6) last_decode_tps.store(1.0 / round_s);
             if (ds_timing) {
               auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
               std::fprintf(stderr,
@@ -925,7 +997,7 @@ struct GenericEngineRuntime::Impl {
             s.token = tok;
             s.logits_ready = false;
             s.chain.push_back(tok);
-            if (!settings.greedy && settings.presence_penalty > 0.0f) s.seen.insert(tok);
+            if (penalties_active(settings)) record_seen(s.seen, tok, settings.repetition_context_size);
             ++s.emitted;
             steps.fetch_add(1);
             return {static_cast<uint32_t>(tok)};
@@ -1259,11 +1331,37 @@ std::string GenericEngineRuntime::driver_stats() const {
   o << ",\"engine\":\"generic\",\"driver_stream\":" << impl_->driver_stream_index;
   if (impl_->model) {
     const auto& m = *impl_->model;
+    int64_t kv_ram = 0, kv_ssd = 0;
+    {
+      std::lock_guard<std::mutex> lk(impl_->mu);
+      for (const auto& [sid, sess] : impl_->sessions) {
+        (void)sid;
+        for (const auto& ls : sess.state) {
+          if (ls.kv) {
+            kv_ram += ls.kv->nbytes();
+            kv_ssd += ls.kv->ssd_bytes();
+          }
+        }
+      }
+    }
+    const size_t swap_now = membudget::swap_used_bytes();
+    const long long swap_delta = static_cast<long long>(swap_now) - static_cast<long long>(impl_->swap_baseline_bytes);
     o << ",\"model_type\":\"" << m.model_type() << "\",\"recipe_digest\":\"" << m.recipe_digest()
       << "\",\"kv\":\"" << impl_->kv_desc << "\",\"resident_bytes\":" << m.resident_bytes()
       << ",\"streamed_bytes\":" << m.streamed_bytes()
       << ",\"expert_bytes_read\":" << impl_->expert_bytes_total
       << ",\"kv_values_per_token\":" << m.kv_values_per_token()
+      << ",\"kv_ram_bytes\":" << kv_ram
+      << ",\"kv_ssd_bytes\":" << kv_ssd
+      << ",\"mlx_active_bytes\":" << mx::get_active_memory()
+      << ",\"mlx_cache_bytes\":" << mx::get_cache_memory()
+      << ",\"mlx_peak_bytes\":" << mx::get_peak_memory()
+      << ",\"available_ram_bytes\":" << membudget::available_ram_bytes()
+      << ",\"swap_used_bytes\":" << swap_now
+      << ",\"swap_delta_bytes\":" << swap_delta
+      << ",\"pressure_level\":" << membudget::memory_pressure_level()
+      << ",\"prefill_tps\":" << impl_->last_prefill_tps.load()
+      << ",\"decode_tps\":" << impl_->last_decode_tps.load()
       << ",\"prefill_chunk\":" << impl_->prefill_chunk << ",\"load_seconds\":" << impl_->load_seconds
       << ",\"spec_rounds\":" << impl_->spec_rounds.load()
       << ",\"spec_drafted\":" << impl_->spec_drafted.load()

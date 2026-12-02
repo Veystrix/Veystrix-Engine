@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "veystrix"
-version = "0.1.2"
+version = "0.1.3"
 description = "Veystrix: local inference engine for Apple Silicon"
 readme = "README.md"
 requires-python = ">=3.12"

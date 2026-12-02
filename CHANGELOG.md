@@ -1,5 +1,10 @@
 # Changelog
 
+## Veystrix 0.1.3
+
+- **Supervisor state-file race fix (`veystrix/tool/supervisor.py`):**
+  - Replaced the fixed `supervisor.tmp` path in `_write_state` with `tempfile.mkstemp` so `veystrix start --background` and the detached `_watch` process never race on `os.chmod` / `os.replace`.
+
 ## Veystrix 0.1.2
 
 - **Anti-repetition sampling defaults & token-level penalties (`veystrix/sampling.py`, `veystrix/server.py`, `cpp/engine/`):**

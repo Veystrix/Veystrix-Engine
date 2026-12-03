@@ -1090,28 +1090,77 @@ class CppEngineBackend(Conversation):
         except (CppEngineError, OSError):
             _CPP_PREFIX_CACHE.pop(key, None)
 
+    @staticmethod
+    def _dir_bytes_fast(directory: Path, max_entries: int = 8192) -> int:
+        """Fast bounded os.scandir size walk (never hangs /health on large CAS dirs)."""
+        total = 0
+        count = 0
+        stack = [directory]
+        while stack and count < max_entries:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        count += 1
+                        if count > max_entries:
+                            break
+                        try:
+                            if entry.is_file(follow_symlinks=False):
+                                total += entry.stat(follow_symlinks=False).st_size
+                            elif entry.is_dir(follow_symlinks=False):
+                                stack.append(Path(entry.path))
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        return total
+
     def prefix_cache_diagnostics(self) -> dict:
         """Report C++ VXKV2 SSD prefix-cache + parked-RAM session status for /health."""
         enabled = bool(self._prefix_cache_enabled() and getattr(self._binding, "has_v2", False))
         ns = self._prefix_namespace()
         root = self.session_dir / "prefix-cache"
-        ssd_entries = 0
-        ssd_bytes = 0
-        for (entry_ns, _), snap_path in list(_CPP_PREFIX_CACHE.items()):
-            if entry_ns != ns:
-                continue
-            ssd_entries += 1
-            parent = Path(snap_path).parent
+        entries_for_ns = [
+            snap_path for (entry_ns, _), snap_path in list(_CPP_PREFIX_CACHE.items())
+            if entry_ns == ns
+        ]
+        ssd_entries = len(entries_for_ns)
+
+        # Cache SSD byte accounting for 30s and never allow concurrent /health probes
+        # to pile up scanning the same prefix-cache / .cas_pages tree.
+        now = time.monotonic()
+        cached_at = getattr(self, "_ssd_diag_at", 0.0)
+        cached_bytes = getattr(self, "_ssd_diag_bytes", 0)
+        scan_lock = getattr(self, "_ssd_diag_lock", None)
+        if scan_lock is None:
+            scan_lock = threading.Lock()
+            self._ssd_diag_lock = scan_lock
+
+        if (now - cached_at) >= 30.0 and scan_lock.acquire(blocking=False):
             try:
-                ssd_bytes += sum(p.stat().st_size for p in parent.rglob("*") if p.is_file())
-            except OSError:
-                pass
-        cas_dir = root / ".cas_pages"
-        if cas_dir.is_dir():
-            try:
-                ssd_bytes += sum(p.stat().st_size for p in cas_dir.rglob("*") if p.is_file())
-            except OSError:
-                pass
+                ssd_bytes = 0
+                seen_dirs: set[Path] = set()
+                for snap_path in entries_for_ns:
+                    sp = Path(snap_path)
+                    parent = sp.parent
+                    if parent == root:
+                        try:
+                            if sp.is_file():
+                                ssd_bytes += sp.stat().st_size
+                        except OSError:
+                            pass
+                    elif parent not in seen_dirs:
+                        seen_dirs.add(parent)
+                        ssd_bytes += self._dir_bytes_fast(parent)
+                cas_dir = root / ".cas_pages"
+                if cas_dir.is_dir() and cas_dir not in seen_dirs:
+                    ssd_bytes += self._dir_bytes_fast(cas_dir)
+                self._ssd_diag_bytes = ssd_bytes
+                self._ssd_diag_at = time.monotonic()
+            finally:
+                scan_lock.release()
+        else:
+            ssd_bytes = cached_bytes
         from veystrix.memory_tiers import current_tier
         default_quota = current_tier().prefix_cache_quota_gb
         try:

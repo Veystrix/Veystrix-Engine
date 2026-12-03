@@ -1,5 +1,10 @@
 # Changelog
 
+## Veystrix 0.1.6
+
+- **Fix `/health` GIL starvation & 300% CPU hang (`veystrix/backends/cpp_engine.py`):**
+  - Replaced repeated per-entry `parent.rglob("*")` walks inside `prefix_cache_diagnostics()` (called on every `GET /health`) with a deduplicated, bounded `os.scandir` walk cached for 30s behind a non-blocking lock. Prevents `/health` probes from piling up and starving the Python GIL as prefix-cache snapshots accumulate.
+
 ## Veystrix 0.1.5
 
 - **Resilient worker readiness & health probe fix (`veystrix/model_process.py`, `veystrix/model_coordinator.py`, `veystrix/server.py`):**

@@ -1,5 +1,12 @@
 # Changelog
 
+## Veystrix 0.1.5
+
+- **Resilient worker readiness & health probe fix (`veystrix/model_process.py`, `veystrix/model_coordinator.py`, `veystrix/server.py`):**
+  - Increased `/health` and `/veystrix/status` probe timeout from `2s` to `8s` and added 3-attempt retry while the worker OS process is still alive.
+  - Raised retryable `ModelBusy` instead of permanent `LifecycleFault` ("loaded model is no longer verified; refusing to route") when a live resident worker is temporarily saturated by heavy prefill/generation.
+  - Suppressed `BrokenPipeError` / `ConnectionResetError` tracebacks on client-aborted JSON responses in `_json()`.
+
 ## Veystrix 0.1.4
 
 - **Inkling tool-call streaming leak fix (`veystrix/text.py`):**

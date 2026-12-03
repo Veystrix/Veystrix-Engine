@@ -164,6 +164,8 @@ class ModelCoordinator:
                     self._set(owner=owner)
                 try:
                     ready = self.driver.ready(current)
+                except ModelBusy:
+                    raise
                 except Exception as exc:
                     if self._leases:
                         raise ModelBusy("resident worker readiness could not be verified during an active request") from exc

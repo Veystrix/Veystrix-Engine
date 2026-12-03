@@ -14,6 +14,7 @@ import uuid
 from argparse import Namespace
 from pathlib import Path
 
+from veystrix.model_coordinator import ModelBusy
 from veystrix.supervisor_policy import server_command
 
 
@@ -74,7 +75,7 @@ class ProcessDriver:
             command = [sys.executable, "-m", "veystrix.cli", *command[1:]]
         return command
 
-    def health(self, timeout=2):
+    def health(self, timeout=8):
         if self.port is None:
             return None
         request = urllib.request.Request(f"http://127.0.0.1:{self.port}/health",
@@ -85,7 +86,7 @@ class ProcessDriver:
         except (OSError, ValueError, urllib.error.URLError):
             return None
 
-    def get_json(self, path, timeout=2):
+    def get_json(self, path, timeout=8):
         """GET another loopback JSON route of the engine (``/veystrix/status``)."""
         if self.port is None:
             return None
@@ -98,12 +99,23 @@ class ProcessDriver:
         except (OSError, ValueError, urllib.error.URLError):
             return None
 
-    def ready(self, model):
+    def ready(self, model, *, retries=3, retry_delay=0.25, raise_on_busy=True):
         if self.process is None or self.process.poll() is not None:
             return False
-        h = self.health()
-        return bool(h and h.get("ready") and h.get("instance_id") == self.instance
-                    and h.get("installed_model_id") == model.id)
+        attempts = max(1, int(retries))
+        for attempt in range(attempts):
+            if self.process is None or self.process.poll() is not None:
+                return False
+            h = self.health()
+            if h is not None:
+                # Identity mismatch or explicit not-ready from a live response should not be retried.
+                return bool(h.get("ready") and h.get("instance_id") == self.instance
+                            and h.get("installed_model_id") == model.id)
+            if attempt + 1 < attempts:
+                time.sleep(retry_delay)
+        if raise_on_busy and self.process is not None and self.process.poll() is None:
+            raise ModelBusy("resident worker is busy; health probe timed out")
+        return False
 
     def load(self, model, cancelled):
         if self.process is not None:
@@ -136,7 +148,7 @@ class ProcessDriver:
                 raise RuntimeError("model loading cancelled")
             if self.process.poll() is not None:
                 raise RuntimeError(f"engine exited during load ({self.process.returncode})")
-            if self.ready(model):
+            if self.ready(model, retries=1, raise_on_busy=False):
                 return
             time.sleep(0.05)
         raise TimeoutError("timed out waiting for selected model to load")

@@ -2204,8 +2204,11 @@ class VeystrixHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         for name, text in (headers or {}).items():
             self.send_header(name, str(text))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     ERROR_TYPES = {400: "invalid_request_error", 404: "invalid_request_error", 405: "invalid_request_error",
                    409: "invalid_request_error", 413: "invalid_request_error", 401: "authentication_error",

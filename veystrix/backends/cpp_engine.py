@@ -844,10 +844,20 @@ class CppEngineBackend(Conversation):
         self._bg_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self._hydrate_prefix_cache()
 
+    # Families with GDN / Mamba recurrent layers whose recurrent state cannot be
+    # rewound in-place by vx_session_truncate; they must restore from a bit-exact
+    # SSD prefix-cache snapshot instead.
+    _NON_TRUNCATABLE_FAMILIES = frozenset({
+        "qwen4", "cybertiel-coder", "flashnext", "nemotron35-lightning",
+    })
+
     # --- Backend protocol -------------------------------------------------
     def truncate(self, target_tokens: int) -> bool:
         """Exact prefix truncation of the live C++ engine session to target_tokens."""
         if not getattr(self._binding, "has_v2", False) or not self._session:
+            return False
+        family = str(getattr(self, "family", "") or "").strip().lower()
+        if family in self._NON_TRUNCATABLE_FAMILIES:
             return False
         try:
             self._binding.truncate(self._session, target_tokens)
@@ -962,20 +972,25 @@ class CppEngineBackend(Conversation):
         if len(tokens) < 128:
             return None
         convert = getattr(self.tokenizer, "convert_tokens_to_ids", None)
+        tok_seg = getattr(self.tokenizer, "tokenize_segment", None)
         unk = getattr(self.tokenizer, "unk_token_id", None)
         markers: list[int] = []
-        if callable(convert):
-            for name in ("<|end_message|>", "<|im_end|>"):
-                tid = convert(name)
-                if tid is not None and tid != unk:
-                    markers.append(int(tid))
+        for name in ("<|end_message|>", "<|im_end|>"):
+            tid = convert(name) if callable(convert) else None
+            if tid is None or tid == unk:
+                if callable(tok_seg):
+                    seg = tok_seg(name, allow_special=True)
+                    if len(seg) == 1:
+                        tid = seg[0]
+            if tid is not None and tid != unk:
+                markers.append(int(tid))
         if not markers:
             return None
         marker_set = set(markers)
         for idx in range(128, len(tokens) - 1):
             if int(tokens[idx]) in marker_set:
                 cut = idx + 1
-                if 512 <= cut < len(tokens):
+                if 128 <= cut < len(tokens):
                     return cut
                 break
         return None

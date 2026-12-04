@@ -1,5 +1,12 @@
 # Changelog
 
+## Veystrix 0.1.8
+
+- **Cross-level prompt caching for Qwen 4 35B & Cyber-Tiel Coder 35B (`veystrix/server.py`, `veystrix/backends/cpp_engine.py`):**
+  - Relocated Qwen 4's leading `Reasoning effort is set to {off|low|high|xhigh}.` sentence out of the system header into a post-system effort turn (matching `effort_slot`'s `late` layout) so all 4 reasoning levels share the exact same system prompt + tools KV/GDN prefix anchor.
+  - Lowered `_system_prefix_boundary()` anchor floor from `512` to `128` tokens and added `tokenize_segment` fallback for `<|im_end|>` so compact system prompts and `Qwen4Tokenizer` always persist system anchors.
+  - Guarded `CppEngineBackend.truncate()` against GDN/Mamba recurrent families (`qwen4`, `cybertiel-coder`, `flashnext`, `nemotron35-lightning`) so switching reasoning levels restores the bit-exact SSD system anchor instead of truncating KV over stale recurrent state.
+
 ## Veystrix 0.1.7
 
 - **Qwen 4 35B & Cyber-Tiel Coder 35B C++ engine support (`cpp/engine/`, `veystrix/`):**

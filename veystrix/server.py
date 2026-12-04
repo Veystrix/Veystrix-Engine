@@ -1506,19 +1506,50 @@ class ModelService:
             pass
         return ids
 
+    def _encode_structural(self, text: str) -> list[int]:
+        tokenizer = _model_tokenizer(self.session.backend)
+        tok_seg = getattr(tokenizer, "tokenize_segment", None)
+        if callable(tok_seg):
+            return [int(t) for t in tok_seg(text, allow_special=True)]
+        return [int(t) for t in self.session.backend.encode(text)]
+
+    def _encode_plain(self, text: str) -> list[int]:
+        tokenizer = _model_tokenizer(self.session.backend)
+        tok_seg = getattr(tokenizer, "tokenize_segment", None)
+        if callable(tok_seg):
+            return [int(t) for t in tok_seg(text, allow_special=False)]
+        return [int(t) for t in self.session.backend.encode(text)]
+
+    def _relocate_qwen4_effort(self, ids: list[int], template_effort: str) -> tuple[list[int], str]:
+        """Move Qwen 4's leading effort sentence out of the system header so all efforts share the system+tools cache."""
+        if effort_slot.placement() != "late" or not template_effort:
+            return ids, ""
+        effort_sentence = f"Reasoning effort is set to {template_effort}."
+        sys_open = self._encode_structural("<|im_start|>system\n")
+        effort_line = self._encode_plain(effort_sentence)
+        prefix = sys_open + effort_line
+        if len(ids) <= len(prefix) or ids[:len(prefix)] != prefix:
+            return ids, ""
+        for sep_text in ("\n\n", "\n"):
+            sep = self._encode_plain(sep_text)
+            end = len(prefix) + len(sep)
+            if sep and len(ids) > end and ids[len(prefix):end] == sep:
+                stripped = sys_open + ids[end:]
+                return stripped, f"<|im_start|>system\n{effort_sentence}<|im_end|>\n"
+        return ids, ""
+
     def _with_effort_turn(self, ids, effort_text: str):
         """Insert the effort turn right after the system message's ``<|im_end|>\\n`` (see veystrix/effort_slot.py)."""
         if not effort_text:
             return ids
 
-        encode = self.session.backend.encode
-        marker = [int(t) for t in encode("<|im_end|>\n")]
+        marker = self._encode_structural("<|im_end|>\n")
         ids = [int(t) for t in ids]
         width = len(marker)
         for index in range(len(ids) - width + 1):
             if ids[index:index + width] == marker:
                 cut = index + width
-                return ids[:cut] + [int(t) for t in encode(effort_text)] + ids[cut:]
+                return ids[:cut] + self._encode_structural(effort_text) + ids[cut:]
         flight_recorder.record("effort_turn_not_inserted", reason="no system end marker in the prompt")
         return ids
 
@@ -1789,7 +1820,8 @@ class ModelService:
             if qwen4_ids is not None:
                 rendered = ""
                 before = self.reused
-                self._adopt(rendered, ids=qwen4_ids, effort_text="")
+                qwen4_ids, qwen4_effort = self._relocate_qwen4_effort(qwen4_ids, template_effort)
+                self._adopt(rendered, ids=qwen4_ids, effort_text=qwen4_effort)
             else:
                 render_messages, slot_texts = self._substitute_slots(
                     normalized, tokenizer

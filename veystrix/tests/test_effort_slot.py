@@ -189,5 +189,134 @@ class RealTokenizerTests(unittest.TestCase):
             self.assertLess(self.common(self.encode(self.render(effort, True)), medium), 10, effort)
 
 
+class Qwen4AndCppPrefixCacheTests(unittest.TestCase):
+    """Cross-level prompt caching for Qwen 4 35B and Cyber-Tiel Coder 35B."""
+
+    class Qwen4Tokenizer:
+        """Minimal stand-in matching Qwen4Tokenizer's tokenize_segment + apply_chat_template contract."""
+
+        SPECIAL = {"<|im_start|>": 248045, "<|im_end|>": 248046, "<think>": 248068, "</think>": 248069}
+
+        def tokenize_segment(self, text, *, allow_special=False):
+            if not allow_special:
+                return [ord(c) for c in text]
+            out = []
+            i = 0
+            while i < len(text):
+                matched = False
+                for tok, tid in self.SPECIAL.items():
+                    if text.startswith(tok, i):
+                        out.append(tid)
+                        i += len(tok)
+                        matched = True
+                        break
+                if not matched:
+                    out.append(ord(text[i]))
+                    i += 1
+            return out
+
+        def encode(self, text, add_special_tokens=False):
+            return self.tokenize_segment(text, allow_special=False)
+
+        def decode(self, token_ids, **_kwargs):
+            rev = {v: k for k, v in self.SPECIAL.items()}
+            return "".join(rev.get(int(t), chr(int(t))) for t in token_ids)
+
+        def apply_chat_template(
+            self,
+            messages,
+            tools=None,
+            add_generation_prompt=True,
+            tokenize=False,
+            enable_thinking=True,
+            reasoning_effort="high",
+        ):
+            sys_content = messages[0]["content"]
+            user_content = messages[1]["content"]
+            tail = "<think>" if enable_thinking else "<think></think>"
+            rendered = (
+                f"<|im_start|>system\nReasoning effort is set to {reasoning_effort}.\n\n"
+                f"{sys_content}<|im_end|>\n"
+                f"<|im_start|>user\n{user_content}<|im_end|>\n"
+                f"<|im_start|>assistant\n{tail}"
+            )
+            if tokenize:
+                return self.tokenize_segment(rendered, allow_special=True)
+            return rendered
+
+    def _run_qwen4(self, payload):
+        session = FakeSession(["ok"])
+        tok = self.Qwen4Tokenizer()
+        session.backend.tokenizer = tok
+        session.backend.family = "qwen4"
+        service = ModelService(session)
+        service._request = threading.local()
+        service._request.reasoning = R.resolve(payload, False, "high", family="qwen4")
+        sys_prompt = "You are a coding agent. " + ("X" * 200)
+        service.complete(
+            [{"role": "system", "content": sys_prompt}, {"role": "user", "content": "hi"}],
+            [],
+            10,
+        )
+        text = "".join(session.backend.pieces)
+        tape = list(session.backend.tape)
+        return tape[:len(tape) - len(tok.encode(text))], tok
+
+    def test_qwen4_shares_entire_system_prompt_across_all_reasoning_levels(self):
+        fed_by_level = {}
+        tok = None
+        for level, payload in (
+            ("off", {"reasoning_effort": "none"}),
+            ("low", {"reasoning_effort": "low"}),
+            ("high", {"reasoning_effort": "high"}),
+            ("xhigh", {"reasoning_effort": "xhigh"}),
+        ):
+            fed_by_level[level], tok = self._run_qwen4(payload)
+        sys_end_marker = tok.tokenize_segment("<|im_end|>\n", allow_special=True)
+        high_ids = fed_by_level["high"]
+        cut = next(
+            i + len(sys_end_marker)
+            for i in range(len(high_ids) - len(sys_end_marker) + 1)
+            if high_ids[i:i + len(sys_end_marker)] == sys_end_marker
+        )
+        # System prompt + <|im_end|>\n is >= 200 tokens and identical across off/low/high/xhigh.
+        self.assertGreater(cut, 200)
+        for level in ("off", "low", "high", "xhigh"):
+            self.assertEqual(fed_by_level[level][:cut], high_ids[:cut], level)
+            decoded = tok.decode(fed_by_level[level])
+            self.assertIn(f"<|im_start|>system\nReasoning effort is set to {level}.<|im_end|>\n", decoded)
+        self.assertTrue(tok.decode(fed_by_level["off"]).endswith("<|im_start|>assistant\n<think></think>"))
+        self.assertTrue(tok.decode(fed_by_level["low"]).endswith("<|im_start|>assistant\n<think>"))
+
+    def test_qwen4_template_placement_preserves_original_header(self):
+        with patch.dict(os.environ, {E.PLACEMENT_ENV: "template"}):
+            fed_high, tok = self._run_qwen4({"reasoning_effort": "high"})
+            fed_low, _ = self._run_qwen4({"reasoning_effort": "low"})
+        self.assertTrue(tok.decode(fed_high).startswith("<|im_start|>system\nReasoning effort is set to high.\n\n"))
+        self.assertTrue(tok.decode(fed_low).startswith("<|im_start|>system\nReasoning effort is set to low.\n\n"))
+
+    def test_cpp_system_prefix_boundary_accepts_128_token_prompts_and_qwen4_tokenizer(self):
+        from veystrix.backends.cpp_engine import CppEngineBackend
+
+        tok = self.Qwen4Tokenizer()
+        backend = CppEngineBackend.__new__(CppEngineBackend)
+        backend.tokenizer = tok
+        # 180-token system message + 20-token user message (between 128 and 512 tokens)
+        ids = tok.tokenize_segment("<|im_start|>system\n" + ("A" * 170) + "<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n", allow_special=True)
+        cut = backend._system_prefix_boundary(ids)
+        self.assertIsNotNone(cut)
+        self.assertEqual(ids[cut - 1], tok.SPECIAL["<|im_end|>"])
+
+    def test_cpp_truncate_refuses_gdn_recurrent_families(self):
+        from veystrix.backends.cpp_engine import CppEngineBackend
+
+        for family in ("qwen4", "cybertiel-coder"):
+            backend = CppEngineBackend.__new__(CppEngineBackend)
+            backend._binding = SimpleNamespace(has_v2=True)
+            backend._session = object()
+            backend.family = family
+            self.assertFalse(backend.truncate(128), family)
+
+
 if __name__ == "__main__":
     unittest.main()

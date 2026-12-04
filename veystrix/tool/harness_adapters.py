@@ -901,7 +901,7 @@ class DirectAdapter(Adapter):
             "stream": True,
             "stream_options": {"include_usage": True},
         }
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "X-Veystrix-Client": "direct"}
         if self.key:
             headers["Authorization"] = f"Bearer {self.key}"
         req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST", headers=headers)

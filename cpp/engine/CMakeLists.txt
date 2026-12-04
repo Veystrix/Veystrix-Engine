@@ -504,7 +504,7 @@ add_library(veystrix_generic STATIC
   src/generic/json_lite.cpp src/generic/gguf_dequant.cpp src/generic/st_index.cpp
   src/generic/kv_store.cpp src/generic/kv_snapshot_store.cpp
   src/generic/expert_stream.cpp src/generic/blocks.cpp src/generic/blocks_qwen4.cpp
-  src/generic/blocks_inkling.cpp src/generic/inkling_dspark.cpp
+  src/generic/blocks_inkling.cpp src/generic/inkling_dspark.cpp src/generic/qwen_mtp.cpp
   src/generic/generic_model.cpp src/generic/generic_engine_runtime.cpp)
 target_include_directories(veystrix_generic PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${MLX_INCLUDE_DIRS})
 # gpu_gate.cpp uses MLX's Metal command encoder (metal-cpp headers ship with MLX).

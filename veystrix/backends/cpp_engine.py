@@ -681,7 +681,39 @@ def _default_tokenizer(model_dir: str | None):
     from veystrix.gguf import ensure_gguf_tokenizer, is_gguf_checkpoint
 
     source = str(ensure_gguf_tokenizer(model_dir)) if is_gguf_checkpoint(model_dir) else model_dir
+    trust_remote = False
+    try:
+        tok_cfg = json.loads((Path(source) / "tokenizer_config.json").read_text(encoding="utf-8"))
+        if isinstance(tok_cfg, dict) and isinstance(tok_cfg.get("auto_map"), dict):
+            trust_remote = True
+    except (OSError, ValueError):
+        pass
     # Same tokenizer construction as FlashNextBackend; parity depends on it.
+    if trust_remote:
+        try:
+            return AutoTokenizer.from_pretrained(source, trust_remote_code=True)
+        except ImportError as exc:
+            if "xgrammar" not in str(exc):
+                raise
+            # Qwen4's tokenization_qwen4.py defines an optional init_xgrammar() helper
+            # that transformers' static check_imports flags even though it is never called.
+            import transformers.dynamic_module_utils as _dmu
+
+            _orig_check = _dmu.check_imports
+
+            def _check_ignoring_xgrammar(filename):
+                try:
+                    return _orig_check(filename)
+                except ImportError as inner:
+                    if "xgrammar" not in str(inner):
+                        raise
+                    return []
+
+            _dmu.check_imports = _check_ignoring_xgrammar
+            try:
+                return AutoTokenizer.from_pretrained(source, trust_remote_code=True)
+            finally:
+                _dmu.check_imports = _orig_check
     return AutoTokenizer.from_pretrained(source)
 
 

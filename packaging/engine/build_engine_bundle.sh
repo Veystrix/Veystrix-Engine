@@ -249,7 +249,8 @@ manifest = {
     # asserted by the release engineer for the exact dylib below (never from
     # mere binary presence). The sha256 records which binary was attested.
     "cpp_parity": ({"flashnext:agent": "pass", "nemotron35-lightning:agent": "pass",
-                    "inkling2-mini:agent": "pass"}
+                    "inkling2-mini:agent": "pass", "cybertiel-coder:agent": "pass",
+                    "qwen4:agent": "pass"}
                    if cpp else {}),
 }
 if cpp:

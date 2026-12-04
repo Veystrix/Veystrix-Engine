@@ -689,6 +689,7 @@ mx::array KVStore::update_and_attend(const mx::array& queries, const mx::array& 
   const bool use_recent = SW > 0 || W != 0;
 
   // ---- write: every token once into each format it will be read in ----
+  const bool defer_middle = policy_.sparse_paged && SW == 0 && recent_.kbits == 16 && recent_.vbits == 16;
   const int64_t P_store = dense_recent_ ? 0 : P;
   const int64_t pre_end = std::clamp<int64_t>(P_store - n0, 0, S);  // rows [0, pre_end) -> prefix
   if (pre_end > 0)
@@ -696,32 +697,20 @@ mx::array KVStore::update_and_attend(const mx::array& queries, const mx::array& 
   if (pre_end < S) {
     mx::array k = pre_end > 0 ? rows(keys, pre_end, S) : keys;
     mx::array v = pre_end > 0 ? rows(values, pre_end, S) : values;
-    if (use_middle) append_seg(middle_, k, v, n0 + pre_end);
+    if (use_middle && !defer_middle) append_seg(middle_, k, v, n0 + pre_end);
     if (use_recent) append_seg(recent_, k, v, n0 + pre_end);
   }
   n_ = n0 + S;
+  if (policy_.sparse_paged && SW == 0) update_page_index(keys, n0);
   if (dense_recent_) split_dense_prefix();
 
   // ---- regions for the read ----
   const int64_t H = SW > 0 ? std::max<int64_t>(0, n_ - SW) : history_end();
+  const int64_t H_read = defer_middle ? (recent_.cap > 0 ? std::min<int64_t>(n_, recent_.start) : P) : H;
   const int64_t pre_n = std::min<int64_t>(n_, P);
-  struct Part { const KVSeg* seg; int64_t from, to; };  // buffer rows
-  std::vector<Part> parts;
-  if (dense_recent_) {
-    parts.push_back({&recent_, 0, n_});
-  } else {
-    if (pre_n > 0) parts.push_back({&prefix_, 0, pre_n});
-    if (use_middle && H > P) parts.push_back({&middle_, 0, H - P});
-    if (use_recent && n_ > std::max(H, P)) {
-      const int64_t from = std::max(H, P);
-      parts.push_back({&recent_, from - recent_.start, n_ - recent_.start});
-    }
-  }
-  if (parts.empty()) throw std::runtime_error("kv: empty attention");
-
-  const int gs = policy_.group_size;
-  const int L = queries.shape(2);
-  const std::string mask = (L > 1 || causal_single) ? "causal" : "";
+  const int B = queries.shape(0), Hq = queries.shape(1), L = queries.shape(2), D = queries.shape(3);
+  const int Hkv = keys.shape(1);
+  const int rep = Hq / Hkv;
 
   auto view = [&](const std::vector<mx::array>& buf, int64_t a, int64_t b) {
     std::vector<mx::array> out;
@@ -729,14 +718,22 @@ mx::array KVStore::update_and_attend(const mx::array& queries, const mx::array& 
     return out;
   };
 
+  // Fast path: single exact BF16 region (dense_recent_, pure bf16, or tiered inside recent window).
+  const bool single_bf16 =
+      (dense_recent_ && recent_.kbits == 16 && recent_.vbits == 16) ||
+      (!dense_recent_ && !(use_middle && H_read > P) && pre_n == 0 && use_recent && recent_.kbits == 16 &&
+       recent_.vbits == 16);
+
+  const int gs = policy_.group_size;
+  const std::string mask = (L > 1 || causal_single) ? "causal" : "";
+
   mx::array result = [&]() -> mx::array {
-    if (parts.size() == 1 && parts[0].seg->kbits == 16 && parts[0].seg->vbits == 16) {
-      // mlx_lm KVCache.update_and_fetch + mx.fast.scaled_dot_product_attention.
-      const auto k = view(parts[0].seg->k, parts[0].from, parts[0].to);
-      const auto v = view(parts[0].seg->v, parts[0].from, parts[0].to);
+    if (single_bf16) {
+      const int64_t from = dense_recent_ ? 0 : (std::max(H_read, P) - recent_.start);
+      const int64_t to = dense_recent_ ? n_ : (n_ - recent_.start);
+      const auto k = view(recent_.k, from, to);
+      const auto v = view(recent_.v, from, to);
       if (!mask_arr) return mx::fast::scaled_dot_product_attention(queries, k[0], v[0], scale, mask);
-      // Array mask (QSA). One call over all rows, as mlx_vlm makes it, unless the unfused score tile would
-      // exceed kScoreTile; then query rows go in blocks (rows are independent) to bound memory.
       const int kLm = static_cast<int>(k[0].shape(2));
       const int qbm = attention_query_block(L, kLm, queries.shape(1));
       if (qbm >= L) return mx::fast::scaled_dot_product_attention(queries, k[0], v[0], scale, "", *mask_arr);
@@ -749,31 +746,159 @@ mx::array KVStore::update_and_attend(const mx::array& queries, const mx::array& 
       }
       return mx::concatenate(outs, 2);
     }
-    // Quantized / multi-region path: mirrors base.quantized_scaled_dot_product_attention.
-    const int B = queries.shape(0), Hq = queries.shape(1), D = queries.shape(3);
-    const int Hkv = parts[0].seg->k[0].shape(1);
-    const int rep = Hq / Hkv;
+
+    struct Part {
+      int kbits = 16;
+      int vbits = 16;
+      std::vector<mx::array> k;
+      std::vector<mx::array> v;
+      int len = 0;
+    };
+    std::vector<Part> parts;
+    std::vector<mx::array> abs_pos_parts;
+
+    auto push_seg = [&](const KVSeg& seg, int64_t from, int64_t to, int64_t abs_start) {
+      if (to <= from) return;
+      Part p;
+      p.kbits = seg.kbits;
+      p.vbits = seg.vbits;
+      p.k = view(seg.k, from, to);
+      p.v = view(seg.v, from, to);
+      if (rep > 1) {
+        for (auto& a : p.k) a = mx::expand_dims(a, -3);
+        for (auto& a : p.v) a = mx::expand_dims(a, -3);
+      }
+      p.len = static_cast<int>(to - from);
+      parts.push_back(std::move(p));
+      abs_pos_parts.push_back(mx::arange(static_cast<int>(abs_start),
+                                         static_cast<int>(abs_start + (to - from)), mx::int32));
+    };
+
+    if (pre_n > 0) push_seg(prefix_, 0, pre_n, 0);
+
+    if (use_middle && H_read > P) {
+      const int64_t pg = policy_.page;
+      const int64_t p_start = P / pg;
+      const int64_t p_end = H_read / pg;
+      const int64_t n_cold = p_end - p_start;
+      const int64_t n_spilled = spill_ ? spill_->spilled_pages : 0;
+      auto push_direct = [&](std::vector<mx::array> ks, std::vector<mx::array> vs,
+                             int len_toks, mx::array abs_pos) {
+        Part p;
+        p.kbits = middle_.kbits;
+        p.vbits = middle_.vbits;
+        p.k = std::move(ks);
+        p.v = std::move(vs);
+        if (rep > 1) {
+          for (auto& a : p.k) a = mx::expand_dims(a, -3);
+          for (auto& a : p.v) a = mx::expand_dims(a, -3);
+        }
+        p.len = len_toks;
+        parts.push_back(std::move(p));
+        abs_pos_parts.push_back(std::move(abs_pos));
+      };
+      if (policy_.sparse_paged && n_cold > policy_.sparse_top_pages &&
+          page_k_min_buf_ && indexed_pages_ >= p_end) {
+        mx::array kmin_all = rows(*page_k_min_buf_, p_start, p_end);
+        mx::array kmax_all = rows(*page_k_max_buf_, p_start, p_end);
+        mx::array q_sum = L == 1 ? queries : mx::mean(queries, 2, /*keepdims=*/true);
+        if (rep > 1) {
+          q_sum = mx::reshape(q_sum, {B, Hkv, rep, 1, D});
+          kmin_all = mx::expand_dims(kmin_all, 2);
+          kmax_all = mx::expand_dims(kmax_all, 2);
+        }
+        mx::array ub = mx::sum(mx::maximum(mx::multiply(q_sum, kmin_all),
+                                           mx::multiply(q_sum, kmax_all)),
+                               -1);
+        std::vector<int> red_axes;
+        for (int ax = 0; ax < ub.ndim() - 1; ++ax) red_axes.push_back(ax);
+        mx::array pscores = mx::max(ub, red_axes);
+        const int topk = policy_.sparse_top_pages;
+        mx::array top_idx = mx::argpartition(pscores, static_cast<int>(n_cold - topk), 0);
+        top_idx = mx::slice(top_idx, {static_cast<int>(n_cold - topk)}, {static_cast<int>(n_cold)});
+        top_idx = mx::sort(top_idx, 0);
+
+        if (n_spilled == 0 && (n_cold * pg == H_read - P) && !middle_.k.empty()) {
+          auto gather_bufs = [&](const std::vector<mx::array>& bufs) {
+            std::vector<mx::array> out;
+            out.reserve(bufs.size());
+            for (const auto& a : bufs) {
+              mx::array sl = rows(a, 0, n_cold * pg);
+              mx::array rs = mx::reshape(sl, {a.shape(0), a.shape(1), static_cast<int>(n_cold),
+                                              static_cast<int>(pg), a.shape(3)});
+              mx::array tk = mx::take(rs, top_idx, 2);
+              out.push_back(mx::reshape(tk, {a.shape(0), a.shape(1), static_cast<int>(topk * pg), a.shape(3)}));
+            }
+            return out;
+          };
+          mx::array page_starts = mx::add(
+              mx::multiply(mx::astype(top_idx, mx::int32), mx::array(static_cast<int>(pg), mx::int32)),
+              mx::array(static_cast<int>(P), mx::int32));
+          mx::array abs_pos = mx::reshape(
+              mx::add(mx::expand_dims(page_starts, 1), mx::arange(static_cast<int>(pg), mx::int32)),
+              {static_cast<int>(topk * pg)});
+          push_direct(gather_bufs(middle_.k), gather_bufs(middle_.v), static_cast<int>(topk * pg), abs_pos);
+        } else {
+          mx::eval(top_idx);
+          const uint32_t* pids = top_idx.data<uint32_t>();
+          std::vector<int64_t> spill_pids, ram_pids;
+          for (int i = 0; i < topk; ++i) {
+            const int64_t cold_p = static_cast<int64_t>(pids[i]);
+            if (cold_p < n_spilled) spill_pids.push_back(cold_p);
+            else ram_pids.push_back(cold_p);
+          }
+          if (!spill_pids.empty()) {
+            auto kv = spill_->fetch_pages(spill_pids);
+            std::vector<int32_t> pos_vec;
+            pos_vec.reserve(spill_pids.size() * static_cast<size_t>(pg));
+            for (int64_t cp : spill_pids) {
+              const int32_t base = static_cast<int32_t>(P + cp * pg);
+              for (int64_t t = 0; t < pg; ++t) pos_vec.push_back(base + static_cast<int32_t>(t));
+            }
+            mx::array abs_pos(pos_vec.data(), mx::Shape{static_cast<int>(pos_vec.size())}, mx::int32);
+            push_direct(std::move(kv.first), std::move(kv.second), static_cast<int>(pos_vec.size()), abs_pos);
+          }
+          for (int64_t cp : ram_pids) {
+            const int64_t abs_lo = P + cp * pg;
+            const int64_t mid_lo = abs_lo - middle_.start;
+            const int64_t mid_hi = std::min<int64_t>(mid_lo + pg, H_read - middle_.start);
+            if (mid_hi > mid_lo) push_seg(middle_, mid_lo, mid_hi, abs_lo);
+          }
+        }
+      } else {
+        if (n_spilled > 0) {
+          const int64_t take_p = std::min(n_spilled, n_cold);
+          if (take_p > 0) {
+            std::vector<int64_t> spill_pids(static_cast<size_t>(take_p));
+            for (int64_t i = 0; i < take_p; ++i) spill_pids[static_cast<size_t>(i)] = i;
+            auto kv = spill_->fetch_pages(spill_pids);
+            mx::array abs_pos = mx::arange(static_cast<int>(P), static_cast<int>(P + take_p * pg), mx::int32);
+            push_direct(std::move(kv.first), std::move(kv.second), static_cast<int>(take_p * pg), abs_pos);
+          }
+        }
+        const int64_t ram_abs_lo = P + n_spilled * pg;
+        if (H_read > ram_abs_lo && !middle_.k.empty()) {
+          push_seg(middle_, ram_abs_lo - middle_.start, H_read - middle_.start, ram_abs_lo);
+        }
+      }
+    }
+
+    if (use_recent && n_ > std::max(H_read, P)) {
+      const int64_t abs_from = std::max<int64_t>(std::max(H_read, P), recent_.start);
+      if (n_ > abs_from) {
+        push_seg(recent_, abs_from - recent_.start, n_ - recent_.start, abs_from);
+      }
+    }
+    if (parts.empty()) throw std::runtime_error("kv: empty attention");
+
+    mx::array k_abs_pos = abs_pos_parts.size() == 1 ? abs_pos_parts[0]
+                                                    : mx::concatenate(abs_pos_parts, 0);
+    int kL = 0;
+    for (const auto& p : parts) kL += p.len;
+
     mx::array q = mx::multiply(queries, weak(scale, queries.dtype()));
     if (rep > 1) q = mx::reshape(q, {B, Hkv, rep, L, D});
-    std::vector<int> lens;
-    std::vector<std::vector<mx::array>> kparts, vparts;
-    for (const Part& p : parts) {
-      auto k = view(p.seg->k, p.from, p.to);
-      auto v = view(p.seg->v, p.from, p.to);
-      if (rep > 1) {
-        for (auto& a : k) a = mx::expand_dims(a, -3);
-        for (auto& a : v) a = mx::expand_dims(a, -3);
-      }
-      lens.push_back(static_cast<int>(p.to - p.from));
-      kparts.push_back(std::move(k));
-      vparts.push_back(std::move(v));
-    }
-    // Scores are materialised here (no fused kernel over packed regions): Hq x L x kL values per layer. A
-    // 2048-token prefill chunk at 128K context would be 16 GiB, so query rows go in blocks whose score tile
-    // stays <= kScoreTile elements. Each row's math is unchanged (rows are independent); port_check's
-    // RefTieredKV uses the same blocks.
-    int kL = 0;
-    for (int n : lens) kL += n;
+
     const int qb = attention_query_block(L, kL, Hq);
     auto attend_rows = [&](int a, int b) -> mx::array {
       mx::array qa = q;
@@ -784,22 +909,22 @@ mx::array KVStore::update_and_attend(const mx::array& queries, const mx::array& 
       }
       std::vector<mx::array> blk;
       for (size_t i = 0; i < parts.size(); ++i) {
-        const auto& k = kparts[i];
-        if (parts[i].seg->kbits == 16)
+        const auto& k = parts[i].k;
+        if (parts[i].kbits == 16)
           blk.push_back(mx::matmul(qa, mx::swapaxes(k[0], -1, -2)));
         else
-          blk.push_back(mx::quantized_matmul(qa, k[0], k[1], k[2], true, gs, parts[i].seg->kbits, "affine"));
+          blk.push_back(mx::quantized_matmul(qa, k[0], k[1], k[2], true, gs, parts[i].kbits, "affine"));
       }
       mx::array sc = blk.size() == 1 ? blk[0] : mx::concatenate(blk, -1);
       if (mask_arr) {
-        // [B, 1, L, kL] -> rows [a, b); with GQA repeat the scores are [B, Hkv, rep, L, kL].
-        mx::array m = mx::slice(*mask_arr, {0, 0, a, 0}, {mask_arr->shape(0), 1, b, kL});
+        const int full_kL = mask_arr->shape(3);
+        mx::array m = mx::slice(*mask_arr, {0, 0, a, 0}, {mask_arr->shape(0), 1, b, full_kL});
+        if (kL != full_kL) m = mx::take(m, k_abs_pos, -1);
         if (rep > 1) m = mx::expand_dims(m, 2);
         sc = mx::where(m, sc, mx::array(mx::finfo(sc.dtype()).min, sc.dtype()));
       } else if (L > 1) {
-        mx::array qi = mx::arange(kL - L + a, kL - L + b);
-        mx::array ki = mx::arange(kL);
-        mx::array m = mx::greater_equal(mx::expand_dims(qi, 1), mx::expand_dims(ki, 0));
+        mx::array qi = mx::arange(static_cast<int>(n0 + a), static_cast<int>(n0 + b), mx::int32);
+        mx::array m = mx::greater_equal(mx::expand_dims(qi, 1), mx::expand_dims(k_abs_pos, 0));
         sc = mx::where(m, sc, mx::array(mx::finfo(sc.dtype()).min, sc.dtype()));
       }
       sc = mx::softmax(sc, -1, /*precise=*/true);
@@ -808,12 +933,12 @@ mx::array KVStore::update_and_attend(const mx::array& queries, const mx::array& 
       for (size_t i = 0; i < parts.size(); ++i) {
         mx::array pi = parts.size() == 1 ? sc : mx::slice(sc, [&] {
           mx::Shape s(sc.ndim(), 0); s.back() = at; return s; }(), [&] {
-          mx::Shape s(sc.shape()); s.back() = at + lens[i]; return s; }());
-        at += lens[i];
-        const auto& v = vparts[i];
-        mx::array o = parts[i].seg->vbits == 16
+          mx::Shape s(sc.shape()); s.back() = at + parts[i].len; return s; }());
+        at += parts[i].len;
+        const auto& v = parts[i].v;
+        mx::array o = parts[i].vbits == 16
                           ? mx::matmul(pi, v[0])
-                          : mx::quantized_matmul(pi, v[0], v[1], v[2], false, gs, parts[i].seg->vbits,
+                          : mx::quantized_matmul(pi, v[0], v[1], v[2], false, gs, parts[i].vbits,
                                                  "affine");
         out = out ? mx::add(*out, o) : o;
       }
@@ -833,7 +958,7 @@ mx::array KVStore::update_and_attend(const mx::array& queries, const mx::array& 
     return o;
   }();
 
-  if (use_recent && (use_middle || SW > 0)) compact_recent(std::max(H, P));
+  if (!dense_recent_ && use_recent && (use_middle || SW > 0)) compact_recent(std::max(H, P));
   return result;
 }
 

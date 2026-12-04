@@ -826,15 +826,15 @@ ExpertSet ExpertLayer::alloc_stacks(int capacity) const {
 }
 
 void ExpertLayer::add_rows(const ExpertSet& set, const std::vector<int>& experts, int first_row, int group_base,
-                           std::vector<rowfetch::Row>& rows) const {
-  const bool use_map = rowfetch::mmap_enabled();
+                           std::vector<rowfetch::Row>& rows, bool nocache) const {
+  const bool use_map = !nocache && rowfetch::mmap_enabled();
   size_t t = 0;
   auto one = [&](const ExpertTensorLoc& l) {
     uint8_t* base = set.bases.at(t++);
     const uint8_t* map = use_map ? rowfetch::shard_map(l.fd) : nullptr;
     for (size_t i = 0; i < experts.size(); ++i) {
       rowfetch::Row r;
-      r.fd = l.fd;
+      r.fd = nocache ? l.nocache_fd : l.fd;
       r.map = map;
       r.offset = l.base + static_cast<int64_t>(experts[i]) * l.row_bytes;
       r.length = l.row_bytes;

@@ -33,6 +33,7 @@
 #include "generic/generic_model.hpp"
 #include "generic/gguf_dequant.hpp"
 #include "generic/inkling_dspark.hpp"
+#include "generic/qwen_mtp.hpp"
 #include "generic/json_lite.hpp"
 #include "generic/kv_snapshot_store.hpp"
 #include "row_fetch.hpp"
@@ -92,6 +93,7 @@ struct Session {
   int id = 0;
   SessionState state;
   DSparkState dspark_state;
+  QwenMtpState qwen_mtp_state;
   std::deque<int32_t> spec_queue;   // verified speculative tokens waiting to be returned
   int dspark_miss_streak = 0;       // consecutive s1 skips for adaptive cooldown
   int dspark_skip_left = 0;         // remaining S=1 steps before next DSpark probe
@@ -169,6 +171,7 @@ struct GenericEngineRuntime::Impl {
   std::string speed_desc;  // active per-model speed knobs ("name=value,...") and where each came from
   int prefill_chunk = 2048;
   int dspark_draft = 3;
+  int qwen_mtp_draft = 2;
   bool digests = true;
   double load_seconds = 0;
   unsigned long long expert_bytes_total = 0;
@@ -363,6 +366,8 @@ struct GenericEngineRuntime::Impl {
     digests = prof.find("digests") ? prof.get_bool("digests", true) : !cppprof::profiler().no_digest;
     model = std::make_unique<GenericModel>(dir, recipe_json.dump(), opt);
     if (!explicit_draft && model->resident_experts()) dspark_draft = 7;
+    qwen_mtp_draft = std::clamp(
+        static_cast<int>(prof.get_i64("mtp_draft", env_int("VEYSTRIX_QWEN_MTP_DRAFT", 3))), 1, 6);
     model_dir = dir;
     kv_desc = opt.kv.describe();
     fingerprint = dir + "|recipe=" + model->recipe_digest() + "|kv=" + kv_desc +
@@ -376,6 +381,11 @@ struct GenericEngineRuntime::Impl {
       std::snprintf(dbuf, sizeof dbuf, " dspark=on(draft=%d,%.2fGiB)", dspark_draft,
                     model->dspark()->weight_bytes() / 1073741824.0);
       ds_info = dbuf;
+    } else if (model->qwen_mtp()) {
+      char dbuf[64];
+      std::snprintf(dbuf, sizeof dbuf, " mtp=on(draft=%d,%.2fGiB)", qwen_mtp_draft,
+                    model->qwen_mtp()->weight_bytes() / 1073741824.0);
+      ds_info = dbuf;
     }
     std::fprintf(stderr,
                  "[generic] %s ready: layers=%d resident=%.2f GiB streamed=%.2f GiB kv=%s chunk=%d "
@@ -388,6 +398,7 @@ struct GenericEngineRuntime::Impl {
   void reset_session(Session& s) {
     model->reset(s.state);
     if (model->dspark()) model->dspark()->reset(s.dspark_state);
+    if (model->qwen_mtp()) model->qwen_mtp()->reset(s.qwen_mtp_state);
     s.spec_queue.clear();
     s.dspark_miss_streak = 0;
     s.dspark_skip_left = 0;
@@ -488,9 +499,9 @@ struct GenericEngineRuntime::Impl {
       std::vector<int32_t> part(toks.begin() + static_cast<std::ptrdiff_t>(off),
                                 toks.begin() + static_cast<std::ptrdiff_t>(off + take));
       off += take;
-      // On 16 GB Macs, skip double-buffered 547 MiB prefill prefetch so two streamed layers
-      // are never resident in Metal scratch simultaneously during prefill.
-      const bool allow_prefetch = (part.size() >= 32) && !tight_16g;
+      // On 16 GB Macs, skip double-buffered prefill prefetch for looped Inkling (547 MiB/layer),
+      // while allowing explicit VEYSTRIX_GENERIC_PREFILL_PIPE=1 on non-looped MoE models.
+      const bool allow_prefetch = (part.size() >= 32) && (!tight_16g || !model->is_looped());
       ForwardStats fs;
       mx::array lg0 = mx::array(0.0f);
       if (model->dspark()) {
@@ -499,6 +510,22 @@ struct GenericEngineRuntime::Impl {
                                                        /*prefetch_next_layer=*/allow_prefetch);
         lg0 = vr.logits;
         if (vr.features) model->dspark()->commit_context(s.dspark_state, *vr.features);
+      } else if (model->qwen_mtp()) {
+        VerifyResult vr = model->forward_qwen_with_hidden(part, s.state, /*all_logits=*/false,
+                                                          /*save_verify_history=*/false, &fs,
+                                                          /*prefetch_next_layer=*/allow_prefetch);
+        lg0 = vr.logits;
+        if (vr.features) {
+          if (part.size() >= 2) {
+            // Commit shifted (hidden[i], part[i+1]) pairs into persistent MTP KV so MTP attends to prompt context.
+            auto embed_fn = [this](const mx::array& ids) { return model->embed_normalized(ids); };
+            const int S_p = static_cast<int>(part.size());
+            std::vector<int32_t> shifted_toks(part.begin() + 1, part.end());
+            mx::array shifted_h = mx::slice(*vr.features, {0, 0, 0}, {1, S_p - 1, vr.features->shape(2)});
+            model->qwen_mtp()->commit_steps(s.qwen_mtp_state, shifted_h, shifted_toks, embed_fn);
+          }
+          model->qwen_mtp()->set_last_hidden(s.qwen_mtp_state, *vr.features);
+        }
       } else {
         std::vector<mx::array> lg = model->forward({part}, {&s.state}, &fs, /*prefetch_next_layer=*/allow_prefetch);
         lg0 = lg[0];
@@ -529,6 +556,12 @@ struct GenericEngineRuntime::Impl {
       if (vr.features) model->dspark()->commit_context(s.dspark_state, *vr.features);
       mx::eval(vr.logits);
       s.logits = vr.logits;
+    } else if (model->qwen_mtp()) {
+      VerifyResult vr = model->forward_qwen_with_hidden({s.token}, s.state, /*all_logits=*/false,
+                                                        /*save_verify_history=*/false);
+      if (vr.features) model->qwen_mtp()->set_last_hidden(s.qwen_mtp_state, *vr.features);
+      mx::eval(vr.logits);
+      s.logits = vr.logits;
     } else {
       std::vector<mx::array> lg = model->forward({{s.token}}, {&s.state});
       mx::eval(lg[0]);
@@ -553,6 +586,9 @@ struct GenericEngineRuntime::Impl {
         }
         if (model->dspark()) {
           model->dspark()->truncate(s.dspark_state, static_cast<int64_t>(s.chain.size()));
+        }
+        if (model->qwen_mtp()) {
+          model->qwen_mtp()->truncate(s.qwen_mtp_state, static_cast<int64_t>(s.chain.size()));
         }
       }
     } else {
@@ -993,6 +1029,261 @@ struct GenericEngineRuntime::Impl {
                 s.dspark_skip_left = std::min(s.dspark_miss_streak - 1, ds_max_backoff);
               }
             }
+            spec_rounds.fetch_add(1);
+            s.token = tok;
+            s.logits_ready = false;
+            s.chain.push_back(tok);
+            if (penalties_active(settings)) record_seen(s.seen, tok, settings.repetition_context_size);
+            ++s.emitted;
+            steps.fetch_add(1);
+            return {static_cast<uint32_t>(tok)};
+          }
+        }
+      }
+    }
+    if (ss.size() == 1 && model->qwen_mtp() != nullptr) {
+      Session& s = *ss[0];
+      SamplerSettings settings = parse_sampler_json(samplers[0]);
+      if (settings.force_token < 0 && !settings.probe) {
+        if (!s.spec_queue.empty()) {
+          const int32_t tok = s.spec_queue.front();
+          s.spec_queue.pop_front();
+          s.chain.push_back(tok);
+          if (penalties_active(settings)) record_seen(s.seen, tok, settings.repetition_context_size);
+          ++s.emitted;
+          steps.fetch_add(1);
+          return {static_cast<uint32_t>(tok)};
+        }
+        if (!s.logits_ready) {
+          const QwenMtpDrafter* mtp = model->qwen_mtp();
+          const int K = std::min(qwen_mtp_draft, mtp->max_draft_tokens());
+          static const bool mtp_timing = [] {
+            const char* e = std::getenv("VEYSTRIX_QWEN_MTP_TIMING");
+            return e && std::strcmp(e, "1") == 0;
+          }();
+          static const float mtp_tau = [] {
+            const char* e = std::getenv("VEYSTRIX_QWEN_MTP_TAU");
+            return (e && *e) ? static_cast<float>(std::atof(e)) : 0.45f;
+          }();
+          auto t_d0 = std::chrono::steady_clock::now();
+          auto embed_fn = [this](const mx::array& ids) { return model->embed_normalized(ids); };
+          auto head_fn = [this](const mx::array& x) { return model->lm_head_raw(x); };
+          std::vector<int32_t> drafts = mtp->draft(s.qwen_mtp_state, s.token, K, embed_fn, head_fn, mtp_tau);
+          // Zero-cost 4-gram suffix lookup fallback when MTP is uncertain.
+          if (drafts.empty() && s.chain.size() >= 8) {
+            const size_t cn = s.chain.size();
+            const size_t min_pos = (cn > 4096) ? (cn - 4096) : 0;
+            const int32_t n0 = s.chain[cn - 4], n1 = s.chain[cn - 3], n2 = s.chain[cn - 2], n3 = s.chain[cn - 1];
+            for (size_t pos = cn - 5; pos >= min_pos; --pos) {
+              if (s.chain[pos] == n0 && s.chain[pos + 1] == n1 && s.chain[pos + 2] == n2 && s.chain[pos + 3] == n3) {
+                const int take = std::min(std::min(K, 4), static_cast<int>(cn - 4 - pos));
+                if (take >= 2) {
+                  drafts.assign(s.chain.begin() + static_cast<std::ptrdiff_t>(pos + 4),
+                                s.chain.begin() + static_cast<std::ptrdiff_t>(pos + 4 + take));
+                }
+                break;
+              }
+              if (pos == min_pos) break;
+            }
+          }
+          auto t_d1 = std::chrono::steady_clock::now();
+          const int n_draft = static_cast<int>(drafts.size());
+
+          auto sample_row = [&](const mx::array& row_1v) -> int32_t {
+            if (settings.greedy) {
+              mx::array g = sample_greedy(row_1v);
+              mx::eval(g);
+              return static_cast<int32_t>(g.data<uint32_t>()[0]);
+            }
+            SamplingParams params;
+            params.temperature = settings.temperature;
+            params.top_p = settings.top_p;
+            params.top_k = settings.top_k;
+            params.min_p = settings.min_p;
+            params.presence_penalty = settings.presence_penalty;
+            params.frequency_penalty = settings.frequency_penalty;
+            params.repetition_penalty = settings.repetition_penalty;
+            std::vector<int32_t> seen(s.seen.begin(), s.seen.end());
+            std::optional<mx::array> key;
+            if (s.rng) key = s.rng->next();
+            mx::array sampled = sample_non_greedy(row_1v, params, seen, key);
+            mx::eval(sampled);
+            return static_cast<int32_t>(sampled.data<uint32_t>()[0]);
+          };
+
+          if (n_draft > 0) {
+            std::vector<int32_t> verify_toks;
+            verify_toks.reserve(static_cast<size_t>(n_draft + 1));
+            verify_toks.push_back(s.token);
+            for (int32_t dt : drafts) verify_toks.push_back(dt);
+            const int S = static_cast<int>(verify_toks.size());
+            const int64_t old_n = s.state.empty() ? 0 : s.state[0].tokens;
+            ForwardStats fs;
+            VerifyResult vr = model->forward_qwen_with_hidden(verify_toks, s.state, /*all_logits=*/true,
+                                                              /*save_verify_history=*/true, &fs);
+            expert_bytes_total += static_cast<unsigned long long>(fs.expert_bytes);
+            mx::eval(vr.logits);
+            int accepted = 0;
+            int32_t bonus = 0;
+            if (settings.greedy) {
+              mx::array argm = mx::argmax(vr.logits, -1);
+              mx::eval(argm);
+              const uint32_t* pred = argm.data<uint32_t>();
+              while (accepted < n_draft && static_cast<int32_t>(pred[accepted]) == drafts[static_cast<size_t>(accepted)]) {
+                ++accepted;
+              }
+              bonus = static_cast<int32_t>(pred[accepted]);
+            } else {
+              // Exact lossless rejection sampling against the target distribution.
+              SamplingParams params;
+              params.temperature = settings.temperature;
+              params.top_p = settings.top_p;
+              params.top_k = settings.top_k;
+              params.min_p = settings.min_p;
+              params.presence_penalty = settings.presence_penalty;
+              params.frequency_penalty = settings.frequency_penalty;
+              params.repetition_penalty = settings.repetition_penalty;
+              std::vector<int32_t> seen_live(s.seen.begin(), s.seen.end());
+              const int V = vr.logits.shape(-1);
+              if (params.presence_penalty == 0.0f && params.frequency_penalty == 0.0f &&
+                  (params.repetition_penalty == 0.0f || params.repetition_penalty == 1.0f) &&
+                  params.top_k > 0 && params.top_k < V) {
+                std::vector<Distribution> dists;
+                std::vector<mx::array> probs_vec;
+                std::vector<mx::array> to_eval;
+                dists.reserve(static_cast<size_t>(S));
+                probs_vec.reserve(static_cast<size_t>(S));
+                to_eval.reserve(static_cast<size_t>(2 * S + 1));
+                for (int r_i = 0; r_i < S; ++r_i) {
+                  mx::array row = mx::slice(vr.logits, {r_i, 0}, {r_i + 1, V});
+                  dists.push_back(sampling_distribution(row, params, seen_live));
+                  probs_vec.push_back(mx::softmax(dists.back().masked, -1, /*precise=*/true));
+                  to_eval.push_back(dists.back().ids);
+                  to_eval.push_back(probs_vec.back());
+                }
+                mx::array u = s.rng ? mx::random::uniform({S}, mx::float32, s.rng->next())
+                                    : mx::random::uniform({S}, mx::float32);
+                to_eval.push_back(u);
+                mx::eval(to_eval);
+                const float* uv = u.data<float>();
+                for (int d_i = 0; d_i < n_draft; ++d_i) {
+                  const int32_t target_id = drafts[static_cast<size_t>(d_i)];
+                  const auto& ids = dists[static_cast<size_t>(d_i)].ids;
+                  const int32_t* ids_ptr = ids.data<int32_t>();
+                  const float* pr_ptr = probs_vec[static_cast<size_t>(d_i)].data<float>();
+                  float p_tok = 0.0f;
+                  for (size_t k = 0; k < ids.size(); ++k) {
+                    if (ids_ptr[k] == target_id) {
+                      p_tok = pr_ptr[k];
+                      break;
+                    }
+                  }
+                  if (uv[d_i] < p_tok) {
+                    ++accepted;
+                  } else {
+                    break;
+                  }
+                }
+                const int32_t reject_id = (accepted < n_draft) ? drafts[static_cast<size_t>(accepted)] : -1;
+                const auto& b_ids = dists[static_cast<size_t>(accepted)].ids;
+                const int32_t* b_ids_ptr = b_ids.data<int32_t>();
+                const float* b_pr_ptr = probs_vec[static_cast<size_t>(accepted)].data<float>();
+                const size_t bn = b_ids.size();
+                double total_p = 0.0;
+                for (size_t k = 0; k < bn; ++k) {
+                  if (b_ids_ptr[k] != reject_id && b_pr_ptr[k] > 0.0f) total_p += static_cast<double>(b_pr_ptr[k]);
+                }
+                if (total_p > 0.0) {
+                  const double draw = static_cast<double>(uv[n_draft]) * total_p;
+                  double acc_p = 0.0;
+                  bonus = b_ids_ptr[0];
+                  for (size_t k = 0; k < bn; ++k) {
+                    if (b_ids_ptr[k] == reject_id || b_pr_ptr[k] <= 0.0f) continue;
+                    acc_p += static_cast<double>(b_pr_ptr[k]);
+                    bonus = b_ids_ptr[k];
+                    if (draw < acc_p) break;
+                  }
+                } else {
+                  mx::array row = mx::slice(vr.logits, {accepted, 0}, {accepted + 1, V});
+                  bonus = sample_row(row);
+                }
+              } else {
+                bool rejected = false;
+                for (int i = 0; i < n_draft; ++i) {
+                  mx::array row = mx::slice(vr.logits, {i, 0}, {i + 1, V});
+                  const int32_t cand = sample_row(row);
+                  if (cand == drafts[static_cast<size_t>(i)]) {
+                    ++accepted;
+                  } else {
+                    bonus = cand;
+                    rejected = true;
+                    break;
+                  }
+                }
+                if (!rejected) {
+                  mx::array row = mx::slice(vr.logits, {n_draft, 0}, {n_draft + 1, V});
+                  bonus = sample_row(row);
+                }
+              }
+            }
+            auto t_v1 = std::chrono::steady_clock::now();
+            const int keep = accepted + 1;
+            if (!model->trim_verify_state(s.state, old_n, keep, S)) {
+              throw std::runtime_error("generic runtime: qwen mtp verify rollback failed");
+            }
+            if (vr.features) {
+              // Commit accepted (hidden_before, tok) pairs into persistent MTP KV.
+              // Pair 0 is (prev_last_hidden, verify_toks[0]); pairs 1..keep-1 are (vr.features[0..keep-2], verify_toks[1..keep-1]).
+              if (s.qwen_mtp_state.last_hidden) {
+                mx::array h_commit = *s.qwen_mtp_state.last_hidden;
+                if (keep > 1) {
+                  mx::array h_rest = mx::slice(*vr.features, {0, 0, 0}, {1, keep - 1, vr.features->shape(2)});
+                  h_commit = mx::concatenate({h_commit, h_rest}, 1);
+                }
+                std::vector<int32_t> t_commit(verify_toks.begin(), verify_toks.begin() + keep);
+                mtp->commit_steps(s.qwen_mtp_state, h_commit, t_commit, embed_fn);
+              }
+              mx::array h_keep = mx::slice(*vr.features, {0, keep - 1, 0}, {1, keep, vr.features->shape(2)});
+              mtp->set_last_hidden(s.qwen_mtp_state, h_keep);
+            }
+            auto t_c1 = std::chrono::steady_clock::now();
+            const double round_s = std::chrono::duration<double>(t_c1 - t_d0).count();
+            if (round_s > 1e-6) last_decode_tps.store(static_cast<double>(accepted + 1) / round_s);
+            if (mtp_timing) {
+              auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+              std::fprintf(stderr,
+                           "[MTP_ROUND] draft=%.1fms verify=%.1fms (exp=%.0fMB) commit=%.1fms acc=%d/%d\n",
+                           ms(t_d0, t_d1), ms(t_d1, t_v1), fs.expert_bytes / 1048576.0, ms(t_v1, t_c1),
+                           accepted, n_draft);
+            }
+            spec_rounds.fetch_add(1);
+            spec_drafted.fetch_add(static_cast<unsigned long long>(n_draft));
+            spec_accepted.fetch_add(static_cast<unsigned long long>(accepted));
+            for (int i = 0; i < accepted; ++i) s.spec_queue.push_back(drafts[static_cast<size_t>(i)]);
+            s.spec_queue.push_back(bonus);
+            s.token = bonus;
+            s.logits_ready = false;
+            const int32_t first_tok = s.spec_queue.front();
+            s.spec_queue.pop_front();
+            s.chain.push_back(first_tok);
+            if (penalties_active(settings)) record_seen(s.seen, first_tok, settings.repetition_context_size);
+            ++s.emitted;
+            steps.fetch_add(1);
+            return {static_cast<uint32_t>(first_tok)};
+          } else {
+            ForwardStats fs;
+            VerifyResult vr = model->forward_qwen_with_hidden({s.token}, s.state, /*all_logits=*/false,
+                                                              /*save_verify_history=*/false, &fs);
+            expert_bytes_total += static_cast<unsigned long long>(fs.expert_bytes);
+            const int32_t tok = sample_row(vr.logits);
+            if (vr.features) {
+              if (s.qwen_mtp_state.last_hidden) {
+                mtp->commit_steps(s.qwen_mtp_state, *s.qwen_mtp_state.last_hidden, {s.token}, embed_fn);
+              }
+              mtp->set_last_hidden(s.qwen_mtp_state, *vr.features);
+            }
+            const double round_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_d0).count();
+            if (round_s > 1e-6) last_decode_tps.store(1.0 / round_s);
             spec_rounds.fetch_add(1);
             s.token = tok;
             s.logits_ready = false;

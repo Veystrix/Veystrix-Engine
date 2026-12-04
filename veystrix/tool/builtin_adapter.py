@@ -101,7 +101,7 @@ class BuiltinAdapter(DirectAdapter):
         url = f"http://{LOOPBACK}:{self.port}/v1/chat/completions"
         payload = {"model": self._resolve_model(), "messages": messages, "stream": True,
                    "stream_options": {"include_usage": True}, "tools": TOOL_SCHEMAS}
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "X-Veystrix-Client": "direct"}
         if self.key:
             headers["Authorization"] = f"Bearer {self.key}"
         req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",

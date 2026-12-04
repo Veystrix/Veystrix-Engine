@@ -36,6 +36,7 @@ class DistributionTests(unittest.TestCase):
                 "requests==2.34.2",
                 "huggingface-hub==1.29.0",
                 "tomlkit==0.15.2",
+                "tiktoken==0.14.0",
             },
         )
 

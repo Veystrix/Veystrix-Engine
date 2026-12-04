@@ -28,7 +28,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from veystrix import commands, preferences
+from veystrix import commands, model_identity, preferences
 from veystrix.api_keys import (
     DEFAULT_PATH as DEFAULT_API_KEYS_PATH,
     KeyStore,
@@ -512,16 +512,19 @@ def install_cpp_selector(target=None) -> None:
 
 
 def build_backend(name: str, args, prefs: dict):
-    if name == INKLING2_MINI:
+    from veystrix import model_identity
+
+    if name in model_identity.IDENTITIES:
         raise SystemExit(
             f"veystrix: {name} runs on the C++ engine only (generic recipe runtime); "
             "start it with --engine cpp (veystrix engine cpp).")
+    valid = ", ".join(repr(m) for m in model_identity.MODEL_CHOICES)
     raise SystemExit(
-        f"unknown model {name!r}. Use '{INKLING2_MINI}'.")
+        f"unknown model {name!r}. Use one of: {valid}.")
 
 
 INKLING2_MINI = "inkling2-mini"
-GUARDED_MODELS = (INKLING2_MINI,)
+GUARDED_MODELS = tuple(model_identity.MODEL_CHOICES)
 
 
 def _apply_backend_limits(backend) -> None:
@@ -538,7 +541,9 @@ def _apply_backend_limits(backend) -> None:
     # 1M on 96-128 GB). Generic sparse-paged Inkling 2 Mini uses bounded chunked
     # prefill + proactive SSD KV spilling, so it safely admits up to `context` (1M).
     kv_mode = getattr(getattr(backend, "kv_plan", None), "mode", "") or ""
-    if getattr(backend, "family", "") == "inkling2-mini" and kv_mode.startswith("sparse-paged"):
+    family = getattr(backend, "family", "") or ""
+    is_generic = model_identity.for_family(family).cpp_runtime == "generic"
+    if is_generic and kv_mode.startswith("sparse-paged"):
         tier_prefill = context
     else:
         tier_prefill = current_tier().prefill_limit
@@ -592,7 +597,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--model", default=None,
-        choices=(INKLING2_MINI,),
+        choices=model_identity.MODEL_CHOICES,
     )
     parser.add_argument("--profile", default=None, choices=("plain", "agent"))
     parser.add_argument("--model-path", "--checkpoint", dest="model_path", default=None)
@@ -737,15 +742,21 @@ def main() -> int:
             f"--repetition-penalty; using repetition_penalty={prefs.get('repetition_penalty', 1.12)}",
             file=sys.stderr,
         )
-    if prefs["model"] == INKLING2_MINI:
-        from veystrix.checkpoints import resolve_inkling2_mini
+    if prefs["model"] in model_identity.IDENTITIES:
+        from veystrix.checkpoints import resolve_for_family, resolve_inkling2_mini
 
-        choice = args.model_path or os.environ.get("VEYSTRIX_INKLING2_MODEL") or prefs.get("inkling2_mini_checkpoint") or None
+        model_key = prefs["model"]
+        pref_key = model_key.replace("-", "_") + "_checkpoint"
+        env_key = "VEYSTRIX_INKLING2_MODEL" if model_key == INKLING2_MINI else f"VEYSTRIX_{model_key.upper().replace('-', '_')}_MODEL"
+        choice = args.model_path or os.environ.get(env_key) or prefs.get(pref_key) or None
         try:
-            args.model_path = str(resolve_inkling2_mini(choice))
+            if model_key == INKLING2_MINI:
+                args.model_path = str(resolve_inkling2_mini(choice))
+            else:
+                args.model_path = str(resolve_for_family(model_key, choice))
         except ValueError as exc:
             parser.error(str(exc))
-        prefs["inkling2_mini_checkpoint"] = args.model_path
+        prefs[pref_key] = args.model_path
     if benchmarking and prefs["profile"] != "plain":
         parser.error("benchmark mode requires --profile plain")
     if args.benchmark_chat_parity:

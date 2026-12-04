@@ -28,8 +28,9 @@ Start the Veystrix engine, then use `/model` to select a model under
 
 | Model | Pi thinking levels |
 | --- | --- |
-| Qwen3.8 Flash-Next | Off, low, medium, high, xhigh |
-| Nemotron 3.5 Lightning | Off, medium (the checkpoint's native thinking mode) |
+| Qwen 4 35B | Off, low, high, xhigh |
+| Cyber-Tiel Coder 35B | Off, low, medium, high, xhigh |
+| Inkling 2 Mini | Off, low, medium, high, xhigh |
 
 Pi sends its session ID to Veystrix so follow-up turns can reuse live
 state and a model switch within the same session keeps router ownership.

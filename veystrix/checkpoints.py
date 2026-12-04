@@ -10,8 +10,10 @@ from veystrix import model_identity
 
 
 _TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json")
+_ALT_TOKENIZER_FILES = ("tokenizer.json", "tiktoken.model", "vocab.json", "tokenizer.model", "spiece.model")
 TOKENIZER_IDENTITY_FILES = (*_TOKENIZER_FILES, "special_tokens_map.json", "added_tokens.json",
-                            "chat_template.jinja", "vocab.json", "merges.txt", "tokenizer.model", "spiece.model")
+                            "chat_template.jinja", "vocab.json", "merges.txt", "tokenizer.model",
+                            "spiece.model", "tiktoken.model", "tokenization_qwen4.py", "encoding_qwen4.py")
 
 
 def tokenizer_fingerprint(path: Path) -> str | None:
@@ -142,7 +144,11 @@ def generic_problems(path: Path, identity: model_identity.ModelIdentity) -> list
     if identity.model_types and not (identity.model_types & _declared_types(config)):
         expected = "|".join(sorted(identity.model_types))
         return [f"model_type does not match {expected} ({sorted(_declared_types(config))})"]
-    missing = [name for name in _TOKENIZER_FILES if not (path / name).is_file()]
+    missing = []
+    if not (path / "tokenizer_config.json").is_file():
+        missing.append("tokenizer_config.json")
+    if not any((path / name).is_file() for name in _ALT_TOKENIZER_FILES):
+        missing.append("tokenizer.json")
     if (path / "model.safetensors.index.json").is_file():
         missing.extend(_missing_shards(path))
     elif not list(path.glob("*.safetensors")):

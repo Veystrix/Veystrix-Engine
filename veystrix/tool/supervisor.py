@@ -253,6 +253,8 @@ def engine_env_for(engine: str, environ: dict) -> dict:
     for name in (
         "VEYSTRIX_KV_MODE",
         "VEYSTRIX_CONTEXT_LIMIT",
+        "VEYSTRIX_NO_PRELOAD",
+        "VEYSTRIX_MODEL_PIN",
         "VEYSTRIX_INKLING_DSPARK",
         "VEYSTRIX_INKLING_DSPARK_PATH",
         "VEYSTRIX_TEMPERATURE",

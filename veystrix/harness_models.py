@@ -54,6 +54,24 @@ def qwen_config(settings, models, port=8080):
     return result
 
 
+def _opencode_variants(family: str) -> dict:
+    """Per-model OpenCode reasoning variants matching each model's native levels."""
+    if family == "qwen4":
+        return {
+            "off": {"reasoningEffort": "none"},
+            "low": {"reasoningEffort": "low"},
+            "high": {"reasoningEffort": "high"},
+            "xhigh": {"reasoningEffort": "xhigh"},
+        }
+    return {
+        "off": {"reasoningEffort": "none"},
+        "low": {"reasoningEffort": "low"},
+        "medium": {"reasoningEffort": "medium"},
+        "high": {"reasoningEffort": "high"},
+        "xhigh": {"reasoningEffort": "xhigh"},
+    }
+
+
 def opencode_config(settings, models, port=8080):
     """Merge installed models into the Veystrix provider of an OpenCode config object.
 
@@ -82,7 +100,8 @@ def opencode_config(settings, models, port=8080):
         models_block[m.id] = {
             "name": "Veystrix · " + m.display_name,
             "limit": {"context": window, "output": window},
-            "capabilities": {"tools": True, "input": ["text"]},
+            "capabilities": {"tools": True, "reasoning": True, "input": ["text"]},
+            "variants": _opencode_variants(m.family),
         }
     settings_out = provider.get("settings")
     settings_out = dict(settings_out) if isinstance(settings_out, dict) else {}

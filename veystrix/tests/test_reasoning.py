@@ -109,3 +109,93 @@ class AnthropicThinkingHistory(unittest.TestCase):
             {"role": "user", "content": "again"}]})
         self.assertEqual(out[1]["reasoning_content"], "plan")
         self.assertEqual(out[1]["content"], "hello")
+
+
+class FamilyReasoningLevels(unittest.TestCase):
+    def test_qwen4_and_inkling_supported_efforts_and_resolution(self):
+        self.assertEqual(R.supported_efforts("qwen4"), ("low", "high", "xhigh"))
+        self.assertEqual(R.supported_efforts("inkling2-mini"), ("low", "medium", "high", "xhigh"))
+
+        off = R.resolve({"reasoning_effort": "none"}, True, "medium", family="qwen4")
+        self.assertFalse(off.thinking)
+
+        low = R.resolve({"reasoning_effort": "low"}, False, "medium", family="qwen4")
+        self.assertEqual((low.thinking, low.effort), (True, "low"))
+
+        med = R.resolve({"reasoning_effort": "medium"}, False, "medium", family="qwen4")
+        self.assertEqual((med.thinking, med.effort), (True, "high"))
+        self.assertTrue(any("Qwen 4" in n for n in med.notes))
+
+        xhigh = R.resolve({"reasoning_effort": "xhigh"}, False, "medium", family="qwen4")
+        self.assertEqual((xhigh.thinking, xhigh.effort), (True, "xhigh"))
+
+        ink_med = R.resolve({"reasoning_effort": "medium"}, False, "medium", family="inkling2-mini")
+        self.assertEqual((ink_med.thinking, ink_med.effort), (True, "medium"))
+        self.assertEqual(ink_med.notes, ())
+
+    def test_server_model_card_and_qwen4_template_dispatch(self):
+        import threading
+        from veystrix.server import model_card, model_entry
+        from veystrix.tests.test_server import FakeSession
+
+        session = FakeSession(["answer"])
+        session.preferences["model"] = "qwen4"
+        session.backend.family = "qwen4"
+        service = ModelService(session)
+        service._request = threading.local()
+
+        card = model_card(service)
+        self.assertEqual([x["effort"] for x in card["supported_reasoning_levels"]], ["low", "high", "xhigh"])
+        self.assertEqual(model_entry(card, service)["reasoning"]["efforts"], ["low", "high", "xhigh"])
+
+        for payload, exp_thinking, exp_effort in (
+            ({"reasoning_effort": "none"}, False, "off"),
+            ({"reasoning_effort": "low"}, True, "low"),
+            ({"reasoning_effort": "high"}, True, "high"),
+            ({"reasoning_effort": "xhigh"}, True, "xhigh"),
+        ):
+            service._request.reasoning = R.resolve(payload, False, "medium", family="qwen4")
+            service.complete([{"role": "user", "content": "hi"}], [], 8)
+            self.assertEqual(session.backend.tokenizer.options["enable_thinking"], exp_thinking, payload)
+            self.assertEqual(session.backend.tokenizer.options["reasoning_effort"], exp_effort, payload)
+
+    def test_cybertiel_coder_supports_all_five_levels_via_effort_slot(self):
+        import threading
+        from veystrix import effort_slot
+        from veystrix.server import model_card, model_entry
+        from veystrix.tests.test_server import FakeSession
+
+        self.assertEqual(R.supported_efforts("cybertiel-coder"), ("low", "medium", "high", "xhigh"))
+        session = FakeSession(["answer"])
+        session.preferences["model"] = "cybertiel-coder"
+        session.backend.family = "cybertiel-coder"
+        session.backend.tokenizer.rendered = (
+            "<|im_start|>system\nSYS<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n"
+        )
+        service = ModelService(session)
+        service._request = threading.local()
+
+        card = model_card(service)
+        self.assertEqual([x["effort"] for x in card["supported_reasoning_levels"]], ["low", "medium", "high", "xhigh"])
+        self.assertEqual(model_entry(card, service)["reasoning"]["efforts"], ["low", "medium", "high", "xhigh"])
+
+        seen_prompts = {}
+        for level, payload in (
+            ("off", {"reasoning_effort": "none"}),
+            ("low", {"reasoning_effort": "low"}),
+            ("medium", {"reasoning_effort": "medium"}),
+            ("high", {"reasoning_effort": "high"}),
+            ("xhigh", {"reasoning_effort": "xhigh"}),
+        ):
+            service._request.reasoning = R.resolve(payload, False, "medium", family="cybertiel-coder")
+            service.complete([{"role": "system", "content": "SYS"}, {"role": "user", "content": "hi"}], [], 8)
+            self.assertEqual(session.backend.tokenizer.options["enable_thinking"], level != "off", level)
+            prompt_ids = list(session.backend.tape[:-len("answer")])
+            seen_prompts[level] = prompt_ids
+            if level in ("low", "high", "xhigh"):
+                block = [ord(c) for c in effort_slot.block_text(level, True)]
+                self.assertIn(block[0], prompt_ids)
+        # All 4 active thinking levels produce distinct prompt token sequences on Cyber-Tiel Coder.
+        self.assertEqual(len({tuple(seen_prompts[k]) for k in ("low", "medium", "high", "xhigh")}), 4)
+
+

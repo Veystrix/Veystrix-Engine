@@ -1,5 +1,15 @@
 # Changelog
 
+## Veystrix 0.1.7
+
+- **Qwen 4 35B & Cyber-Tiel Coder 35B C++ engine support (`cpp/engine/`, `veystrix/`):**
+  - Added native C++20/MLX support for **Qwen 4 35B** (`qwen4`) and **Cyber-Tiel Coder 35B** (`cybertiel-coder`), including Qwen MTP speculative decoding (`qwen_mtp.{hpp,cpp}`) and `tiktoken` tokenizer support.
+- **Accurate per-model reasoning levels across Pi, Hermes, and OpenCode (`veystrix/pi_extension.py`, `veystrix/harness_models.py`, `veystrix/model_router.py`, `veystrix/reasoning.py`, `veystrix/server.py`):**
+  - Switched Pi provider `compat.thinkingFormat` from `"qwen"` to `"openai"` with exact per-model `thinkingLevelMap` (`off`/`low`/`high`/`xhigh` for `qwen4`; `off`/`low`/`medium`/`high`/`xhigh` for `cybertiel-coder` and `inkling2-mini`).
+  - Added per-model `variants` to OpenCode config and family-aware `reasoning_efforts` to `/v1/models`.
+  - Scoped router default-effort injection to direct TUI requests (`X-Veystrix-Client: direct`) so external harnesses omitting `reasoning_effort` (for `off`) are never overridden with the global default effort.
+  - Updated `ModelService.complete()` to call `Qwen4Tokenizer.apply_chat_template(..., tokenize=True)` natively so Qwen 4 reasoning effort levels (`off`, `low`, `high`, `xhigh`) encode properly.
+
 ## Veystrix 0.1.6
 
 - **Fix `/health` GIL starvation & 300% CPU hang (`veystrix/backends/cpp_engine.py`):**

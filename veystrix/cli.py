@@ -20,6 +20,8 @@ from veystrix.tool.cli import TOOL_COMMANDS as _TOOL_COMMANDS, dispatch_tool as 
 PYTHON_ENV = {
     "shared": "VEYSTRIX_PYTHON",
     "inkling2-mini": "VEYSTRIX_INKLING2_PYTHON",
+    "cybertiel-coder": "VEYSTRIX_CYBERTIEL_PYTHON",
+    "qwen4": "VEYSTRIX_QWEN4_PYTHON",
 }
 MANAGED_ENV = ROOT / ".venv"
 MANAGED_PYTHON = MANAGED_ENV / "bin" / "python"
@@ -32,11 +34,14 @@ RUNTIME_VERSIONS = {
     "requests": "2.34.2",
     "huggingface-hub": "1.29.0",
 }
-RUNTIME_PROBES = {
-    "inkling2-mini": """
+_GENERIC_PROBE = """
 import mlx.core
 from transformers import AutoTokenizer
-""",
+"""
+RUNTIME_PROBES = {
+    "inkling2-mini": _GENERIC_PROBE,
+    "cybertiel-coder": _GENERIC_PROBE,
+    "qwen4": _GENERIC_PROBE,
 }
 
 

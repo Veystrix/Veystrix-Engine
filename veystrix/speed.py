@@ -36,6 +36,10 @@ ENV_TO_KNOB = {value: key for key, value in KNOBS.items()}
 MAX_SPEED = {
     "flashnext": {"pipe": 1, "keepwarm": 1, "spec_top": 4, "tensor_rows": 1,
                   "gate_tail": 3, "prefill_pipe": 0},
+    "qwen4": {"pipe": 1, "gate": 1, "keepwarm": 1, "spec_top": 4, "tensor_rows": 1,
+              "gate_tail": 3, "prefill_pipe": 0, "mlx_cache_bytes": 256 << 20, "rdahead": 0},
+    "cybertiel-coder": {"pipe": 1, "gate": 1, "keepwarm": 1, "spec_top": 4, "tensor_rows": 1,
+                        "gate_tail": 3, "prefill_pipe": 0, "mlx_cache_bytes": 256 << 20, "rdahead": 0},
     "inkling2-mini": {"pipe": 0, "gate": 1, "keepwarm": 1, "spec_fetch": 4,
                       "tensor_rows": 1, "mlx_cache_bytes": 256 << 20, "rdahead": 0},
     "nemotron35-lightning": {},

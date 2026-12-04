@@ -79,12 +79,27 @@ class Qwen4GdnMixer final : public Mixer {
       st.arrays = {mx::zeros({1, cfg_.conv_kernel - 1, conv_dim_}, x.dtype()),
                    mx::zeros({1, cfg_.num_v_heads, cfg_.head_v_dim, cfg_.head_k_dim}, mx::float32)};
     }
+    const int S = x.shape(1);
+    if (st.save_conv_history && S > 1) {
+      st.verify_arrays = {{x, st.arrays[0], st.arrays[1]}};
+    }
     GDNCacheState cache(st.arrays[0], st.arrays[1]);
-    GDNLayerOutput out = x.shape(1) == 1 ? gdn_layer_forward(x, w_, cache, cfg_)
-                                         : gdn_prefill(x, w_, cache, cfg_, nullptr);
+    GDNLayerOutput out = S == 1 ? gdn_layer_forward(x, w_, cache, cfg_)
+                                : gdn_prefill(x, w_, cache, cfg_, nullptr);
     st.arrays = {out.conv_state, out.recurrent_state};
-    st.tokens += x.shape(1);
+    st.tokens += S;
     return out.output;
+  }
+
+  bool rollback_verify(LayerState& st, int keep) const override {
+    if (st.verify_arrays.empty() || st.verify_arrays[0].size() != 3) return false;
+    const auto& v = st.verify_arrays[0];
+    mx::array xk = mx::slice(v[0], {0, 0, 0}, {1, keep, v[0].shape(2)});
+    GDNCacheState cache(v[1], v[2]);
+    GDNLayerOutput out = keep == 1 ? gdn_layer_forward(xk, w_, cache, cfg_)
+                                   : gdn_prefill(xk, w_, cache, cfg_, nullptr);
+    st.arrays = {out.conv_state, out.recurrent_state};
+    return true;
   }
 
   NamedArrays save(const LayerState& st, const std::string& pfx) const override {
@@ -190,6 +205,21 @@ class Qwen4AttnMixer final : public Mixer {
   static int64_t rows_of(const mx::array& a) { return a.shape(1); }
   mx::array pooled_update(LayerState& st, const mx::array& raw, int past) const {
     const int R = ix_ratio_, D = ix_dim_;
+    const int S_raw = static_cast<int>(raw.shape(1));
+    if (st.save_conv_history && S_raw > 1) {
+      st.verify_arrays.clear();
+      st.verify_arrays.reserve(static_cast<size_t>(S_raw));
+      int cur_past = past;
+      mx::array last_pooled = mx::array(0.0f);
+      st.save_conv_history = false;
+      for (int t = 0; t < S_raw; ++t) {
+        mx::array rt = mx::slice(raw, {0, t, 0}, {1, t + 1, D});
+        last_pooled = pooled_update(st, rt, cur_past++);
+        st.verify_arrays.push_back(st.arrays);
+      }
+      st.save_conv_history = true;
+      return last_pooled;
+    }
     const int prev_blocks = past / R, pend = past % R;
     if (st.arrays.size() < 2) {
       st.arrays.assign(1, mx::zeros({1, 4096, D}, raw.dtype()));
@@ -389,6 +419,26 @@ class PleNgram final : public PreBlock {
   std::string type() const override { return "pre.ple_ngram"; }
 
   mx::array forward(const mx::array& h, const std::vector<int32_t>& ids, LayerState& st) const override {
+    if (st.save_conv_history && ids.size() > 1) {
+      st.verify_pre.clear();
+      st.verify_pre.reserve(ids.size());
+      std::vector<mx::array> ys;
+      ys.reserve(ids.size());
+      PLECache cache;
+      if (st.pre.size() == 2) {
+        cache.context = st.pre[0];
+        cache.conv_state = st.pre[1];
+      }
+      for (size_t t = 0; t < ids.size(); ++t) {
+        int64_t id_val = static_cast<int64_t>(ids[t]);
+        mx::array tok(&id_val, mx::Shape{1, 1}, mx::int64);
+        mx::array ht = mx::slice(h, {0, static_cast<int>(t), 0}, {1, static_cast<int>(t) + 1, h.shape(2)});
+        ys.push_back(ple_forward(ht, tok, w_, cache, nullptr));
+        if (cache.context && cache.conv_state) st.verify_pre.push_back({*cache.context, *cache.conv_state});
+      }
+      if (cache.context && cache.conv_state) st.pre = {*cache.context, *cache.conv_state};
+      return mx::concatenate(ys, 1);
+    }
     std::vector<int64_t> v(ids.begin(), ids.end());
     mx::array tok(v.data(), mx::Shape{1, static_cast<int>(v.size())}, mx::int64);
     PLECache cache;
@@ -422,7 +472,10 @@ class PleNgram final : public PreBlock {
     bytes_ = kp.nbytes() + vp.nbytes();
     for (const auto& a : dense) bytes_ += a.nbytes();
     // Embedding shards stay on disk: only the rows a step needs are pread.
-    const std::string sp = t + ".ple_embedding.ngram_embedding.shard_";
+    // Support both HF/oMLX `shards.<idx>` (qwen4_moe) and legacy `shard_<idx>` (qwen4_exp).
+    const std::string sp = c.loader.has(t + ".ple_embedding.ngram_embedding.shards.0.weight")
+                               ? (t + ".ple_embedding.ngram_embedding.shards.")
+                               : (t + ".ple_embedding.ngram_embedding.shard_");
     const QuantSpec q = c.loader.quant_for(sp + "0");
     if (!q.quantized) throw std::runtime_error("pre.ple_ngram: n-gram embedding shards must be quantized");
     std::vector<PLEStreamedShard> streamed;

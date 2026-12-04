@@ -37,6 +37,22 @@ class ModelIdentityTests(unittest.TestCase):
                 if value:
                     self.assertIn(value, identity.model_types)
 
+    def test_cybertiel_coder_and_qwen4_identities(self):
+        ct = mi.CYBERTIEL_CODER
+        self.assertEqual(ct.family, "cybertiel-coder")
+        self.assertEqual(ct.context_limit, 262_144)
+        self.assertEqual(ct.download_repo, "peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-MLX-oQ4e-MTP")
+        self.assertEqual(ct.cpp_runtime, "generic")
+        self.assertEqual(mi.for_model_type("qwen3_5_moe"), ct)
+
+        q4 = mi.QWEN4
+        self.assertEqual(q4.family, "qwen4")
+        self.assertEqual(q4.context_limit, 1_048_576)
+        self.assertEqual(q4.download_repo, "mlx-community/Qwen4-35B-A3B-oQ4e-mtp")
+        self.assertEqual(q4.cpp_runtime, "generic")
+        self.assertEqual(mi.for_model_type("qwen4_moe"), q4)
+        self.assertEqual(mi.for_model_type("qwen4_exp"), q4)
+
     def test_identities_are_immutable(self):
         with self.assertRaises(Exception):
             mi.INKLING2_MINI.context_limit = 4096  # type: ignore[misc]

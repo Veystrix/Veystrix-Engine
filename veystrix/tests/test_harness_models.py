@@ -36,14 +36,28 @@ class HarnessConfigTests(unittest.TestCase):
     def test_opencode_merge_writes_window_limited_models_and_is_idempotent(self):
         full = m("full", ctx=262144)
         ink = m("ink")
-        result = opencode_config({}, [full, ink])
+        qwen4 = InstalledModel("q4", "qwen4", "Qwen 4 35B", "/q4", "qwen4_moe", {}, 1_048_576, "test")
+        result = opencode_config({}, [full, ink, qwen4])
         block = result["providers"]["veystrix"]
         self.assertEqual(block["package"], "@opencode/ai/providers/openai-compatible")
         self.assertEqual(block["settings"]["baseURL"], "http://127.0.0.1:8080/v1")
         self.assertEqual(block["models"]["full"]["limit"], {"context": 262144, "output": 262144})
         self.assertEqual(block["models"]["ink"]["limit"], {"context": 1_048_576, "output": 1_048_576})
+        self.assertEqual(list(block["models"]["ink"]["variants"]), ["off", "low", "medium", "high", "xhigh"])
+        self.assertEqual(block["models"]["ink"]["variants"]["off"], {"reasoningEffort": "none"})
+        self.assertEqual(list(block["models"]["q4"]["variants"]), ["off", "low", "high", "xhigh"])
+        self.assertEqual(block["models"]["q4"]["variants"]["xhigh"], {"reasoningEffort": "xhigh"})
         self.assertTrue(block["models"]["full"]["capabilities"]["tools"])
-        self.assertEqual(opencode_config(result, [full, ink]), result)
+        self.assertEqual(opencode_config(result, [full, ink, qwen4]), result)
+
+    def test_pi_extension_uses_openai_thinking_format_and_per_model_level_maps(self):
+        from veystrix.pi_extension import EXTENSION_SOURCE
+        self.assertIn('thinkingFormat: "openai" as const', EXTENSION_SOURCE)
+        self.assertNotIn('thinkingFormat: "qwen"', EXTENSION_SOURCE)
+        self.assertIn('{ off: "none", minimal: null, low: "low", medium: null, high: "high", xhigh: "xhigh", max: null }',
+                      EXTENSION_SOURCE)
+        self.assertIn('{ off: "none", minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null }',
+                      EXTENSION_SOURCE)
 
     def test_opencode_preserves_foreign_providers_and_rejects_foreign_endpoint(self):
         original = {"providers": {"other": {"name": "Other"}, "veystrix": {"name": "V", "extra": True}}}

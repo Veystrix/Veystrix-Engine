@@ -143,10 +143,26 @@ def configured_effort() -> str | None:
     return None if value in (None, "auto") else value
 
 
-def apply_effort(payload: dict, effort: str | None) -> None:
-    """Replace every reasoning control in ``payload`` with ``effort`` (``off`` = thinking off).
-    One setting then means the same thing for every harness, whatever wire form it speaks."""
+def _has_explicit_reasoning(payload: dict) -> bool:
+    """True when the request already specifies a reasoning control from a harness or client."""
+    for key in ("reasoning", "reasoning_effort", "enable_thinking", "thinking"):
+        if payload.get(key) is not None:
+            return True
+    kwargs = payload.get("chat_template_kwargs")
+    return isinstance(kwargs, dict) and kwargs.get("enable_thinking") is not None
+
+
+def apply_effort(payload: dict, effort: str | None, *, override: bool = True) -> None:
+    """Apply ``effort`` (``off`` = thinking off) to ``payload``.
+
+    When ``override`` is False, an explicit reasoning control already sent by a
+    harness (Pi, Hermes, OpenCode, etc.) is preserved untouched so per-harness
+    reasoning toggles (`off`, `low`, `medium`, `high`, `xhigh`) are never
+    silently clobbered by the router's default effort setting.
+    """
     if not effort or not isinstance(payload, dict):
+        return
+    if not override and _has_explicit_reasoning(payload):
         return
     for key in ("reasoning", "reasoning_effort", "enable_thinking"):
         payload.pop(key, None)
@@ -163,13 +179,14 @@ class RouterServer(QuickBindMixin, ThreadingHTTPServer):
     # Permit immediate restart after recently closed connections. The OS still
     # rejects binding over another active listener (no SO_REUSEPORT).
     allow_reuse_address = True
-    def __init__(self, addr, coordinator, driver, *, api_key=None, inventory=model_registry.discover):
+    def __init__(self, addr, coordinator, driver, *, api_key=None, inventory=model_registry.discover, no_preload=False):
         super().__init__(addr, RouterHandler)
         self.coordinator = coordinator
         self.driver = driver
         self.api_key = api_key
         self.allowed_origins = ()
         self.inventory = inventory
+        self.no_preload = bool(no_preload)
         self.input_cache = _InputCache()
 
 
@@ -202,13 +219,15 @@ class RouterHandler(VeystrixHandler):
                 limit = health.get("context_limit")
                 if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
                     window = limit
+            efforts = ["low", "high", "xhigh"] if m.family == "qwen4" else ["low", "medium", "high", "xhigh"]
             entries.append({"id": m.id, "object": "model", "created": 0, "owned_by": "veystrix",
                             "name": m.display_name, "family": m.family,
                             "loaded": m.id == active, "verification": m.verification,
                             # What this engine will accept for the model, not the checkpoint's maximum.
                             "context_window": window,
                             "suggested_client_context_window": context_budget.suggested_client_window(window),
-                            "max_output_tokens": max(1, window - context_budget.MIN_OUTPUT_RESERVE)})
+                            "max_output_tokens": max(1, window - context_budget.MIN_OUTPUT_RESERVE),
+                            "reasoning_efforts": efforts})
         return entries
 
     def do_GET(self):
@@ -237,6 +256,9 @@ class RouterHandler(VeystrixHandler):
                 health["busy"] = snap.active
                 health["input_reuse"] = self.server.input_cache.snapshot()
                 self._json(health, 200 if path == "/health" or health.get("ready") else 503)
+            elif self.server.no_preload and snap.state == "unloaded":
+                self._json({"status": "idle", "ready": True, "model": None,
+                            "busy": snap.active, "fault": snap.error, "router_state": "idle"}, 200)
             else:
                 self._json({"status": snap.state, "ready": False, "model": snap.model_id,
                             "busy": snap.active, "fault": snap.error}, 200 if path == "/health" else 503)
@@ -266,7 +288,13 @@ class RouterHandler(VeystrixHandler):
                     payload["reasoning_effort"] = "none"
                 requested = matches[0].id
                 payload["model"] = requested
-            apply_effort(payload, configured_effort())
+            # Only stamp Veystrix's own TUI/direct effort default onto built-in direct
+            # requests. External harnesses (Pi, Hermes, OpenCode) manage their own
+            # reasoning levels and may represent `off` by omitting `reasoning_effort`,
+            # so stamping `config.json`'s default ("medium") onto them would turn
+            # thinking back on and flatten their levels.
+            if self.headers.get("X-Veystrix-Client") == "direct":
+                apply_effort(payload, configured_effort(), override=False)
             if self.server.coordinator.resolve(requested) is None:
                 served = sorted(m.id for m in self.server.inventory())
                 raise ModelNotFound(f"model {requested!r} is not installed; this endpoint serves "
@@ -382,6 +410,8 @@ def main(argv=None):
     parser.add_argument("--pin-model", action="store_true",
                         help=f"serve only the --model installation: a request naming another installed model gets 409 "
                              f"instead of a model swap, unless {MODEL_HANDOFF_ENV}=auto (also {MODEL_PIN_ENV}=1)")
+    parser.add_argument("--no-preload", action="store_true",
+                        help="start the router idle without loading any model; load on demand from a client request (also VEYSTRIX_NO_PRELOAD=1)")
     args = parser.parse_args(argv)
     if args.host != "127.0.0.1" and not os.environ.get("VEYSTRIX_SERVER_API_KEY"):
         parser.error("--host 0.0.0.0 requires an API key (VEYSTRIX_SERVER_API_KEY); refusing to listen on the LAN without one")
@@ -396,10 +426,12 @@ def main(argv=None):
                            flashnext_memory_policy=args.flashnext_memory_policy, flashnext_speed=args.flashnext_speed,
                            flashnext_exact_speed=args.flashnext_exact_speed,
                            flashnext_bounded_prefill=args.flashnext_bounded_prefill)
+    no_preload = bool(args.no_preload or os.environ.get("VEYSTRIX_NO_PRELOAD") == "1")
     coordinator = ModelCoordinator(model_registry.resolve, driver,
-                                   pinned=args.pin_model or os.environ.get(MODEL_PIN_ENV) == "1")
+                                   pinned=(not no_preload) and (args.pin_model or os.environ.get(MODEL_PIN_ENV) == "1"))
     try:
-        server = RouterServer((args.host, args.port), coordinator, driver, api_key=os.environ.get("VEYSTRIX_SERVER_API_KEY"))
+        server = RouterServer((args.host, args.port), coordinator, driver,
+                              api_key=os.environ.get("VEYSTRIX_SERVER_API_KEY"), no_preload=no_preload)
     except OSError as exc:
         if exc.errno != errno.EADDRINUSE:
             raise
@@ -420,8 +452,9 @@ def main(argv=None):
             if not stopping.is_set():
                 coordinator._set(state="fault", error=str(exc))
                 threading.Thread(target=server.shutdown, daemon=True).start()
-    thread = threading.Thread(target=startup, daemon=True)
-    thread.start()
+    if not no_preload:
+        thread = threading.Thread(target=startup, daemon=True)
+        thread.start()
     def supervise():
         from veystrix.supervisor_policy import Policy, swap_used_mb
         policy = Policy()

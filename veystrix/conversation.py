@@ -193,7 +193,17 @@ class Conversation:
         """
         if self.tape or self.pending:
             raise RuntimeError("conversation already open")
-        system, reasoning_effort = reasoning_system_text(system, reasoning_effort)
+        if type(self.tokenizer).__name__ == "Qwen4Tokenizer":
+            if not enable_thinking:
+                reasoning_effort = "off"
+            elif reasoning_effort == "low":
+                reasoning_effort = "low"
+            elif reasoning_effort == "xhigh":
+                reasoning_effort = "xhigh"
+            else:
+                reasoning_effort = "high"
+        else:
+            system, reasoning_effort = reasoning_system_text(system, reasoning_effort)
         codec = self._codec()
         hostile = (
             codec is not False

@@ -866,13 +866,38 @@ def capabilities(service) -> dict:
     }
 
 
+_EFFORT_DESCRIPTIONS = {
+    "low": "Low reasoning effort",
+    "medium": "Medium reasoning effort",
+    "high": "High reasoning effort",
+    "xhigh": "Extra-high reasoning effort",
+}
+
+
+def _service_family(service) -> str:
+    backend = _service_backend(service)
+    family = getattr(backend, "family", None) if backend is not None else None
+    if family:
+        return str(family)
+    session = getattr(service, "session", None)
+    prefs = getattr(session, "preferences", None) if session is not None else None
+    if isinstance(prefs, dict) and prefs.get("model"):
+        return str(prefs["model"])
+    slug = str(getattr(service, "model", "") or "")
+    return slug.removeprefix("veystrix-")
+
+
 def model_card(service) -> dict:
     """Full /v1/models card for the active backend.
 
-    Only display_name and context_window vary by backend; every other
-    field keeps the established card shape.
+    Only display_name, context_window and reasoning levels vary by backend;
+    every other field keeps the established card shape.
     """
+    from veystrix import reasoning as R
+
     slug = str(getattr(service, "model", "") or "")
+    family = _service_family(service)
+    efforts = R.supported_efforts(family)
     caps = capabilities(service)
     return {
         "slug": slug,
@@ -884,12 +909,9 @@ def model_card(service) -> dict:
             if "nemotron" in slug
             else "Local low-memory Qwen runtime"
         ),
-        "default_reasoning_level": "medium",
+        "default_reasoning_level": "high" if family == "qwen4" else "medium",
         "supported_reasoning_levels": [
-            {"effort": "low", "description": "Low reasoning effort"},
-            {"effort": "medium", "description": "Medium reasoning effort"},
-            {"effort": "high", "description": "High reasoning effort"},
-            {"effort": "xhigh", "description": "Extra-high reasoning effort"},
+            {"effort": e, "description": _EFFORT_DESCRIPTIONS[e]} for e in efforts
         ],
         "shell_type": "shell_command",
         "visibility": "list",
@@ -952,11 +974,12 @@ def model_entry(card: dict, service) -> dict:
         # capability or a configured 262144 never means the machine can run it.
         "context": _context_report(service, limit, enforced),
         "reasoning": {
-            "efforts": ["low", "medium", "high", "xhigh"],
+            "efforts": [item["effort"] for item in card.get("supported_reasoning_levels", ())] or ["low", "medium", "high", "xhigh"],
             "max": "accepted and clamped to xhigh (no distinct level on this checkpoint)",
             "off": "reasoning.effort=none, reasoning.enabled=false or chat_template_kwargs.enable_thinking=false",
             "wire": ["reasoning.effort", "reasoning_effort", "chat_template_kwargs.enable_thinking", "enable_thinking"],
-            "default": "thinking off, effort medium (when the request carries no reasoning field)",
+            "default": (f"thinking off, effort {card.get('default_reasoning_level', 'medium')} "
+                        "(when the request carries no reasoning field)"),
             "applied_to": "the request that carries it; nothing is stored on the server or the session",
             "decoder_thinking_budget": False,
             "response_header": "X-Veystrix-Reasoning",
@@ -1363,7 +1386,8 @@ class ModelService:
         backend = getattr(session, "backend", None) if session else None
         prefs = getattr(session, "preferences", None) if session else None
         family = getattr(backend, "family", None) or (prefs.get("model") if isinstance(prefs, dict) else "")
-        is_generic = family == "inkling2-mini"
+        identity = model_identity.for_family(family)
+        is_generic = identity.family != "unknown" and identity.cpp_runtime == "generic"
 
         if incremental:
             limit = self.max_incremental_prefill
@@ -1373,7 +1397,7 @@ class ModelService:
             if limit is not None:
                 effective_limit = limit
             elif is_generic:
-                effective_limit = self.context_limit or model_identity.for_family("inkling2-mini").context_limit
+                effective_limit = self.context_limit or identity.context_limit
             else:
                 effective_limit = MAX_COLD_PREFILL_DEFAULT
 
@@ -1706,12 +1730,27 @@ class ModelService:
                     "role": "system", "content": prompt,
                 })
                 system_index = 0
+            tokenizer = _model_tokenizer(backend)
+            family = _service_family(self)
+            is_qwen4_tok = type(tokenizer).__name__ == "Qwen4Tokenizer" or family == "qwen4"
             effort_text = ""
             if response_format == "inkling":
                 # Inkling 2 Mini natively supports reasoning_effort in {none, low, medium, high, xhigh}
                 # via its own chat template; never inject Qwen's <|im_end|> effort turn or system text.
                 system_text = normalized[system_index]["content"]
                 template_effort = "none" if not reasoning.thinking else reasoning.effort
+            elif is_qwen4_tok:
+                # Qwen4's native encoder accepts only ("xhigh", "high", "low", "off") and requires
+                # reasoning_effort="off" when enable_thinking=False; it injects the effort instruction itself.
+                system_text = normalized[system_index]["content"]
+                if not reasoning.thinking:
+                    template_effort = "off"
+                elif reasoning.effort == "low":
+                    template_effort = "low"
+                elif reasoning.effort == "xhigh":
+                    template_effort = "xhigh"
+                else:
+                    template_effort = "high"
             elif effort_slot.placement() == "late":
                 # Render exactly as "medium" (no effort sentence, nothing prepended), then insert the effort sentence as its own
                 # system turn right after the system message: the tools block and the system prompt, and the state cached at
@@ -1726,27 +1765,52 @@ class ModelService:
             key = derive_key(normalized, hint, tools=tools)
             self.reasoning_ledger.restore_reasoning(key, normalized)
             normalized[system_index] = dict(normalized[system_index], content=system_text)
-            tokenizer = _model_tokenizer(backend)
-            render_messages, slot_texts = self._substitute_slots(
-                normalized, tokenizer
-            )
-            rendered = tokenizer.apply_chat_template(
-                render_messages,
-                tools=_openai_tools(tools) or None,
-                add_generation_prompt=True,
-                tokenize=False,
-                enable_thinking=reasoning.thinking,
-                reasoning_effort=template_effort,
-            )
-            if slot_texts:
+            qwen4_ids = None
+            if type(tokenizer).__name__ == "Qwen4Tokenizer":
+                # Qwen4Tokenizer's official protocol requires tokenize=True so Qwen4ChatEncoder
+                # encodes structural tokens (<|im_start|>, <think>, </think>) and effort
+                # instructions directly as special token IDs without re-encoding rendered text.
+                encoded = tokenizer.apply_chat_template(
+                    normalized,
+                    tools=_openai_tools(tools) or None,
+                    add_generation_prompt=True,
+                    tokenize=True,
+                    enable_thinking=reasoning.thinking,
+                    reasoning_effort=template_effort,
+                )
+                if isinstance(encoded, dict) and "input_ids" in encoded:
+                    encoded = encoded["input_ids"]
+                elif hasattr(encoded, "input_ids"):
+                    encoded = encoded.input_ids
+                if isinstance(encoded, (list, tuple)) and encoded and isinstance(encoded[0], (list, tuple)):
+                    encoded = encoded[0]
+                if isinstance(encoded, (list, tuple)) and all(isinstance(t, int) for t in encoded):
+                    qwen4_ids = [int(t) for t in encoded]
+            if qwen4_ids is not None:
+                rendered = ""
                 before = self.reused
-                if not self._adopt_split(rendered, slot_texts, tokenizer, effort_text=effort_text):
-                    raise RequestError(
-                        "unable to safely encode content placeholders"
-                    )
+                self._adopt(rendered, ids=qwen4_ids, effort_text="")
             else:
-                before = self.reused
-                self._adopt(rendered, effort_text=effort_text)
+                render_messages, slot_texts = self._substitute_slots(
+                    normalized, tokenizer
+                )
+                rendered = tokenizer.apply_chat_template(
+                    render_messages,
+                    tools=_openai_tools(tools) or None,
+                    add_generation_prompt=True,
+                    tokenize=False,
+                    enable_thinking=reasoning.thinking,
+                    reasoning_effort=template_effort,
+                )
+                if slot_texts:
+                    before = self.reused
+                    if not self._adopt_split(rendered, slot_texts, tokenizer, effort_text=effort_text):
+                        raise RequestError(
+                            "unable to safely encode content placeholders"
+                        )
+                else:
+                    before = self.reused
+                    self._adopt(rendered, effort_text=effort_text)
             needed_prefill = getattr(self, "last_needed_prefill", None)
             if needed_prefill is None:
                 needed_prefill = self.last_prompt_tokens
@@ -2797,8 +2861,10 @@ class VeystrixHandler(BaseHTTPRequestHandler):
 
         service = self._inference_service()
         prefs = getattr(getattr(service, "session", None), "preferences", None) or {}
+        family = _service_family(service)
         try:
-            return R.resolve(payload, bool(prefs.get("thinking_enabled", False)), prefs.get("effort", "medium"))
+            return R.resolve(payload, bool(prefs.get("thinking_enabled", False)),
+                             prefs.get("effort", "medium"), family=family)
         except R.ReasoningError as exc:
             raise RequestError(str(exc), 400, "unsupported_reasoning_effort")
 

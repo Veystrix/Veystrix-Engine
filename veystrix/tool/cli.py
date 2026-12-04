@@ -486,6 +486,9 @@ def dispatch_tool(argv: list[str]) -> int:
         dspark_opt = "off" if args.no_dspark else (args.dspark or "")
         env = dict(os.environ)
         env.update(_sampling_env(args, rest))
+        if not args.model and not args.checkpoint:
+            env.setdefault("VEYSTRIX_NO_PRELOAD", "1")
+            env.setdefault("VEYSTRIX_MODEL_PIN", "0")
         options = StartOptions(
             home=home, port=port, engine=engine,
             model=model, checkpoint=checkpoint,

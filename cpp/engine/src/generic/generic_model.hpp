@@ -91,7 +91,9 @@ struct LayerState {
   std::vector<mx::array> pre;     // pre-layer block slots (PLE: n-gram context, conv state)
   std::optional<KVStore> kv;      // attention blocks
   int64_t tokens = 0;
-  bool save_conv_history = false; // speculative verify: keep [B, hist+S, C] for exact rollback
+  bool save_conv_history = false; // speculative verify: keep per-step state for exact rollback
+  std::vector<std::vector<mx::array>> verify_arrays;  // per-step snapshots of `arrays`
+  std::vector<std::vector<mx::array>> verify_pre;     // per-step snapshots of `pre`
 };
 using SessionState = std::vector<LayerState>;
 
@@ -109,6 +111,9 @@ class Mixer {
   virtual NamedArrays save(const LayerState& st, const std::string& pfx) const = 0;
   virtual void load(LayerState& st, const std::string& pfx, const NamedArrays& a,
                     int64_t tokens) const = 0;
+  // Optional lazy rollback for speculative verify when `keep < total_verify`.
+  // Returns true if this mixer handled `st.arrays` rollback itself.
+  virtual bool rollback_verify(LayerState& /*st*/, int /*keep*/) const { return false; }
   virtual int64_t kv_values_per_token() const { return 0; }  // K+V elements per token
   virtual int64_t sliding_window() const { return 0; }
   virtual int64_t weight_bytes() const = 0;
@@ -133,6 +138,7 @@ class Mlp {
   // background (called while the previous layer computes). Returns false if not used.
   virtual bool prefill_prefetch_wanted(int /*tokens*/) const { return false; }
   virtual void prefill_prefetch(int /*tokens*/) const {}
+  virtual void release_decode_cache() const {}
   // Trigger speculative prefetch of the next streamed layer from a resident boundary layer.
   virtual void spec_prefetch_next(const mx::array& /*x*/) const {}
   // Looped-model optimization: at the end of Loop Pass 1, predict & warm all streamed epilogue
@@ -173,6 +179,7 @@ std::vector<std::string> registered_blocks();
 
 // ---- model -----------------------------------------------------------------
 class Inkling2DSpark;
+class QwenMtpDrafter;
 
 struct ModelOptions {
   bool resident_experts = false;
@@ -213,6 +220,7 @@ class GenericModel {
   int loop_core_end() const { return loop_core_end_; }
   int loop_passes() const { return loop_passes_; }
   const Inkling2DSpark* dspark() const { return dspark_.get(); }
+  const QwenMtpDrafter* qwen_mtp() const { return qwen_mtp_.get(); }
   mx::array embed_normalized(const mx::array& ids) const;
   mx::array lm_head_raw(const mx::array& x) const;
   std::string describe_blocks() const;
@@ -239,6 +247,11 @@ class GenericModel {
   VerifyResult forward_with_features(const std::vector<int32_t>& tokens, SessionState& state,
                                      bool all_logits, bool save_verify_history,
                                      ForwardStats* stats = nullptr, bool prefetch_next_layer = false);
+  // Single-lane Qwen3.5 / Qwen4 forward returning logits ([1, V] or [S, V]) and last-layer
+  // hidden state ([1, S, H] in vr.features) for MTP speculative drafting + exact rollback.
+  VerifyResult forward_qwen_with_hidden(const std::vector<int32_t>& tokens, SessionState& state,
+                                        bool all_logits, bool save_verify_history,
+                                        ForwardStats* stats = nullptr, bool prefetch_next_layer = false);
   bool trim_verify_state(SessionState& st, int64_t old_n, int keep, int total_verify) const;
 
   NamedArrays save(const SessionState& st) const;
@@ -320,6 +333,7 @@ class GenericModel {
   std::vector<std::unique_ptr<Mixer>> mixers_;
   std::vector<std::unique_ptr<Mlp>> mlps_;
   std::unique_ptr<Inkling2DSpark> dspark_;
+  std::unique_ptr<QwenMtpDrafter> qwen_mtp_;
   int64_t resident_bytes_ = 0;
 };
 

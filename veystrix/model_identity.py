@@ -68,10 +68,59 @@ INKLING2_MINI = ModelIdentity(
     tool_format="inkling",
 )
 
+# Cyber-Tiel Coder 35B-A3B (Qwen 3.5 MoE): 40-layer hybrid Gated DeltaNet + gated GQA
+# (3:1 linear/full, 256 experts top-8 + shared expert, 262K context, affine oQ4e + MTP).
+CYBERTIEL_CODER = ModelIdentity(
+    family="cybertiel-coder",
+    display_name="Cyber-Tiel Coder 35B",
+    model_types=frozenset({"qwen3_5_moe", "qwen3_5_moe_text"}),
+    served_id="veystrix-cybertiel-coder",
+    download_repo="peculiar-ragdoll/Cyber-Tiel-Coder-35B-A3B-MLX-oQ4e-MTP",
+    context_limit=262_144,
+    checkpoint_alias="cybertiel-coder",
+    checkpoint_directory="Cyber-Tiel-Coder-35B-A3B-MLX-oQ4e-MTP",
+    model_type="qwen3_5_moe",
+    text_model_type="qwen3_5_moe_text",
+    engines=("cpp",),
+    cpp_runtime="generic",
+    sampling=(
+        ("temperature", 0.6),
+        ("top_p", 0.95),
+        ("top_k", 20),
+    ),
+    tool_format="qwen",
+)
+
+# Qwen 4 35B-A3B (Apache 2.0): 40-layer hybrid Gated DeltaNet + QSA sparse gated attention,
+# hyper-connection residual streams, n-gram PLE (streamed from SSD), 256 experts top-8 +
+# shared expert, 1M context, affine oQ4e + MTP.
+QWEN4 = ModelIdentity(
+    family="qwen4",
+    display_name="Qwen 4 35B",
+    model_types=frozenset({"qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"}),
+    served_id="veystrix-qwen4",
+    download_repo="mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+    context_limit=1_048_576,
+    checkpoint_alias="qwen4",
+    checkpoint_directory="Qwen4-35B-A3B-oQ4e-mtp",
+    model_type="qwen4_moe",
+    text_model_type="qwen4_moe_text",
+    engines=("cpp",),
+    cpp_runtime="generic",
+    sampling=(
+        ("temperature", 0.6),
+        ("top_p", 0.95),
+        ("top_k", 20),
+    ),
+    tool_format="qwen",
+)
+
 # Register new model families here for day-1 support across CLI, TUI, checkpoints,
 # recipes, and the generic C++ runtime.
 IDENTITIES: dict[str, ModelIdentity] = {
     INKLING2_MINI.family: INKLING2_MINI,
+    CYBERTIEL_CODER.family: CYBERTIEL_CODER,
+    QWEN4.family: QWEN4,
 }
 
 # Short names the router and internal tools accept for --model.

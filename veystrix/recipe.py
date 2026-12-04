@@ -188,10 +188,13 @@ def _qwen3_5(config: dict, tensors: dict) -> dict:
         raise RecipeError("experts are not stacked as switch_mlp.{gate,up,down}_proj; convert the "
                           "checkpoint with mlx_lm (it stacks them) before running the generic engine")
     # mlx_lm qwen3_5 sanitize: shift 1-D norm weights by +1 when the checkpoint
-    # still carries MTP weights or unsanitized conv1d weights (HF layout).
+    # still carries unsanitized HF MTP weights or raw conv1d weights.
+    # Already-sanitized MLX/oMLX MTP checkpoints stack MTP experts as `switch_mlp.`
+    # and have already shifted all 1-D norm weights to 1-centered.
     has_mtp = any("mtp." in n for n in tensors)
+    sanitized_mtp = any("mtp." in n and "switch_mlp." in n for n in tensors)
     raw_conv = any("conv1d.weight" in n and meta["shape"][-1] != 1 for n, meta in tensors.items())
-    norm_shift = bool(has_mtp or raw_conv)
+    norm_shift = bool(raw_conv or (has_mtp and not sanitized_mtp))
 
     L = prefix + "layers.{L}."
     blocks = {
@@ -243,7 +246,8 @@ def _qwen3_5(config: dict, tensors: dict) -> dict:
         "layer_norms": {"input": L + "input_layernorm", "post": L + "post_attention_layernorm"},
         "blocks": blocks,
         "layers": {"count": layers, "pattern": pattern, "overrides": {}},
-        "mtp": {"present": has_mtp, "used": False, "note": "MTP measured no gain on this hardware; kept off"},
+        "mtp": {"present": has_mtp, "used": bool(sanitized_mtp), "note": "Native 1-layer MTP speculative drafter"},
+        "speed": dict(QWEN3_5_SPEED),
     }
 
 
@@ -259,6 +263,12 @@ def _norm_gain(config: dict) -> str:
                 return "zero"
             if value in {"one", "one-centered"}:
                 return "one"
+    if (
+        config.get("model_type") in {"qwen4_moe", "qwen4_moe_text"}
+        or (isinstance(config.get("text_config"), dict)
+            and config["text_config"].get("model_type") in {"qwen4_moe", "qwen4_moe_text"})
+    ):
+        return "zero"
     return "one"
 
 
@@ -366,7 +376,7 @@ def _qwen4_exp(config: dict, tensors: dict) -> dict:
         # gate_tail 3 (qo3, qo6): the last 3 experts' compute behind a GPU gate so the next layer is encoded while
         # their rows land; qo6 (n=8): 4.09 vs 4.05 at tail 2, 3.98 at tail 1. prefill_pipe 0 (qo3): read only routed experts in prefill, 43-47
         # instead of 74 GB per prompt, TTFT 21.3-24.5 vs 24.8-25.7 s at the same decode speed.
-        "speed": dict(QWEN4_EXP_SPEED),
+        "speed": dict(QWEN4_MOE_SPEED if config.get("model_type") in ("qwen4_moe", "qwen4_moe_text") else QWEN4_EXP_SPEED),
     }
 
 
@@ -497,8 +507,12 @@ def _inkling2_loop(config: dict, tensors: dict) -> dict:
 
 MODEL_TYPES = {
     "qwen3_5_moe": _qwen3_5,
+    "qwen3_5_moe_text": _qwen3_5,
     "qwen3_5": _qwen3_5,
     "qwen4_exp": _qwen4_exp,
+    "qwen4_exp_text": _qwen4_exp,
+    "qwen4_moe": _qwen4_exp,
+    "qwen4_moe_text": _qwen4_exp,
     "inkling2_loop": _inkling2_loop,
     "inkling2_loop_text": _inkling2_loop,
 }
@@ -506,6 +520,8 @@ MODEL_TYPES = {
 # KV policy written into recipes (the bridge/memory plan may override per run).
 # qwen4_exp (Flash-Next) speed knobs, measured in ENGINE_AB_2026-11-20.md (see the comment in _qwen4_exp).
 # Changing them needs a new real parity record (veystrix/tests/test_parity_defaults.py).
+QWEN3_5_SPEED = {"pipe": 1, "gate": 1, "keepwarm": 1, "spec_top": 4, "tensor_rows": 1, "gate_tail": 3, "prefill_pipe": 0}
+QWEN4_MOE_SPEED = {"pipe": 1, "gate": 1, "keepwarm": 1, "spec_top": 4, "tensor_rows": 1, "gate_tail": 3, "prefill_pipe": 0}
 QWEN4_EXP_SPEED = {"pipe": 1, "keepwarm": 1, "spec_top": 4, "tensor_rows": 1, "gate_tail": 3, "prefill_pipe": 0}
 INKLING2_LOOP_SPEED = {"pipe": 0, "gate": 1, "keepwarm": 1, "spec_fetch": 4, "tensor_rows": 1}
 

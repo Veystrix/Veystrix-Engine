@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "veystrix"
-version = "0.1.6"
+version = "0.1.7"
 description = "Veystrix: local inference engine for Apple Silicon"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -27,6 +27,7 @@ dependencies = [
   "requests==2.34.2",
   "huggingface-hub==1.29.0",
   "tomlkit==0.15.2",
+  "tiktoken==0.14.0",
 ]
 
 [project.scripts]

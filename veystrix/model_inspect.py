@@ -20,12 +20,14 @@ from veystrix.model_memory import ModelMemory, probe_checkpoint
 
 # Architectures with a validated, bit-exact C++ port and a Python runtime.
 KNOWN_FAMILIES = {
-    "qwen4_exp": {"family": "flashnext", "python": True, "cpp": True, "runtime": "generic"},
-    "qwen4_exp_text": {"family": "flashnext", "python": True, "cpp": True, "runtime": "generic"},
+    "qwen4_exp": {"family": "qwen4", "python": False, "cpp": True, "runtime": "generic"},
+    "qwen4_exp_text": {"family": "qwen4", "python": False, "cpp": True, "runtime": "generic"},
+    "qwen4_moe": {"family": "qwen4", "python": False, "cpp": True, "runtime": "generic"},
+    "qwen4_moe_text": {"family": "qwen4", "python": False, "cpp": True, "runtime": "generic"},
     "nemotron_h": {"family": "nemotron35-lightning", "python": True, "cpp": True},
     # Generic recipe-driven C++ runtime (cpp/engine/src/generic); no Veystrix Python engine.
-    "qwen3_5_moe": {"family": "ornith", "python": False, "cpp": True, "runtime": "generic"},
-    "qwen3_5_moe_text": {"family": "ornith", "python": False, "cpp": True, "runtime": "generic"},
+    "qwen3_5_moe": {"family": "cybertiel-coder", "python": False, "cpp": True, "runtime": "generic"},
+    "qwen3_5_moe_text": {"family": "cybertiel-coder", "python": False, "cpp": True, "runtime": "generic"},
     "inkling2_loop": {"family": "inkling2-mini", "python": False, "cpp": True, "runtime": "generic"},
     "inkling2_loop_text": {"family": "inkling2-mini", "python": False, "cpp": True, "runtime": "generic"},
 }

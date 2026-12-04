@@ -194,6 +194,10 @@ class GdnMixer final : public Mixer {
     mx::array g = compute_g_c(A_log_, a, dt_bias_);
     mx::array state = st.arrays.size() >= 2 ? st.arrays[1]
                                             : mx::zeros({B, hv_, dv_, dk_}, mx::float32);
+    if (st.save_conv_history && S > 1) {
+      // Zero-copy stash of pre-verify state + tiny projected inputs for lazy rollback on rejection.
+      st.verify_arrays = {{conv_input, state, q, k, v, g, beta}};
+    }
     DeltaStepOutput d = gated_delta_step_kernel(q, k, v, g, beta, state);
     st.arrays = {new_conv, d.state};
     st.tokens += S;
@@ -201,6 +205,20 @@ class GdnMixer final : public Mixer {
     mx::array normed = mx::fast::rms_norm(d.y, norm_w_, eps_);
     mx::array out = precise_swiglu_c(d.y, z, normed);
     return out_(mx::reshape(out, {B, S, -1}));
+  }
+
+  bool rollback_verify(LayerState& st, int keep) const override {
+    if (st.verify_arrays.empty() || st.verify_arrays[0].size() != 7) return false;
+    const auto& v = st.verify_arrays[0];
+    const mx::array& conv_input = v[0];
+    const mx::array& prev_state = v[1];
+    const int n_keep = kconv_ - 1;
+    mx::array c_keep = mx::contiguous(split_part(conv_input, 1, keep, keep + n_keep));
+    DeltaStepOutput d = gated_delta_step_kernel(
+        split_part(v[2], 1, 0, keep), split_part(v[3], 1, 0, keep), split_part(v[4], 1, 0, keep),
+        split_part(v[5], 1, 0, keep), split_part(v[6], 1, 0, keep), prev_state);
+    st.arrays = {c_keep, d.state};
+    return true;
   }
 
   NamedArrays save(const LayerState& st, const std::string& pfx) const override {
@@ -427,8 +445,17 @@ class SoftmaxTopkMoe final : public Mlp {
     auto p = std::make_shared<PendingRead>();
     std::vector<rowfetch::Row> rows;
     p->set = table_->plan(all, rows);
-    p->fetch = std::make_unique<rowfetch::Fetch>(std::move(rows), experts_, read_lanes());
+    p->fetch = std::make_unique<rowfetch::Fetch>(std::move(rows), experts_, prefill_read_lanes());
     pending_ = std::move(p);
+  }
+  void release_decode_cache() const override {
+    if (!cache_init_) return;
+    cache_set_ = ExpertSet{};
+    slot_to_expert_.clear();
+    expert_to_slot_.clear();
+    slot_tick_.clear();
+    slot_hits_.clear();
+    cache_init_ = false;
   }
 
   std::vector<mx::array> forward(const std::vector<mx::array>& xs, MlpStats& stats) const override {
@@ -453,6 +480,7 @@ class SoftmaxTopkMoe final : public Mlp {
       }
     }
     const bool decode1 = n == 1 && xs[0].shape(1) == 1;
+    const bool small_batch = n == 1 && xs[0].shape(1) >= 1 && xs[0].shape(1) <= 8;
     // Next layer's guess (decode): its router on this layer's input, evaluated with the route.
     std::optional<mx::array> guess_ix, guess_sc;
     const bool spec = decode1 && (spec_top() > 0 || spec_fetch() > 0) && next_ && !next_->table_->resident() &&
@@ -493,7 +521,7 @@ class SoftmaxTopkMoe final : public Mlp {
       specf_.reset();
     }
     if (sf && !(decode1 && !pipe_enabled())) sf.reset();
-    if (decode1 && pipe_enabled() && !table_->resident()) {
+    if (decode1 && pipe_enabled() && !table_->resident() && expert_cache_slots() == 0) {
       std::vector<mx::array> outs{pipelined(xs[0], to_eval[0], inds[0], scores[0], stats)};
       if (spec) prefetch_guess(*guess_ix, *guess_sc);
       if (shared_) outs[0] = mx::add(outs[0], shared_out[0]);
@@ -503,7 +531,7 @@ class SoftmaxTopkMoe final : public Mlp {
     // build its expert compute at once and gate it on the GPU (gpu_gate) instead of
     // waiting for the rows on the CPU; the next layer's mixer and router are then
     // encoded while the rows land.
-    const bool gate = decode1 && !table_->resident() && gpu_gate::enabled();
+    const bool gate = small_batch && !table_->resident() && gpu_gate::enabled();
     std::shared_ptr<rowfetch::Fetch> gate_fetch;
     std::function<void()> gate_after;
     ExpertSet set;
@@ -582,12 +610,81 @@ class SoftmaxTopkMoe final : public Mlp {
       const uint32_t* d = to_eval[0].data<uint32_t>();
       for (size_t i = 0; i < to_eval[0].size(); ++i) want.insert(static_cast<int>(d[i]));
       std::vector<int> wanted(want.begin(), want.end());
-      std::vector<rowfetch::Row> rows;
-      set = table_->plan(wanted, rows, /*decode=*/true);
-      gate_fetch = std::make_shared<rowfetch::Fetch>(std::move(rows), static_cast<int>(wanted.size()), read_lanes());
-      stats.expert_bytes += set.bytes;
-      stats.distinct_experts += static_cast<int>(wanted.size());
-      pf.add_read(0.0, static_cast<uint64_t>(set.bytes));
+      const int cslots = expert_cache_slots();
+      if (cslots > 0 && !table_->is_gguf() && static_cast<int>(wanted.size()) <= cslots) {
+        if (!cache_init_) {
+          cache_set_ = table_->alloc_stacks(cslots);
+          slot_to_expert_.assign(static_cast<size_t>(cslots), -1);
+          expert_to_slot_.assign(static_cast<size_t>(experts_), -1);
+          slot_tick_.assign(static_cast<size_t>(cslots), 0);
+          slot_hits_.assign(static_cast<size_t>(cslots), 0);
+          cache_init_ = true;
+        }
+        ++cache_tick_;
+        std::vector<uint32_t> remap(static_cast<size_t>(experts_), 0u);
+        std::vector<int> missing;
+        for (int e : wanted) {
+          const int s = expert_to_slot_[static_cast<size_t>(e)];
+          if (s >= 0) {
+            slot_tick_[static_cast<size_t>(s)] = cache_tick_;
+            if (slot_hits_[static_cast<size_t>(s)] < 15) ++slot_hits_[static_cast<size_t>(s)];
+            remap[static_cast<size_t>(e)] = static_cast<uint32_t>(s);
+          } else {
+            missing.push_back(e);
+          }
+        }
+        std::vector<rowfetch::Row> rows;
+        int grp = 0;
+        // Keep OS page cache as L2 victim cache behind our L1 zero-copy Metal expert cache.
+        constexpr bool nocache = false;
+        for (int e : missing) {
+          // 2-tier LFU+LRU: prefer empty slots, then 1-hit slots (oldest first), then multi-hit (oldest first).
+          int vic = -1;
+          int best_tier = 99;
+          uint64_t best_tick = UINT64_MAX;
+          for (int s = 0; s < cslots; ++s) {
+            if (slot_tick_[static_cast<size_t>(s)] == cache_tick_) continue;  // pinned by current round
+            const int tier = (slot_to_expert_[static_cast<size_t>(s)] < 0)
+                                 ? 0
+                                 : (slot_hits_[static_cast<size_t>(s)] <= 1 ? 1 : 2);
+            const uint64_t tk = slot_tick_[static_cast<size_t>(s)];
+            if (tier < best_tier || (tier == best_tier && tk < best_tick)) {
+              best_tier = tier;
+              best_tick = tk;
+              vic = s;
+            }
+          }
+          if (vic < 0) vic = 0;
+          const int old_e = slot_to_expert_[static_cast<size_t>(vic)];
+          if (old_e >= 0) expert_to_slot_[static_cast<size_t>(old_e)] = -1;
+          slot_to_expert_[static_cast<size_t>(vic)] = e;
+          expert_to_slot_[static_cast<size_t>(e)] = vic;
+          slot_tick_[static_cast<size_t>(vic)] = cache_tick_;
+          slot_hits_[static_cast<size_t>(vic)] = 1;
+          remap[static_cast<size_t>(e)] = static_cast<uint32_t>(vic);
+          table_->add_rows(cache_set_, {e}, vic, grp++, rows, nocache);
+        }
+        set.w = cache_set_.w;
+        set.s = cache_set_.s;
+        set.b = cache_set_.b;
+        set.remap = mx::array(remap.data(), mx::Shape{experts_}, mx::uint32);
+        set.bytes = static_cast<int64_t>(missing.size()) * table_->bytes_per_expert();
+        if (!rows.empty()) {
+          const int lanes = std::min<int>(read_lanes(), std::max(1, static_cast<int>(missing.size()) * 2));
+          gate_fetch = std::make_shared<rowfetch::Fetch>(std::move(rows), static_cast<int>(missing.size()), lanes);
+        }
+        stats.expert_bytes += set.bytes;
+        stats.distinct_experts += static_cast<int>(wanted.size());
+        pf.add_read(0.0, static_cast<uint64_t>(set.bytes));
+      } else {
+        std::vector<rowfetch::Row> rows;
+        set = table_->plan(wanted, rows, /*decode=*/small_batch);
+        const int lanes = decode1 ? read_lanes() : prefill_read_lanes();
+        gate_fetch = std::make_shared<rowfetch::Fetch>(std::move(rows), static_cast<int>(wanted.size()), lanes);
+        stats.expert_bytes += set.bytes;
+        stats.distinct_experts += static_cast<int>(wanted.size());
+        pf.add_read(0.0, static_cast<uint64_t>(set.bytes));
+      }
       if (spec) gate_after = [this, gi = *guess_ix, gs = *guess_sc] { after_fetch_guess(gi, gs); };
     } else {
       std::set<int> want;
@@ -819,6 +916,50 @@ class SoftmaxTopkMoe final : public Mlp {
   int experts_ = 0, top_k_ = 0;
   bool norm_topk_ = true;
   QLinear router_;
+  int expert_cache_slots() const {
+    static const int env_v = [] {
+      const char* e = std::getenv("VEYSTRIX_GENERIC_EXPERT_CACHE_SLOTS");
+      if (e && *e) return std::atoi(e);
+      return -1;
+    }();
+    if (env_v >= 0) return std::min(env_v, experts_);
+    // Dynamically maximize L1 zero-copy hot-expert Metal cache from LIVE available RAM
+    // (surges up when VM/apps are closed, steps down cleanly when VM/apps are running).
+    if (experts_ < 128 || table_->resident() || table_->is_gguf()) return 0;
+    if (cache_init_) return static_cast<int>(slot_to_expert_.size());
+    static int shared_slots = 0;
+    if (layer_ == 0) {
+      if (membudget::memory_pressure_level() >= 2) {
+        shared_slots = 0;
+      } else {
+        const size_t phys = membudget::physical_ram_bytes();
+        const size_t avail = membudget::available_ram_bytes();
+        // Keep a tight, VM-safe headroom reserve (~1.8 GiB on 16 GB, ~3.0 GiB on 24+ GB)
+        // and invest the rest of live available RAM directly into zero-copy L1 experts.
+        const size_t reserve = (phys >= (size_t{20} << 30)) ? (size_t{3} << 30) : (size_t{1850} << 20);
+        if (avail <= reserve) {
+          shared_slots = 0;
+        } else {
+          const size_t budget = avail - reserve;
+          const int64_t per_layer_slot = std::max<int64_t>(1, table_->bytes_per_expert());
+          const size_t per_model_slot = static_cast<size_t>(per_layer_slot) * 40u;  // 40 MoE layers
+          const int max_tier = (phys >= (size_t{43} << 30)) ? 224 : ((phys >= (size_t{20} << 30)) ? 160 : 112);
+          const int slots = static_cast<int>(budget / per_model_slot);
+          shared_slots = (slots < 16) ? 0 : std::min({slots, max_tier, experts_});
+        }
+      }
+    }
+    return shared_slots;
+  }
+
+  mutable bool cache_init_ = false;
+  mutable ExpertSet cache_set_;
+  mutable std::vector<int> slot_to_expert_;
+  mutable std::vector<int> expert_to_slot_;
+  mutable std::vector<uint64_t> slot_tick_;
+  mutable std::vector<uint8_t> slot_hits_;
+  mutable uint64_t cache_tick_ = 0;
+
   std::unique_ptr<ExpertLayer> table_;
   std::optional<SwigluMlpWeights> shared_;
   std::optional<QLinear> shared_gate_;

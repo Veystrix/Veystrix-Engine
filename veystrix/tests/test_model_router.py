@@ -91,6 +91,23 @@ class EffortOverrideTests(unittest.TestCase):
         apply_effort(auto, None)                                   # auto: the harness decides
         self.assertEqual(auto, {"reasoning_effort": "xhigh"})
 
+    def test_non_overriding_apply_effort_preserves_explicit_harness_controls(self):
+        from veystrix.model_router import apply_effort
+        for payload in (
+            {"reasoning_effort": "none", "messages": []},
+            {"reasoning_effort": "xhigh", "messages": []},
+            {"reasoning": {"effort": "low"}, "messages": []},
+            {"enable_thinking": False, "messages": []},
+            {"chat_template_kwargs": {"enable_thinking": False}, "messages": []},
+            {"thinking": {"type": "disabled"}, "messages": []},
+        ):
+            before = json.loads(json.dumps(payload))
+            apply_effort(payload, "medium", override=False)
+            self.assertEqual(payload, before)
+        fallback = {"messages": []}
+        apply_effort(fallback, "medium", override=False)
+        self.assertEqual(fallback, {"messages": [], "reasoning_effort": "medium"})
+
     def test_configured_effort_follows_the_saved_setting(self):
         import os, tempfile
         from pathlib import Path

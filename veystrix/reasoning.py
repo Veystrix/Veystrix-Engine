@@ -28,7 +28,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 LEVELS = ("low", "medium", "high", "xhigh")
+QWEN4_LEVELS = ("low", "high", "xhigh")
 SUPPORTED_NAMES = (*LEVELS, "max", "none")
+
+
+def supported_efforts(family: str | None = None) -> tuple[str, ...]:
+    """Native non-off reasoning effort levels for a model family."""
+    if family == "qwen4":
+        return QWEN4_LEVELS
+    return LEVELS
 OFF_NAMES = ("none", "off", "disabled", "false", "0")
 ALIASES = {"minimal": "low", "med": "medium", "extra-high": "xhigh", "extrahigh": "xhigh", "x-high": "xhigh"}
 CLAMPS = {"max": ("xhigh", "max has no distinct level on this checkpoint (the template knows xhigh, medium and low); using xhigh"),
@@ -77,7 +85,7 @@ def _check(name: str, where: str) -> str:
     return name
 
 
-def resolve(payload: dict, default_thinking: bool, default_effort: str) -> Reasoning:
+def resolve(payload: dict, default_thinking: bool, default_effort: str, *, family: str | None = None) -> Reasoning:
     """Resolve the controls of one chat request. Raises ``ReasoningError`` for anything it cannot apply."""
     wire = {key: payload[key] for key in WIRE_FIELDS if payload.get(key) is not None}
     notes: list[str] = []
@@ -162,4 +170,7 @@ def resolve(payload: dict, default_thinking: bool, default_effort: str) -> Reaso
         thinking = True
         if effort_name is not None:
             effort = effort_name
+    if family == "qwen4" and thinking and effort == "medium":
+        notes.append("medium has no distinct level on Qwen 4 (native levels: off, low, high, xhigh); using high")
+        effort = "high"
     return Reasoning(thinking=thinking, effort=effort, requested=requested, source=source, wire=wire, notes=tuple(notes))

@@ -1,5 +1,6 @@
 #include "generic/generic_model.hpp"
 #include "generic/inkling_dspark.hpp"
+#include "generic/qwen_mtp.hpp"
 
 #include <mlx/compile.h>
 #include <mlx/fast.h>
@@ -167,7 +168,13 @@ GenericModel::GenericModel(const std::string& model_dir, const std::string& reci
                                   *std::getenv("VEYSTRIX_INKLING_RESIDENT_CORE") != '\0');
   const size_t phys_ram = membudget::physical_ram_bytes();
   const bool tight_16g_load = phys_ram < (size_t{20} << 30);
-  const bool live_load_guard = looped_ && !opt_.resident_experts && !explicit_res_core;
+  const int resident_linear_layers = [&] {
+    if (looped_) return 0;
+    const char* e = std::getenv("VEYSTRIX_GENERIC_RESIDENT_LAYERS");
+    if (e && *e) return std::max(0, std::atoi(e));
+    return 0;
+  }();
+  const bool live_load_guard = (looped_ || resident_linear_layers > 0) && !opt_.resident_experts && !explicit_res_core;
   const size_t avail_floor = std::clamp(phys_ram / 10, size_t{1536} << 20, size_t{4} << 30);
   if (live_load_guard) {
     rowfetch::evict_cached_files();
@@ -190,7 +197,8 @@ GenericModel::GenericModel(const std::string& model_dir, const std::string& reci
     bool is_epilogue_res = (looped_ && resident_extra > loop_core_start_ &&
                             l >= loop_core_end_ &&
                             l < std::min(count, loop_core_end_ + (resident_extra - loop_core_start_)));
-    if ((is_core_res || is_prelude_res || is_epilogue_res) && live_load_guard) {
+    bool is_linear_res = (!looped_ && resident_linear_layers > 0 && l < std::min(count, resident_linear_layers));
+    if ((is_core_res || is_prelude_res || is_epilogue_res || is_linear_res) && live_load_guard) {
       if (!load_pressure_stop) {
         const int cur_p = membudget::memory_pressure_level();
         const size_t cur_avail = membudget::available_ram_bytes();
@@ -208,9 +216,10 @@ GenericModel::GenericModel(const std::string& model_dir, const std::string& reci
         is_core_res = false;
         is_prelude_res = false;
         is_epilogue_res = false;
+        is_linear_res = false;
       }
     }
-    const bool layer_resident = opt_.resident_experts || is_core_res || is_prelude_res || is_epilogue_res;
+    const bool layer_resident = opt_.resident_experts || is_core_res || is_prelude_res || is_epilogue_res || is_linear_res;
     // Per-layer KV override (recipe cache.kv.layers["<l>"] = mode).
     KVPolicy kv = opt_.kv;
     BlockCtx mc{L, mdef, l, layer_resident, &kv};
@@ -341,12 +350,17 @@ GenericModel::GenericModel(const std::string& model_dir, const std::string& reci
       dspark_->attach_lm_head([this](const mx::array& x) { return lm_head_raw(x); }, unpadded_vocab_);
       mx::clear_cache();
     }
+  } else if (opt_.enable_dspark && !block_attn_res_) {
+    qwen_mtp_ = QwenMtpDrafter::try_load(L, recipe_, opt_.kv);
+    if (qwen_mtp_) mx::clear_cache();
   }
   if (streamed_bytes() == 0) {
     // Full-resident model: drop one-shot load fds and any cached shard pages in RAM.
     idx_->close_load_fds();
+    rowfetch::evict_cached_files();
+  } else if (looped_ || resident_linear_layers > 0) {
+    rowfetch::evict_cached_files();
   }
-  rowfetch::evict_cached_files();
   mx::clear_cache();
   resident_bytes_ = idx_->loaded_bytes();
 }
@@ -502,6 +516,102 @@ VerifyResult GenericModel::forward_with_features(const std::vector<int32_t>& tok
   return out;
 }
 
+VerifyResult GenericModel::forward_qwen_with_hidden(const std::vector<int32_t>& tokens, SessionState& state,
+                                                    bool all_logits, bool save_verify_history,
+                                                    ForwardStats* stats, bool prefetch_next_layer) {
+  if (tokens.empty()) throw std::runtime_error("generic: empty lane");
+  if (state.size() != visit_layer_.size()) throw std::runtime_error("generic: state not reset");
+  auto& pf = cppprof::profiler();
+  mx::array ids(tokens.data(), mx::Shape{1, static_cast<int>(tokens.size())}, mx::int32);
+  mx::array emb = embed_(ids);
+  if (embed_norm_) emb = mx::fast::rms_norm(emb, *embed_norm_, eps_);
+  mx::array h = hyper_ ? mx::tile(emb, std::vector<int>{1, 1, hc_}) : emb;
+
+  if (save_verify_history) {
+    for (size_t l = 0; l < state.size(); ++l) {
+      state[l].save_conv_history = true;
+      state[l].verify_arrays.clear();
+      state[l].verify_pre.clear();
+    }
+  }
+
+  MlpStats ms;
+  const int lane_tokens = h.shape(1);
+  if (lane_tokens >= 256) {
+    for (const auto& m : mlps_) m->release_decode_cache();
+    mx::clear_cache();
+  } else {
+    // Periodically adapt to live macOS memory pressure & available RAM (e.g., VM boot/shutdown):
+    // shed L1 cache immediately under WARN/CRITICAL pressure or tight headroom (<1.3 GiB),
+    // and surge MLX + L1 cache up whenever generous RAM becomes free again.
+    static thread_local uint32_t ram_check_tick = 0;
+    if ((++ram_check_tick & 15u) == 0u) {
+      const int p = membudget::memory_pressure_level();
+      const size_t avail = membudget::available_ram_bytes();
+      if (p >= 2 || avail < (size_t{1350} << 20)) {
+        for (const auto& m : mlps_) m->release_decode_cache();
+        mx::set_cache_limit(size_t{64} << 20);
+        mx::clear_cache();
+      } else if (avail >= (size_t{4500} << 20)) {
+        // Plenty of free RAM (e.g. VM stopped): surge MLX cache to 512 MiB and let L1 cache re-expand.
+        mx::set_cache_limit(std::max<size_t>(membudget::tier_mlx_cache_bytes(), size_t{512} << 20));
+      } else if (avail >= (size_t{2500} << 20)) {
+        mx::set_cache_limit(membudget::tier_mlx_cache_bytes());
+      }
+    }
+  }
+  for (size_t l = 0; l < mixers_.size(); ++l) {
+    mx::array x_mlp = mx::array(0.0f);
+    mx::array inj = mx::array(0.0f);
+    if (hyper_) {
+      LayerState& st = state[l];
+      if (pre_[l]) h = h + pre_[l]->forward(h, tokens, st);
+      auto [mixed, w] = hyper_mix(h, attn_hc_[l]);
+      mx::array r = mixers_[l]->forward(mixed, st);
+      h = h + mx::reshape(mx::expand_dims(r, -2) * mx::expand_dims(w, -1), h.shape());
+      auto [mixed2, w2] = hyper_mix(h, mlp_hc_[l]);
+      x_mlp = mixed2;
+      inj = w2;
+    } else {
+      mx::array r = mixers_[l]->forward(mx::fast::rms_norm(h, in_norm_[l], eps_), state[l]);
+      h = mx::add(h, r);
+      x_mlp = mx::fast::rms_norm(h, post_norm_[l], eps_);
+    }
+    const bool piped = prefetch_next_layer && l + 1 < mlps_.size() && lane_tokens > 0 &&
+                       mlps_[l + 1]->prefill_prefetch_wanted(lane_tokens);
+    if (prefetch_next_layer && l + 1 < mlps_.size() && !piped && prefill_advise())
+      mlps_[l + 1]->prefetch_hint();
+    const double sync_before = ms.route_sync_ms;
+    std::vector<mx::array> ys = mlps_[l]->forward({x_mlp}, ms);
+    pf.add_route_sync(static_cast<int>(l), ms.route_sync_ms - sync_before);
+    if (piped) mlps_[l + 1]->prefill_prefetch(lane_tokens);
+    h = hyper_ ? h + mx::reshape(mx::expand_dims(ys[0], -2) * mx::expand_dims(inj, -1), h.shape())
+               : mx::add(h, ys[0]);
+  }
+
+  VerifyResult out;
+  const int S = h.shape(1);
+  if (hyper_) {
+    out.features = h;  // pre-final-hyper-mixer [1, S, hc_ * H] for Qwen4 MTP pre_fc_norm_hidden
+    mx::array mixed = hyper_final(h);  // [1, S, H]
+    mx::array x = all_logits ? mixed : mx::slice(mixed, {0, S - 1, 0}, {1, S, hidden_});
+    mx::array lg = tied_ ? embed_.as_linear(x) : (*head_)(x);
+    out.logits = mx::reshape(lg, {all_logits ? S : 1, vocab_});
+  } else {
+    out.features = h;  // pre-final-norm [1, S, H] for Qwen3.5 MTP pre_fc_norm_hidden
+    mx::array x = all_logits ? h : mx::slice(h, {0, S - 1, 0}, {1, S, hidden_});
+    x = mx::fast::rms_norm(x, final_norm_, eps_);
+    mx::array lg = tied_ ? embed_.as_linear(x) : (*head_)(x);
+    out.logits = mx::reshape(lg, {all_logits ? S : 1, vocab_});
+  }
+  if (stats) {
+    stats->expert_bytes += ms.expert_bytes;
+    stats->route_sync_ms += ms.route_sync_ms;
+    stats->read_ms += ms.read_ms;
+  }
+  return out;
+}
+
 bool GenericModel::trim_verify_state(SessionState& st, int64_t old_n, int keep, int total_verify) const {
   for (size_t v = 0; v < st.size(); ++v) {
     LayerState& ls = st[v];
@@ -511,16 +621,36 @@ bool GenericModel::trim_verify_state(SessionState& st, int64_t old_n, int keep, 
       ls.kv->compact_if_needed();
     }
     ls.tokens = old_n + keep;
-    auto trim_vec = [&](std::vector<mx::array>& vec) {
-      for (auto& a : vec) {
+    if (!ls.verify_arrays.empty()) {
+      if (keep < total_verify) {
+        if (!mixers_[static_cast<size_t>(visit_layer_[v])]->rollback_verify(ls, keep)) {
+          if (keep >= 1 && static_cast<size_t>(keep) <= ls.verify_arrays.size()) {
+            ls.arrays = std::move(ls.verify_arrays[static_cast<size_t>(keep - 1)]);
+          }
+        }
+      }
+      ls.verify_arrays.clear();
+    } else {
+      for (auto& a : ls.arrays) {
         if (a.ndim() == 3 && a.shape(1) > total_verify) {
           const int hist = a.shape(1) - total_verify;
           a = mx::contiguous(mx::slice(a, {0, keep, 0}, {a.shape(0), keep + hist, a.shape(2)}));
         }
       }
-    };
-    trim_vec(ls.arrays);
-    trim_vec(ls.pre);
+    }
+    if (!ls.verify_pre.empty()) {
+      if (keep >= 1 && static_cast<size_t>(keep) <= ls.verify_pre.size()) {
+        ls.pre = std::move(ls.verify_pre[static_cast<size_t>(keep - 1)]);
+      }
+      ls.verify_pre.clear();
+    } else {
+      for (auto& a : ls.pre) {
+        if (a.ndim() == 3 && a.shape(1) > total_verify) {
+          const int hist = a.shape(1) - total_verify;
+          a = mx::contiguous(mx::slice(a, {0, keep, 0}, {a.shape(0), keep + hist, a.shape(2)}));
+        }
+      }
+    }
   }
   return true;
 }

@@ -34,7 +34,7 @@ KNOWN_PROTOCOL_VERSION = "1"        # bump only together with version_payload() 
 
 # The two models a C++ bundle must prove (Track A). Keys are the short names
 # check_engine() receives; profile is the default launch profile.
-CPP_PROVEN_MODELS = ("inkling2-mini",)
+CPP_PROVEN_MODELS = ("inkling2-mini", "cybertiel-coder", "qwen4")
 CPP_DEFAULT_PROFILE = "agent"
 
 

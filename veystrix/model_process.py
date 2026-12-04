@@ -58,17 +58,20 @@ class ProcessDriver:
         nemotron_pool = os.environ.get("VEYSTRIX_NEMOTRON_POOL_GB") or "auto"
         # The app's context-window setting chooses a server window for Qwen. The engine still clamps it
         # to the checkpoint and to what memory admits; an absent/invalid value keeps the 262,144 default.
-        configured_context = os.environ.get("VEYSTRIX_FLASHNEXT_CONTEXT", "") or os.environ.get("VEYSTRIX_CONTEXT_LIMIT", "")
-        if model.family == "inkling2-mini":
-            configured_context = os.environ.get("VEYSTRIX_CONTEXT_LIMIT", "")
-        max_ctx = 1_048_576 if model.family == "inkling2-mini" else 262_144
+        from veystrix import model_identity
+        identity = model_identity.for_family(model.family)
+        is_generic = identity.family != "unknown" and identity.cpp_runtime == "generic"
+        configured_context = os.environ.get("VEYSTRIX_CONTEXT_LIMIT", "")
+        if not configured_context and is_flashnext:
+            configured_context = os.environ.get("VEYSTRIX_FLASHNEXT_CONTEXT", "")
+        max_ctx = identity.context_limit if identity.family != "unknown" else 262_144
         context_limit = int(configured_context) if configured_context.isdigit() and 1 <= int(configured_context) <= max_ctx else None
         args = Namespace(model=model.family, checkpoint=model.checkpoint, host="127.0.0.1", port=port,
                          pool_gb=(nemotron_pool if model.family == "nemotron35-lightning" else self.pool_gb),
                          enable=features, prefix_dir=self.prefix_dir,
                          preferences_file=None, no_auto_purge=is_flashnext and self.flashnext_memory_policy == "absolute-swap-only",
                          threshold=1.0 if tiered else None, context_limit=context_limit,
-                         kv=os.environ.get("VEYSTRIX_KV_MODE") if model.family in ("flashnext", "inkling2-mini") else None)
+                         kv=os.environ.get("VEYSTRIX_KV_MODE") if (is_generic or is_flashnext) else None)
         command = server_command(args)
         # Run the same CLI directly; no launcher shell or additional watchdog process is left behind.
         if command[0].endswith("chat.sh"):

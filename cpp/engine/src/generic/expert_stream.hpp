@@ -118,7 +118,7 @@ class ExpertLayer {
   // expert row.
   ExpertSet alloc_stacks(int capacity) const;
   void add_rows(const ExpertSet& set, const std::vector<int>& experts, int first_row, int group_base,
-                std::vector<rowfetch::Row>& rows) const;
+                std::vector<rowfetch::Row>& rows, bool nocache = false) const;
   // Rows (dst unused) of the given experts, for rowfetch::prefetch_cold.
   std::vector<rowfetch::Row> prefetch_rows(const std::vector<int>& experts) const;
 
